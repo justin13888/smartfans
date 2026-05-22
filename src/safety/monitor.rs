@@ -34,8 +34,9 @@ impl WatchdogHandle {
 /// Monitors the control loop and escalates on detected failures.
 ///
 /// Runs as a Tokio task; construct it with [`SafetyMonitor::new`] and spawn
-/// [`run`](SafetyMonitor::run).
-pub struct SafetyMonitor<A: Actuator, C: Clock> {
+/// [`run`](SafetyMonitor::run). `A` is `?Sized` so the daemon can share a
+/// `dyn Actuator` with the control loop.
+pub struct SafetyMonitor<A: Actuator + ?Sized, C: Clock> {
     /// Tuning parameters.
     config: SafetyConfig,
     /// Actuator driven on `SafeHigh` and `ReleaseAll` escalations.
@@ -50,7 +51,7 @@ pub struct SafetyMonitor<A: Actuator, C: Clock> {
     shutdown: CancellationToken,
 }
 
-impl<A: Actuator + 'static, C: Clock> SafetyMonitor<A, C> {
+impl<A: Actuator + ?Sized + 'static, C: Clock> SafetyMonitor<A, C> {
     /// Construct the monitor.
     ///
     /// Returns the monitor, a [`WatchdogHandle`] for the control loop, and a

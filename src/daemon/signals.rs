@@ -1,0 +1,52 @@
+//! Unix signal handling: `SIGTERM`/`SIGINT` trigger shutdown, `SIGHUP`
+//! triggers a configuration reload.
+
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::ipc::{ReloadRequest, ReloadSource};
+
+/// Spawn a task that translates Unix signals into daemon control events.
+///
+/// `SIGTERM` and `SIGINT` cancel `shutdown`; `SIGHUP` sends a from-disk
+/// [`ReloadRequest`] on `reload_tx`.
+///
+/// # Errors
+///
+/// Returns an I/O error if a signal handler cannot be registered. Must be
+/// called from within a Tokio runtime.
+pub fn install(
+    shutdown: CancellationToken,
+    reload_tx: mpsc::Sender<ReloadRequest>,
+) -> std::io::Result<()> {
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
+    let mut sighup = signal(SignalKind::hangup())?;
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = sigterm.recv() => {
+                    tracing::info!("received SIGTERM — shutting down");
+                    shutdown.cancel();
+                    break;
+                }
+                _ = sigint.recv() => {
+                    tracing::info!("received SIGINT — shutting down");
+                    shutdown.cancel();
+                    break;
+                }
+                _ = sighup.recv() => {
+                    tracing::info!("received SIGHUP — reloading configuration");
+                    let _ = reload_tx
+                        .send(ReloadRequest {
+                            source: ReloadSource::FromDisk,
+                        })
+                        .await;
+                }
+            }
+        }
+    });
+    Ok(())
+}
