@@ -1,10 +1,40 @@
 //! `smartfans-tui` — interactive terminal UI for the smartfans daemon.
 //!
-//! The full TUI is implemented in a later milestone. This placeholder keeps the
-//! `smartfans-tui` binary target buildable while the library subsystems are
-//! developed.
+//! A thin shell that parses arguments, installs a terminal-restoring panic
+//! hook, and hands off to [`smartfans::tui::run`].
 
-fn main() {
-    eprintln!("smartfans-tui: the terminal UI is not yet wired up in this build");
-    std::process::exit(1);
+use std::path::PathBuf;
+
+use clap::Parser;
+
+/// Command-line arguments for `smartfans-tui`.
+#[derive(Debug, Parser)]
+#[command(
+    name = "smartfans-tui",
+    about = "Interactive terminal UI for the smartfans daemon",
+    version
+)]
+struct Args {
+    /// IPC socket path.
+    #[arg(long, default_value = "/run/fanctld/sock")]
+    socket: PathBuf,
+}
+
+/// Install a panic hook that restores the terminal before the panic message
+/// is printed, so a crash never leaves the terminal in raw mode.
+fn install_terminal_restore_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = crossterm::terminal::disable_raw_mode();
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::LeaveAlternateScreen,);
+        previous(info);
+    }));
+}
+
+#[tokio::main]
+async fn main() -> eyre::Result<()> {
+    let args = Args::parse();
+    install_terminal_restore_hook();
+    smartfans::tui::run(&args.socket).await?;
+    Ok(())
 }
