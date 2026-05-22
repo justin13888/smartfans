@@ -452,8 +452,20 @@ primary = "front"
         let updated = MINIMAL.replace("[daemon]", "[daemon]\npoll_interval_ms = 500");
         std::fs::write(file.path(), updated).expect("rewrite");
 
-        let changed = tokio::time::timeout(Duration::from_secs(10), rx.changed()).await;
-        assert!(changed.is_ok(), "watcher did not observe the change");
+        // The watcher is eventually-consistent: a read that races a mid-write
+        // file can deliver an intermediate config, so wait for the final one.
+        let observed = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if rx.borrow().daemon.poll_interval_ms == 500 {
+                    break;
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(observed.is_ok(), "watcher did not observe the new config");
         assert_eq!(rx.borrow().daemon.poll_interval_ms, 500);
     }
 

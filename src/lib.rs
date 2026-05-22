@@ -23,6 +23,7 @@
 pub mod actuator;
 pub mod config;
 pub mod control;
+pub mod ipc;
 pub mod sensor;
 pub mod telemetry;
 pub mod testkit;
@@ -38,6 +39,9 @@ pub use config::{
 pub use control::{
     Controller, ControllerState, DwellLock, HysteresisFilter, PiecewisePoint, ResponseCurve,
     SlewLimiter,
+};
+pub use ipc::{
+    DaemonState, IpcClient, IpcError, IpcServer, Request, Response, SafetyStatus, SensorSnapshot,
 };
 pub use sensor::{
     MockHwmonSource, RealHwmonSource, ReplayHwmonSource, SensorDescriptor, SensorError,
