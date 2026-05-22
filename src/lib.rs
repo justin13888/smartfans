@@ -1,0 +1,29 @@
+//! `smartfans` — a Linux fan-control daemon library.
+//!
+//! The daemon's goal is *acoustic*, not thermal: the motherboard already keeps
+//! the system safe, but it does so by ramping fans constantly, and a
+//! fluctuating noise floor is far more annoying than a steady one. `smartfans`
+//! drives chassis fans to be "thermally adequate, acoustically boring" — wide
+//! hysteresis, slow slew rates, and long dwell times, with hard ceilings as a
+//! backstop.
+//!
+//! # Structure
+//!
+//! The crate is split into independently testable subsystems, each behind a
+//! trait so the layers above can be exercised with mock implementations and no
+//! real hardware:
+//!
+//! - [`types`] — shared primitive newtypes ([`Celsius`], [`DutyCycle`], …).
+//! - [`testkit`] — fake `hwmon` sysfs trees and fixtures for hardware-free
+//!   testing and manual debugging.
+//!
+//! Further subsystems (sensor, actuator, control, config, telemetry, ipc,
+//! safety, daemon, tui) are added as the implementation progresses.
+
+pub mod testkit;
+pub mod types;
+
+pub use types::{
+    Celsius, DutyCycle, FanCommands, GroupId, PwmChannel, Rpm, SensorId, SensorReading,
+    SensorReadings, unix_millis_now,
+};

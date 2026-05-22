@@ -1,17 +1,11 @@
-fn greeting() -> &'static str {
-    "Hello, world!"
-}
+//! `smartfansd` — the smartfans fan-control daemon.
+//!
+//! The full daemon — startup sequence, control-loop supervisor, signal
+//! handling, and systemd integration — is implemented in a later milestone.
+//! This placeholder keeps the `smartfansd` binary target buildable while the
+//! library subsystems are developed.
 
 fn main() {
-    println!("{}", greeting());
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_greeting() {
-        assert_eq!(greeting(), "Hello, world!");
-    }
+    eprintln!("smartfansd: the daemon is not yet wired up in this build");
+    std::process::exit(1);
 }

@@ -10,14 +10,14 @@ pre-commit:
       priority: 2
       glob: "**/*.rs"
       stage_fixed: true
-      run: cargo clippy --fix --allow-dirty --allow-staged
+      run: cargo clippy --fix --all-targets --allow-dirty --allow-staged
 
 pre-push:
   commands:
     format-check:
       run: cargo fmt --check
     lint-check:
-      run: cargo clippy -- -D warnings
+      run: cargo clippy --all-targets -- -D warnings
     test:
       run: cargo test
     coverage:

@@ -5,10 +5,10 @@ format-check:
     cargo fmt --check
 
 lint:
-    cargo clippy -- -D warnings
+    cargo clippy --all-targets -- -D warnings
 
 lint-fix:
-    cargo clippy --fix --allow-dirty --allow-staged
+    cargo clippy --fix --all-targets --allow-dirty --allow-staged
 
 test:
     cargo test
