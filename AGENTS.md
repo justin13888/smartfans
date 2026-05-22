@@ -21,3 +21,9 @@ just coverage       # coverage (minimum 80%)
 ```
 
 All `pub` items need doc comments. Use `thiserror` for domain errors — do not use `Box<dyn Error>` or `anyhow` (project uses `eyre` for app-level error handling). All fallible return types should be `Result<T, E>` with a concrete error type. Avoid `unwrap()` and `expect()` outside of tests.
+
+## Code Style
+
+- Break all logic into their own abstraction (e.g. use structs/traits, modules, packages) so everything is individually testable and verified.
+- Use `tracing` primitives for debugging and instrumentation throughout.
+- Isolate the non-testable code (e.g., code that directly reaches live operating system APIs) so the scope of manual QA is minimized.
