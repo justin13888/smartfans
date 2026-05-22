@@ -20,10 +20,14 @@
 //! Further subsystems (sensor, actuator, control, config, telemetry, ipc,
 //! safety, daemon, tui) are added as the implementation progresses.
 
+pub mod actuator;
 pub mod sensor;
 pub mod testkit;
 pub mod types;
 
+pub use actuator::{
+    Actuator, ActuatorError, ActuatorEvent, MockActuator, RealHwmonActuator, RecordingActuator,
+};
 pub use sensor::{
     MockHwmonSource, RealHwmonSource, ReplayHwmonSource, SensorDescriptor, SensorError,
     SensorSource,
