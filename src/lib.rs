@@ -24,6 +24,7 @@ pub mod actuator;
 pub mod config;
 pub mod control;
 pub mod sensor;
+pub mod telemetry;
 pub mod testkit;
 pub mod types;
 
@@ -42,6 +43,7 @@ pub use sensor::{
     MockHwmonSource, RealHwmonSource, ReplayHwmonSource, SensorDescriptor, SensorError,
     SensorSource,
 };
+pub use telemetry::{CsvWriter, RingBuffer, TelemetryError, TelemetryFrame};
 pub use types::{
     Celsius, DutyCycle, FanCommands, GroupId, PwmChannel, Rpm, SensorId, SensorReading,
     SensorReadings, unix_millis_now,
