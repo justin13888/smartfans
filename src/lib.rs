@@ -34,7 +34,10 @@ pub use config::{
     ChannelSpec, Config, ConfigError, DaemonConfig, FanGroupConfig, RuleConfig, SecondaryGroup,
     TachChannel,
 };
-pub use control::{PiecewisePoint, ResponseCurve};
+pub use control::{
+    Controller, ControllerState, DwellLock, HysteresisFilter, PiecewisePoint, ResponseCurve,
+    SlewLimiter,
+};
 pub use sensor::{
     MockHwmonSource, RealHwmonSource, ReplayHwmonSource, SensorDescriptor, SensorError,
     SensorSource,
