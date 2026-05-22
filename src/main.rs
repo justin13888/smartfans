@@ -1,11 +1,159 @@
 //! `smartfansd` — the smartfans fan-control daemon.
 //!
-//! The full daemon — startup sequence, control-loop supervisor, signal
-//! handling, and systemd integration — is implemented in a later milestone.
-//! This placeholder keeps the `smartfansd` binary target buildable while the
-//! library subsystems are developed.
+//! This binary is a thin shell: it parses arguments, installs the panic hook
+//! and tracing, takes the singleton lock, loads the configuration, builds the
+//! real hwmon sensor and actuator, and hands off to [`smartfans::daemon::run`].
 
-fn main() {
-    eprintln!("smartfansd: the daemon is not yet wired up in this build");
-    std::process::exit(1);
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use clap::Parser;
+use eyre::WrapErr as _;
+use smartfans::actuator::{Actuator, RealHwmonActuator};
+use smartfans::config;
+use smartfans::daemon;
+use smartfans::ipc::DaemonState;
+use smartfans::sensor::{RealHwmonSource, SensorSource};
+use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
+
+/// Command-line arguments for `smartfansd`.
+#[derive(Debug, Parser)]
+#[command(
+    name = "smartfansd",
+    about = "The smartfans fan-control daemon",
+    version
+)]
+struct Args {
+    /// Path to the TOML configuration file.
+    #[arg(long, default_value = "/etc/smartfans/config.toml")]
+    config: PathBuf,
+    /// hwmon sysfs root (override for hardware-free testing).
+    #[arg(long, default_value = "/sys/class/hwmon")]
+    hwmon_root: PathBuf,
+    /// Runtime directory for the lock and PWM-originals files.
+    #[arg(long, default_value = "/run/fanctld")]
+    run_dir: PathBuf,
+    /// Override the IPC socket path from the configuration.
+    #[arg(long)]
+    socket: Option<PathBuf>,
+    /// Default log level used when `RUST_LOG` is unset.
+    #[arg(long, default_value = "info")]
+    log_level: String,
+}
+
+/// Initialise tracing: the systemd journal when available, else stderr.
+fn init_tracing(level: &str) {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(level));
+    let registry = tracing_subscriber::registry().with(filter);
+    if let Ok(journald) = tracing_journald::layer() {
+        registry.with(journald).init();
+    } else {
+        registry.with(tracing_subscriber::fmt::layer()).init();
+    }
+}
+
+/// Install a panic hook that releases every PWM channel before unwinding, so a
+/// crash never leaves the fans stuck under manual control.
+fn install_release_panic_hook(actuator: Arc<dyn Actuator>) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        actuator.release_all();
+        previous(info);
+    }));
+}
+
+#[tokio::main]
+async fn main() -> eyre::Result<()> {
+    let args = Args::parse();
+    color_eyre::install()?;
+    init_tracing(&args.log_level);
+
+    let _lock = daemon::singleton::acquire(&args.run_dir.join("lock"))
+        .wrap_err("acquiring the smartfansd singleton lock")?;
+
+    let config_toml = std::fs::read_to_string(&args.config)
+        .wrap_err_with(|| format!("reading {}", args.config.display()))?;
+    let mut config = config::parse(&config_toml)
+        .wrap_err_with(|| format!("parsing {}", args.config.display()))?;
+    if let Some(socket) = args.socket.clone() {
+        config.daemon.ipc_socket_path = socket;
+    }
+
+    let sensor = RealHwmonSource::new(&args.hwmon_root, 0)
+        .wrap_err("initialising the hwmon sensor source")?;
+    let actuator = RealHwmonActuator::new(args.run_dir.join("pwm_originals.json"))
+        .wrap_err("initialising the hwmon actuator")?;
+    let sensor: Arc<dyn SensorSource> = Arc::new(sensor);
+    let actuator: Arc<dyn Actuator> = Arc::new(actuator);
+
+    let discovered: Vec<_> = sensor
+        .discover()
+        .wrap_err("discovering hwmon sensors")?
+        .into_iter()
+        .map(|descriptor| descriptor.id)
+        .collect();
+    config
+        .validate_sensor_ids(&discovered)
+        .wrap_err("validating the configured sensor IDs against the hardware")?;
+
+    install_release_panic_hook(Arc::clone(&actuator));
+
+    let state = Arc::new(RwLock::new(DaemonState::default()));
+    let shutdown = CancellationToken::new();
+
+    tracing::info!(
+        config = %args.config.display(),
+        hwmon_root = %args.hwmon_root.display(),
+        "starting smartfansd",
+    );
+    daemon::run(
+        config,
+        config_toml,
+        args.config,
+        args.hwmon_root,
+        sensor,
+        actuator,
+        state,
+        shutdown,
+    )
+    .await
+    .wrap_err("the daemon control loop failed")?;
+
+    tracing::info!("smartfansd stopped");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn args_parse_with_overrides() {
+        let args = Args::try_parse_from([
+            "smartfansd",
+            "--config",
+            "/tmp/c.toml",
+            "--hwmon-root",
+            "/tmp/hwmon",
+            "--socket",
+            "/tmp/sock",
+        ])
+        .expect("args parse");
+        assert_eq!(args.config, PathBuf::from("/tmp/c.toml"));
+        assert_eq!(args.hwmon_root, PathBuf::from("/tmp/hwmon"));
+        assert_eq!(args.socket, Some(PathBuf::from("/tmp/sock")));
+    }
+
+    #[test]
+    fn args_use_documented_defaults() {
+        let args = Args::try_parse_from(["smartfansd"]).expect("args parse");
+        assert_eq!(args.config, PathBuf::from("/etc/smartfans/config.toml"));
+        assert_eq!(args.hwmon_root, PathBuf::from("/sys/class/hwmon"));
+        assert_eq!(args.run_dir, PathBuf::from("/run/fanctld"));
+        assert_eq!(args.log_level, "info");
+    }
 }
