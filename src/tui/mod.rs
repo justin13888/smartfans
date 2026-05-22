@@ -380,4 +380,28 @@ mod tests {
         let rendered = format!("{:?}", terminal.backend().buffer());
         assert!(rendered.contains("Monitor"));
     }
+
+    #[tokio::test]
+    async fn every_tab_renders() {
+        let mut state = DaemonState::default();
+        state.commands.insert(GroupId::from("front"), 0.5);
+        state
+            .binding_rules
+            .insert(GroupId::from("front"), "cpu".to_owned());
+        let mut app = app_with_fake(state);
+        app.refresh().await;
+
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        for tab in [Tab::Monitor, Tab::Rules, Tab::Debug] {
+            app.current_tab = tab;
+            terminal.draw(|frame| app.draw(frame)).expect("draw");
+        }
+        // The rules tab also renders correctly while editing.
+        app.current_tab = Tab::Rules;
+        app.handle_key(key(KeyCode::Char('e')));
+        terminal
+            .draw(|frame| app.draw(frame))
+            .expect("draw editing");
+    }
 }

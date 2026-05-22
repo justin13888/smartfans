@@ -1,0 +1,32 @@
+# systemd unit for the smartfans fan-control daemon.
+#
+# Install:
+#   install -Dm755 target/release/smartfansd /usr/local/bin/smartfansd
+#   install -Dm644 dist/smartfansd.service /etc/systemd/system/smartfansd.service
+#   install -Dm644 dist/config.example.toml /etc/smartfans/config.toml
+#   systemctl daemon-reload && systemctl enable --now smartfansd
+
+[Unit]
+Description=smartfans fan-control daemon
+Documentation=https://github.com/justin13888/smartfans
+After=multi-user.target
+# Restart-loop backstop: at most StartLimitBurst starts per interval.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+# The daemon signals readiness with sd_notify after its first control tick.
+Type=notify
+ExecStart=/usr/local/bin/smartfansd --config /etc/smartfans/config.toml
+# The daemon must write /sys/class/hwmon/*/pwmN.
+User=root
+Restart=on-failure
+RestartSec=5
+# The control loop pings the watchdog every tick (~1 Hz).
+WatchdogSec=15
+# Creates /run/fanctld for the singleton lock, PWM-originals file, and socket.
+RuntimeDirectory=fanctld
+RuntimeDirectoryMode=0750
+
+[Install]
+WantedBy=multi-user.target
