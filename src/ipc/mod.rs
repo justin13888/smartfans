@@ -165,6 +165,17 @@ pub enum SafetyStatus {
     },
 }
 
+impl std::fmt::Display for SafetyStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ok => write!(f, "OK"),
+            Self::Warning { message } => write!(f, "WARNING — {message}"),
+            Self::SafeHigh { reason } => write!(f, "SAFE-HIGH — {reason}"),
+            Self::Released { reason } => write!(f, "RELEASED — {reason}"),
+        }
+    }
+}
+
 /// Source of a configuration reload, carried by a [`ReloadRequest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReloadSource {
