@@ -21,6 +21,7 @@
 //! safety, daemon, tui) are added as the implementation progresses.
 
 pub mod actuator;
+pub mod config;
 pub mod control;
 pub mod sensor;
 pub mod testkit;
@@ -28,6 +29,10 @@ pub mod types;
 
 pub use actuator::{
     Actuator, ActuatorError, ActuatorEvent, MockActuator, RealHwmonActuator, RecordingActuator,
+};
+pub use config::{
+    ChannelSpec, Config, ConfigError, DaemonConfig, FanGroupConfig, RuleConfig, SecondaryGroup,
+    TachChannel,
 };
 pub use control::{PiecewisePoint, ResponseCurve};
 pub use sensor::{

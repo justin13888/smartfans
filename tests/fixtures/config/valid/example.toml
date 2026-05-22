@@ -1,0 +1,63 @@
+# smartfans reference configuration.
+#
+# Sensor IDs follow "{chip}:{label}" — run `smartfansctl status --sensors`
+# on the target machine to discover the real IDs for your hardware.
+
+[daemon]
+poll_interval_ms = 1000
+max_consecutive_failures = 5
+min_stable_secs = 60
+ipc_socket_path = "/run/fanctld/sock"
+
+[sensor_aliases]
+cpu_tctl = "k10temp:Tctl"
+gpu_junction = "amdgpu:junction"
+nvme_composite = "nvme:Composite"
+
+[[fan_group]]
+id = "front_intake"
+channels = [{ hwmon = "nct6798", pwm = 1 }]
+tach_channel = { hwmon = "nct6798", fan = 1 }
+floor = 60
+ceiling = 255
+slew_normal = 2.0
+slew_emergency = 50.0
+dwell_secs = 30
+
+[[fan_group]]
+id = "top_exhaust"
+channels = [{ hwmon = "nct6798", pwm = 2 }]
+tach_channel = { hwmon = "nct6798", fan = 2 }
+floor = 50
+ceiling = 255
+slew_normal = 2.0
+slew_emergency = 50.0
+dwell_secs = 30
+
+[[rule]]
+sensor = "cpu_tctl"
+target_c = 75.0
+ceiling_c = 90.0
+curve = { type = "linear" }
+hysteresis_c = 2.0
+hard_limit_c = 95.0
+primary = "front_intake"
+secondary = { group = "top_exhaust", weight = 0.4 }
+
+[[rule]]
+sensor = "gpu_junction"
+target_c = 70.0
+ceiling_c = 95.0
+curve = { type = "quadratic" }
+hysteresis_c = 3.0
+hard_limit_c = 105.0
+primary = "top_exhaust"
+secondary = { group = "front_intake", weight = 0.3 }
+
+[[rule]]
+sensor = "nvme_composite"
+target_c = 55.0
+ceiling_c = 70.0
+curve = { type = "linear" }
+hysteresis_c = 2.0
+primary = "front_intake"
