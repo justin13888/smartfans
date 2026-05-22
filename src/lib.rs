@@ -24,6 +24,7 @@ pub mod actuator;
 pub mod config;
 pub mod control;
 pub mod ipc;
+pub mod safety;
 pub mod sensor;
 pub mod telemetry;
 pub mod testkit;
@@ -42,6 +43,10 @@ pub use control::{
 };
 pub use ipc::{
     DaemonState, IpcClient, IpcError, IpcServer, Request, Response, SafetyStatus, SensorSnapshot,
+};
+pub use safety::{
+    Clock, Escalation, FakeClock, Heartbeat, SafetyConfig, SafetyError, SafetyMonitor, SystemClock,
+    WatchdogHandle,
 };
 pub use sensor::{
     MockHwmonSource, RealHwmonSource, ReplayHwmonSource, SensorDescriptor, SensorError,
