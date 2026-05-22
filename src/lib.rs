@@ -20,9 +20,14 @@
 //! Further subsystems (sensor, actuator, control, config, telemetry, ipc,
 //! safety, daemon, tui) are added as the implementation progresses.
 
+pub mod sensor;
 pub mod testkit;
 pub mod types;
 
+pub use sensor::{
+    MockHwmonSource, RealHwmonSource, ReplayHwmonSource, SensorDescriptor, SensorError,
+    SensorSource,
+};
 pub use types::{
     Celsius, DutyCycle, FanCommands, GroupId, PwmChannel, Rpm, SensorId, SensorReading,
     SensorReadings, unix_millis_now,
