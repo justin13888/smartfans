@@ -15,3 +15,6 @@ test:
 
 coverage:
     cargo llvm-cov --fail-under-lines 80
+
+bench:
+    cargo bench
