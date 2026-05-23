@@ -82,6 +82,17 @@ with mock implementations, so almost everything runs with no real hardware.
 `smartfansd --hwmon-root <dir>` runs the whole daemon against a fake `hwmon`
 tree.
 
+## Documentation
+
+The full design and reference docs live in [`docs/`](docs/).
+
+| Group | Documents |
+| --- | --- |
+| Getting started | [setup.md](docs/setup.md) · [systemd.md](docs/systemd.md) · [tuning.md](docs/tuning.md) |
+| Reference | [architecture.md](docs/architecture.md) · [config.md](docs/config.md) · [ipc.md](docs/ipc.md) · [ctl.md](docs/ctl.md) · [tui.md](docs/tui.md) |
+| Subsystems | [sensor.md](docs/sensor.md) · [actuator.md](docs/actuator.md) · [control.md](docs/control.md) · [safety.md](docs/safety.md) · [telemetry.md](docs/telemetry.md) |
+| Operations | [characterization.md](docs/characterization.md) |
+
 ## License
 
 AGPL-3.0 — see [LICENSE](LICENSE) for details.
