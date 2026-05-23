@@ -57,6 +57,12 @@ enum CliCommand {
         #[arg(long)]
         cancel: bool,
     },
+    /// Characterize fan groups: sweep duties, log a CSV.
+    Characterize {
+        /// Characterization action.
+        #[command(subcommand)]
+        action: CharacterizeAction,
+    },
 }
 
 /// A `smartfansctl config` action.
@@ -69,6 +75,38 @@ enum ConfigAction {
         /// Path to the TOML configuration file.
         file: PathBuf,
     },
+}
+
+/// A `smartfansctl characterize` action.
+#[derive(Debug, Subcommand)]
+enum CharacterizeAction {
+    /// Start a sweep on the listed fan groups.
+    Start {
+        /// Fan groups to sweep, comma-separated (e.g. `front_intake,top_exhaust`).
+        #[arg(long, value_delimiter = ',', required = true)]
+        groups: Vec<String>,
+        /// Duty fractions to step through, comma-separated (e.g. `0.2,0.4,0.6`).
+        #[arg(
+            long,
+            value_delimiter = ',',
+            required = true,
+            num_args = 1..,
+        )]
+        duty_steps: Vec<f32>,
+        /// Seconds to hold each step.
+        #[arg(long, default_value_t = 180)]
+        hold_secs: u32,
+        /// Custom CSV output path (default: timestamped file under `/var/lib/smartfans`).
+        #[arg(long)]
+        csv: Option<PathBuf>,
+        /// Per-job sensor panic temperature, °C.
+        #[arg(long)]
+        abort_on_sensor_c: Option<f32>,
+    },
+    /// Print the current characterization status.
+    Status,
+    /// Cancel any in-progress characterization job.
+    Cancel,
 }
 
 #[tokio::main]
@@ -149,6 +187,66 @@ async fn run() -> Result<(), String> {
                 }
             }
         }
+        CliCommand::Characterize { action } => match action {
+            CharacterizeAction::Start {
+                groups,
+                duty_steps,
+                hold_secs,
+                csv,
+                abort_on_sensor_c,
+            } => {
+                let group_ids = groups.into_iter().map(GroupId::from).collect();
+                let (csv_path, total_secs) = client
+                    .start_characterization(
+                        group_ids,
+                        duty_steps,
+                        hold_secs,
+                        csv,
+                        abort_on_sensor_c,
+                    )
+                    .await
+                    .map_err(map_err)?;
+                eprintln!(
+                    "Characterization started: writing to {} (~{}s total)",
+                    csv_path.display(),
+                    total_secs,
+                );
+            }
+            CharacterizeAction::Status => {
+                let report = client
+                    .get_characterization_status()
+                    .await
+                    .map_err(map_err)?;
+                if cli.json {
+                    let json = serde_json::to_string_pretty(&serde_json::json!({
+                        "running": report.running,
+                        "current_step": report.current_step,
+                        "current_duty_fraction": report.current_duty_fraction,
+                        "seconds_remaining_in_step": report.seconds_remaining_in_step,
+                        "csv_path": report.csv_path,
+                    }))
+                    .map_err(|err| err.to_string())?;
+                    println!("{json}");
+                } else if report.running {
+                    println!(
+                        "step {} duty {:.0}% — {}s remaining — {}",
+                        report.current_step.unwrap_or(0),
+                        report.current_duty_fraction.unwrap_or(0.0) * 100.0,
+                        report.seconds_remaining_in_step.unwrap_or(0),
+                        report.csv_path.as_ref().map_or_else(
+                            || "(unknown CSV)".to_owned(),
+                            |p| p.display().to_string()
+                        ),
+                    );
+                } else {
+                    println!("no characterization in progress");
+                }
+            }
+            CharacterizeAction::Cancel => {
+                client.cancel_characterization().await.map_err(map_err)?;
+                eprintln!("Characterization cancel requested.");
+            }
+        },
     }
     Ok(())
 }

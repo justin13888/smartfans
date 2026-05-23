@@ -247,18 +247,44 @@ impl DebugTab {
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ DEBUG                                                            [1] [2] [3] │
 ├──────────────────────┬─────────────────────────────────────────────────────┤
-│ Fan group            │ Binding rule         │ Dwell lock             │       │
-├──────────────────────┼──────────────────────┼────────────────────────┤       │
-│ front_intake         │ cpu_tctl (78.3°C)    │ 12s remaining          │       │
-│ top_exhaust          │ gpu_junction (65°C)  │ unlocked               │       │
-├──────────────────────┴──────────────────────┴────────────────────────┤       │
-│ Safety: OK                                                           │       │
-├──────────────────────────────────────────────────────────────────────┤       │
-│ Recent duty changes:                                                 │       │
-│  [14:23:01] front_intake: 23.5% → 27.1%  (cpu_tctl exceeded target) │       │
-│  [14:22:31] front_intake: 20.0% → 23.5%  (cpu_tctl exceeded target) │       │
+│ Fan group            │ Binding rule         │                              │
+├──────────────────────┼──────────────────────┤                              │
+│ front_intake         │ cpu_tctl             │                              │
+│ top_exhaust          │ gpu_junction         │                              │
+├──────────────────────┴──────────────────────┴──────────────────────────────┤
+│ Safety: OK                                                                 │
+├────────────────────────────────────────────────────────────────────────────┤
+│ dPWM ↔ dT (5 min, n=287)                                                   │
+│  group ↓ \ sensor →     cpu_tctl  gpu_junction  nvme_composite             │
+│  front_intake             -0.62      -0.21         -0.08                   │
+│  top_exhaust              -0.09      -0.71            —                    │
+│  rear_exhaust             -0.34      -0.19          -0.42                  │
+├────────────────────────────────────────────────────────────────────────────┤
+│ Recent duty changes:                                                       │
+│  [14:23:01] front_intake: 23.5% → 27.1%                                    │
+│  [14:22:31] front_intake: 20.0% → 23.5%                                    │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
+
+### Correlation table
+
+The correlation block shows Pearson `r` between per-tick `dPWM` and per-tick
+`dT_smoothed` over the last ~5 minutes (300 frames at 1 Hz), per `(group,
+sensor)` pair *referenced by a binding rule*. A cell is `—` when fewer than
+8 non-zero `dPWM` samples are available — the user hasn't moved that group
+enough to compute a meaningful correlation.
+
+**Sign matters.** A negative `r` is what you want: "more PWM → cooler
+sensor". The strongest negative `r` per row is highlighted in **bold
+green**, identifying the fan that does the most observable work on each
+sensor. A near-zero or positive `r` for a `(group, sensor)` pair that a
+rule connects means that fan isn't actually doing meaningful work on that
+sensor — usually a sign the rule should be re-targeted or the fan is
+poorly positioned.
+
+The correlation values are computed in the TUI from the existing
+`DaemonState.history` (no new IPC). Bumping `HISTORY_FRAMES` to 300 in the
+daemon was the only data-plumbing change required.
 
 ---
 

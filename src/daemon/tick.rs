@@ -17,10 +17,16 @@ use crate::types::{
 };
 
 use super::ControlLoopError;
+use super::characterize::JobTickOutcome;
 use super::loopctx::{ActiveOverride, LoopCtx};
 
 /// Number of recent telemetry frames included in a [`DaemonState`] snapshot.
-const HISTORY_FRAMES: usize = 120;
+///
+/// Chosen to cover five minutes at the default 1 Hz poll interval — long
+/// enough for the TUI's `(dPWM, dT)` correlation view to find meaningful
+/// transitions but short enough to stay live (changes within a minute of a
+/// config tweak still show up).
+const HISTORY_FRAMES: usize = 300;
 
 /// Advance the control loop by one tick.
 ///
@@ -42,6 +48,12 @@ pub async fn control_tick(ctx: &mut LoopCtx, now: Instant) -> Result<(), Control
     ctx.ctrl_state = next_state;
     apply_overrides(&mut commands, &ctx.overrides, &ctx.config);
 
+    // Characterization preempts the controller for its target groups (other
+    // groups continue normal closed-loop control). The job tick may decide to
+    // terminate; if so, the final CSV row is still written below with the
+    // post-actuator-write tach readings.
+    let job_outcome = advance_characterization(ctx, now, &readings, &mut commands);
+
     // Heartbeat before the writes: it reflects this tick's intent. The tach
     // readings are the previous tick's (this tick's are read after the writes).
     ctx.tick_number += 1;
@@ -53,6 +65,8 @@ pub async fn control_tick(ctx: &mut LoopCtx, now: Instant) -> Result<(), Control
     let tachs = read_tachs(ctx);
     ctx.last_tachs.clone_from(&tachs);
 
+    finish_characterization(ctx, job_outcome, &readings, &commands, &tachs);
+
     let frame = build_frame(&readings, &commands, &tachs);
     ctx.ring.push(frame.clone());
     if let Some(csv) = ctx.csv.as_mut() {
@@ -62,6 +76,51 @@ pub async fn control_tick(ctx: &mut LoopCtx, now: Instant) -> Result<(), Control
     let snapshot = build_daemon_state(ctx, &readings, &commands, &tachs, now);
     *ctx.state.write().await = snapshot;
     Ok(())
+}
+
+/// If a characterization job is active, advance it and apply its per-group
+/// duty overrides to `commands`. Returns the outcome so the caller can write
+/// the CSV row after tachs are sampled.
+fn advance_characterization(
+    ctx: &mut LoopCtx,
+    now: Instant,
+    readings: &SensorReadings,
+    commands: &mut FanCommands,
+) -> Option<JobTickOutcome> {
+    let job = ctx.characterization.as_mut()?;
+    let outcome = job.advance(now, readings);
+    for (group, duty) in &outcome.overrides {
+        commands.insert(group.clone(), *duty);
+    }
+    Some(outcome)
+}
+
+/// Write the characterization CSV row (now that tachs are available) and drop
+/// the job if this tick was terminal.
+fn finish_characterization(
+    ctx: &mut LoopCtx,
+    outcome: Option<JobTickOutcome>,
+    readings: &SensorReadings,
+    commands: &FanCommands,
+    tachs: &HashMap<GroupId, Option<Rpm>>,
+) {
+    let Some(outcome) = outcome else { return };
+    let Some(job) = ctx.characterization.as_mut() else {
+        return;
+    };
+    if let Err(err) = job.write_csv_row(
+        &outcome,
+        commands,
+        readings,
+        &ctx.ctrl_state.smoothed,
+        tachs,
+    ) {
+        tracing::warn!(error = %err, "characterization CSV write failed");
+    }
+    if let Some(termination) = outcome.terminal {
+        tracing::info!(reason = termination.reason(), "characterization job ended",);
+        ctx.characterization = None;
+    }
 }
 
 /// Increment the miss count of every absent sensor; reset present ones.
@@ -233,6 +292,7 @@ fn build_daemon_state(
             })
             .collect(),
         history: ctx.ring.recent(HISTORY_FRAMES).cloned().collect(),
+        characterization: ctx.characterization.as_ref().map(|job| job.snapshot(now)),
     }
 }
 

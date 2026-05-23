@@ -1,6 +1,6 @@
 //! IPC client: a typed wrapper over a [`Transport`] for talking to the daemon.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tokio::net::UnixStream;
 
@@ -110,6 +110,78 @@ impl<T: Transport> IpcClient<T> {
         )
     }
 
+    /// Start a characterization sweep on the listed fan groups.
+    ///
+    /// Returns the resolved CSV path and the estimated total job duration on
+    /// success. The daemon validates every step against each group's
+    /// `[floor, ceiling]` and rejects the request if any step is out of band
+    /// or a job is already running.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError::DaemonError`] if validation fails or a job is
+    /// already running.
+    pub async fn start_characterization(
+        &mut self,
+        groups: Vec<GroupId>,
+        duty_steps: Vec<f32>,
+        hold_secs: u32,
+        csv_path: Option<PathBuf>,
+        abort_on_sensor_c: Option<f32>,
+    ) -> Result<(PathBuf, u64), IpcError> {
+        match self
+            .request(Request::StartCharacterization {
+                groups,
+                duty_steps,
+                hold_secs,
+                csv_path,
+                abort_on_sensor_c,
+            })
+            .await?
+        {
+            Response::CharacterizationStarted {
+                csv_path,
+                total_secs,
+            } => Ok((csv_path, total_secs)),
+            other => Err(interpret_failure(other)),
+        }
+    }
+
+    /// Cancel any in-progress characterization job.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] on a transport failure.
+    pub async fn cancel_characterization(&mut self) -> Result<(), IpcError> {
+        expect_ok(self.request(Request::CancelCharacterization).await?)
+    }
+
+    /// Fetch the status of the current characterization job (if any).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] on a transport failure.
+    pub async fn get_characterization_status(
+        &mut self,
+    ) -> Result<CharacterizationStatusReport, IpcError> {
+        match self.request(Request::GetCharacterizationStatus).await? {
+            Response::CharacterizationStatus {
+                running,
+                current_step,
+                current_duty_fraction,
+                seconds_remaining_in_step,
+                csv_path,
+            } => Ok(CharacterizationStatusReport {
+                running,
+                current_step,
+                current_duty_fraction,
+                seconds_remaining_in_step,
+                csv_path,
+            }),
+            other => Err(interpret_failure(other)),
+        }
+    }
+
     /// Send one request and receive its response.
     async fn request(&mut self, request: Request) -> Result<Response, IpcError> {
         let payload = serde_json::to_vec(&request)?;
@@ -135,6 +207,22 @@ fn interpret_failure(response: Response) -> IpcError {
             message: format!("unexpected daemon response: {other:?}"),
         },
     }
+}
+
+/// Plain-data view of a characterization status response, returned by
+/// [`IpcClient::get_characterization_status`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CharacterizationStatusReport {
+    /// `true` when a job is in progress.
+    pub running: bool,
+    /// Zero-based index of the current step.
+    pub current_step: Option<usize>,
+    /// Target duty fraction at the current step.
+    pub current_duty_fraction: Option<f32>,
+    /// Seconds remaining in the current step.
+    pub seconds_remaining_in_step: Option<u32>,
+    /// CSV path of the current job (when one is running).
+    pub csv_path: Option<PathBuf>,
 }
 
 #[cfg(test)]

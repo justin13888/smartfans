@@ -26,12 +26,21 @@ async fn spawn_server() -> (
     let config = Arc::new(RwLock::new("# integration config".to_owned()));
     let (reload_tx, reload_rx) = mpsc::channel(16);
     let (override_tx, override_rx) = mpsc::channel(16);
-    // Leak the override receiver: no test here sends an override, but the
-    // channel must stay open for the server's sender.
+    let (characterization_tx, characterization_rx) = mpsc::channel(16);
+    // Leak the override/characterization receivers: no test here sends those
+    // commands, but the channels must stay open for the server's senders.
     std::mem::forget(override_rx);
+    std::mem::forget(characterization_rx);
 
     let token = CancellationToken::new();
-    let server = IpcServer::new(socket.clone(), state, config, reload_tx, override_tx);
+    let server = IpcServer::new(
+        socket.clone(),
+        state,
+        config,
+        reload_tx,
+        override_tx,
+        characterization_tx,
+    );
     let server_token = token.clone();
     tokio::spawn(async move {
         let _ = server.run(server_token).await;

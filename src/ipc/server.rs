@@ -11,7 +11,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::transport::{Transport, UnixTransport};
 use super::{
-    DaemonState, IpcError, OverrideCommand, ReloadRequest, ReloadSource, Request, Response,
+    CharacterizationCommand, CharacterizationStartParams, DaemonState, IpcError, OverrideCommand,
+    ReloadRequest, ReloadSource, Request, Response,
 };
 
 /// Listens on a Unix-domain socket and dispatches requests to [`handle_request`].
@@ -26,6 +27,8 @@ pub struct IpcServer {
     reload_tx: mpsc::Sender<ReloadRequest>,
     /// Channel to apply or cancel a fan-group override.
     override_tx: mpsc::Sender<OverrideCommand>,
+    /// Channel to start or cancel a characterization job.
+    characterization_tx: mpsc::Sender<CharacterizationCommand>,
 }
 
 impl IpcServer {
@@ -37,6 +40,7 @@ impl IpcServer {
         config_toml: Arc<RwLock<String>>,
         reload_tx: mpsc::Sender<ReloadRequest>,
         override_tx: mpsc::Sender<OverrideCommand>,
+        characterization_tx: mpsc::Sender<CharacterizationCommand>,
     ) -> Self {
         Self {
             socket_path,
@@ -44,6 +48,7 @@ impl IpcServer {
             config_toml,
             reload_tx,
             override_tx,
+            characterization_tx,
         }
     }
 
@@ -76,9 +81,10 @@ impl IpcServer {
                         let config_toml = Arc::clone(&self.config_toml);
                         let reload_tx = self.reload_tx.clone();
                         let override_tx = self.override_tx.clone();
+                        let characterization_tx = self.characterization_tx.clone();
                         tokio::spawn(async move {
                             if let Err(err) = serve_connection(
-                                stream, state, config_toml, reload_tx, override_tx,
+                                stream, state, config_toml, reload_tx, override_tx, characterization_tx,
                             )
                             .await
                             {
@@ -108,6 +114,7 @@ pub async fn handle_request(
     config_toml: &RwLock<String>,
     reload_tx: &mpsc::Sender<ReloadRequest>,
     override_tx: &mpsc::Sender<OverrideCommand>,
+    characterization_tx: &mpsc::Sender<CharacterizationCommand>,
 ) -> Response {
     match request {
         Request::GetState => Response::State(Box::new(state.read().await.clone())),
@@ -116,22 +123,34 @@ pub async fn handle_request(
             toml: config_toml.read().await.clone(),
         },
 
-        Request::SetConfig { toml } => match crate::config::parse(&toml) {
-            Ok(_) => {
-                send_reload(
-                    reload_tx,
-                    ReloadRequest {
-                        source: ReloadSource::Inline(toml),
-                    },
-                )
-                .await
+        Request::SetConfig { toml } => {
+            if state.read().await.characterization.is_some() {
+                return Response::Error {
+                    message: "cannot apply config while characterization is running".to_owned(),
+                };
             }
-            Err(err) => Response::Error {
-                message: err.to_string(),
-            },
-        },
+            match crate::config::parse(&toml) {
+                Ok(_) => {
+                    send_reload(
+                        reload_tx,
+                        ReloadRequest {
+                            source: ReloadSource::Inline(toml),
+                        },
+                    )
+                    .await
+                }
+                Err(err) => Response::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
 
         Request::Reload => {
+            if state.read().await.characterization.is_some() {
+                return Response::Error {
+                    message: "cannot reload while characterization is running".to_owned(),
+                };
+            }
             send_reload(
                 reload_tx,
                 ReloadRequest {
@@ -162,6 +181,65 @@ pub async fn handle_request(
                 Response::Ok
             }
         }
+
+        Request::StartCharacterization {
+            groups,
+            duty_steps,
+            hold_secs,
+            csv_path,
+            abort_on_sensor_c,
+        } => {
+            if state.read().await.characterization.is_some() {
+                return Response::Error {
+                    message: "a characterization job is already running".to_owned(),
+                };
+            }
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            let command = CharacterizationCommand::Start {
+                params: CharacterizationStartParams {
+                    groups,
+                    duty_steps,
+                    hold_secs,
+                    csv_path,
+                    abort_on_sensor_c,
+                },
+                reply: reply_tx,
+            };
+            if characterization_tx.send(command).await.is_err() {
+                return shutting_down();
+            }
+            match reply_rx.await {
+                Ok(Ok(result)) => Response::CharacterizationStarted {
+                    csv_path: result.csv_path,
+                    total_secs: result.total_secs,
+                },
+                Ok(Err(message)) => Response::Error { message },
+                Err(_) => shutting_down(),
+            }
+        }
+
+        Request::CancelCharacterization => {
+            if characterization_tx
+                .send(CharacterizationCommand::Cancel)
+                .await
+                .is_err()
+            {
+                shutting_down()
+            } else {
+                Response::Ok
+            }
+        }
+
+        Request::GetCharacterizationStatus => {
+            let snap = state.read().await.characterization.clone();
+            Response::CharacterizationStatus {
+                running: snap.is_some(),
+                current_step: snap.as_ref().map(|s| s.current_step),
+                current_duty_fraction: snap.as_ref().map(|s| s.current_duty_fraction),
+                seconds_remaining_in_step: snap.as_ref().map(|s| s.seconds_remaining_in_step),
+                csv_path: snap.as_ref().map(|s| s.csv_path.clone()),
+            }
+        }
     }
 }
 
@@ -188,6 +266,7 @@ async fn serve_connection(
     config_toml: Arc<RwLock<String>>,
     reload_tx: mpsc::Sender<ReloadRequest>,
     override_tx: mpsc::Sender<OverrideCommand>,
+    characterization_tx: mpsc::Sender<CharacterizationCommand>,
 ) -> Result<(), IpcError> {
     let mut transport = UnixTransport::new(stream);
     loop {
@@ -199,7 +278,15 @@ async fn serve_connection(
 
         let response = match serde_json::from_slice::<Request>(&frame) {
             Ok(request) => {
-                handle_request(request, &state, &config_toml, &reload_tx, &override_tx).await
+                handle_request(
+                    request,
+                    &state,
+                    &config_toml,
+                    &reload_tx,
+                    &override_tx,
+                    &characterization_tx,
+                )
+                .await
             }
             Err(err) => Response::Error {
                 message: format!("malformed request: {err}"),
@@ -286,11 +373,14 @@ primary = "front"
         mpsc::Receiver<ReloadRequest>,
         mpsc::Sender<OverrideCommand>,
         mpsc::Receiver<OverrideCommand>,
+        mpsc::Sender<CharacterizationCommand>,
+        mpsc::Receiver<CharacterizationCommand>,
     ) {
         let mut daemon_state = DaemonState::default();
         daemon_state.commands.insert(GroupId::from("front"), 0.5);
         let (reload_tx, reload_rx) = mpsc::channel(4);
         let (override_tx, override_rx) = mpsc::channel(4);
+        let (characterization_tx, characterization_rx) = mpsc::channel(4);
         (
             RwLock::new(daemon_state),
             RwLock::new(VALID_CONFIG.to_owned()),
@@ -298,14 +388,23 @@ primary = "front"
             reload_rx,
             override_tx,
             override_rx,
+            characterization_tx,
+            characterization_rx,
         )
     }
 
     #[tokio::test]
     async fn get_state_returns_the_shared_state() {
-        let (state, toml, reload_tx, _rr, override_tx, _or) = fixtures();
-        let response =
-            handle_request(Request::GetState, &state, &toml, &reload_tx, &override_tx).await;
+        let (state, toml, reload_tx, _rr, override_tx, _or, characterization_tx, _cr) = fixtures();
+        let response = handle_request(
+            Request::GetState,
+            &state,
+            &toml,
+            &reload_tx,
+            &override_tx,
+            &characterization_tx,
+        )
+        .await;
         match response {
             Response::State(returned) => {
                 assert!(returned.commands.contains_key(&GroupId::from("front")));
@@ -316,9 +415,16 @@ primary = "front"
 
     #[tokio::test]
     async fn get_config_returns_the_toml_text() {
-        let (state, toml, reload_tx, _rr, override_tx, _or) = fixtures();
-        let response =
-            handle_request(Request::GetConfig, &state, &toml, &reload_tx, &override_tx).await;
+        let (state, toml, reload_tx, _rr, override_tx, _or, characterization_tx, _cr) = fixtures();
+        let response = handle_request(
+            Request::GetConfig,
+            &state,
+            &toml,
+            &reload_tx,
+            &override_tx,
+            &characterization_tx,
+        )
+        .await;
         assert_eq!(
             response,
             Response::Config {
@@ -329,7 +435,8 @@ primary = "front"
 
     #[tokio::test]
     async fn set_config_validates_and_enqueues_a_reload() {
-        let (state, toml, reload_tx, mut reload_rx, override_tx, _or) = fixtures();
+        let (state, toml, reload_tx, mut reload_rx, override_tx, _or, characterization_tx, _cr) =
+            fixtures();
         let response = handle_request(
             Request::SetConfig {
                 toml: VALID_CONFIG.to_owned(),
@@ -338,6 +445,7 @@ primary = "front"
             &toml,
             &reload_tx,
             &override_tx,
+            &characterization_tx,
         )
         .await;
         assert_eq!(response, Response::Ok);
@@ -347,7 +455,7 @@ primary = "front"
 
     #[tokio::test]
     async fn set_config_rejects_invalid_toml() {
-        let (state, toml, reload_tx, _rr, override_tx, _or) = fixtures();
+        let (state, toml, reload_tx, _rr, override_tx, _or, characterization_tx, _cr) = fixtures();
         let response = handle_request(
             Request::SetConfig {
                 toml: "this is not = valid".to_owned(),
@@ -356,6 +464,7 @@ primary = "front"
             &toml,
             &reload_tx,
             &override_tx,
+            &characterization_tx,
         )
         .await;
         assert!(matches!(response, Response::Error { .. }));
@@ -363,9 +472,17 @@ primary = "front"
 
     #[tokio::test]
     async fn reload_enqueues_a_from_disk_request() {
-        let (state, toml, reload_tx, mut reload_rx, override_tx, _or) = fixtures();
-        let response =
-            handle_request(Request::Reload, &state, &toml, &reload_tx, &override_tx).await;
+        let (state, toml, reload_tx, mut reload_rx, override_tx, _or, characterization_tx, _cr) =
+            fixtures();
+        let response = handle_request(
+            Request::Reload,
+            &state,
+            &toml,
+            &reload_tx,
+            &override_tx,
+            &characterization_tx,
+        )
+        .await;
         assert_eq!(response, Response::Ok);
         assert!(matches!(
             reload_rx.try_recv().expect("reload queued").source,
@@ -375,7 +492,8 @@ primary = "front"
 
     #[tokio::test]
     async fn override_of_known_group_is_enqueued() {
-        let (state, toml, reload_tx, _rr, override_tx, mut override_rx) = fixtures();
+        let (state, toml, reload_tx, _rr, override_tx, mut override_rx, characterization_tx, _cr) =
+            fixtures();
         let response = handle_request(
             Request::Override {
                 group: GroupId::from("front"),
@@ -386,6 +504,7 @@ primary = "front"
             &toml,
             &reload_tx,
             &override_tx,
+            &characterization_tx,
         )
         .await;
         assert_eq!(response, Response::Ok);
@@ -396,7 +515,7 @@ primary = "front"
 
     #[tokio::test]
     async fn override_of_unknown_group_is_rejected() {
-        let (state, toml, reload_tx, _rr, override_tx, _or) = fixtures();
+        let (state, toml, reload_tx, _rr, override_tx, _or, characterization_tx, _cr) = fixtures();
         let response = handle_request(
             Request::Override {
                 group: GroupId::from("ghost"),
@@ -407,8 +526,71 @@ primary = "front"
             &toml,
             &reload_tx,
             &override_tx,
+            &characterization_tx,
         )
         .await;
         assert!(matches!(response, Response::Error { .. }));
+    }
+
+    #[tokio::test]
+    async fn reload_is_rejected_while_characterizing() {
+        let (state, toml, reload_tx, _rr, override_tx, _or, characterization_tx, _cr) = fixtures();
+        // Stamp the state as if a job is in progress.
+        state.write().await.characterization = Some(crate::ipc::CharacterizationSnapshot {
+            groups: vec![GroupId::from("front")],
+            current_step: 0,
+            total_steps: 3,
+            current_duty_fraction: 0.3,
+            seconds_remaining_in_step: 60,
+            csv_path: std::path::PathBuf::from("/tmp/x.csv"),
+        });
+        let response = handle_request(
+            Request::Reload,
+            &state,
+            &toml,
+            &reload_tx,
+            &override_tx,
+            &characterization_tx,
+        )
+        .await;
+        assert!(matches!(response, Response::Error { .. }));
+    }
+
+    #[tokio::test]
+    async fn cancel_characterization_enqueues_a_cancel() {
+        let (state, toml, reload_tx, _rr, override_tx, _or, characterization_tx, mut cr) =
+            fixtures();
+        let response = handle_request(
+            Request::CancelCharacterization,
+            &state,
+            &toml,
+            &reload_tx,
+            &override_tx,
+            &characterization_tx,
+        )
+        .await;
+        assert_eq!(response, Response::Ok);
+        assert!(matches!(
+            cr.try_recv().expect("cancel queued"),
+            CharacterizationCommand::Cancel,
+        ));
+    }
+
+    #[tokio::test]
+    async fn get_characterization_status_reports_no_job_when_idle() {
+        let (state, toml, reload_tx, _rr, override_tx, _or, characterization_tx, _cr) = fixtures();
+        let response = handle_request(
+            Request::GetCharacterizationStatus,
+            &state,
+            &toml,
+            &reload_tx,
+            &override_tx,
+            &characterization_tx,
+        )
+        .await;
+        match response {
+            Response::CharacterizationStatus { running, .. } => assert!(!running),
+            other => panic!("expected CharacterizationStatus, got {other:?}"),
+        }
     }
 }

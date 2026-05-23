@@ -4,6 +4,7 @@
 //! subsystem together — safety monitor, IPC server, config watcher, signal
 //! handling — and supervises the control loop with restart-on-failure backoff.
 
+pub(crate) mod characterize;
 mod loopctx;
 mod resolve;
 mod signals;
@@ -24,9 +25,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::actuator::Actuator;
 use crate::config::{self, Config};
-use crate::ipc::{DaemonState, IpcServer, OverrideCommand, ReloadRequest, ReloadSource};
+use crate::ipc::{
+    CharacterizationCommand, CharacterizationStartResult, DaemonState, IpcServer, OverrideCommand,
+    ReloadRequest, ReloadSource,
+};
 use crate::safety::{SafetyMonitor, SystemClock};
 use crate::sensor::SensorSource;
+
+use characterize::CharacterizationJob;
 
 /// Errors that abort daemon startup or end the supervisor.
 #[derive(Debug, thiserror::Error)]
@@ -115,6 +121,8 @@ pub async fn run(
 
     let (reload_tx, mut reload_rx) = mpsc::channel::<ReloadRequest>(32);
     let (override_tx, mut override_rx) = mpsc::channel::<OverrideCommand>(32);
+    let (characterization_tx, mut characterization_rx) =
+        mpsc::channel::<CharacterizationCommand>(8);
 
     // Safety monitor on its own task.
     let safety_shutdown = CancellationToken::new();
@@ -134,6 +142,7 @@ pub async fn run(
         Arc::clone(&shared_toml),
         reload_tx.clone(),
         override_tx,
+        characterization_tx,
     );
     let ipc_shutdown = shutdown.clone();
     tokio::spawn(async move {
@@ -189,6 +198,7 @@ pub async fn run(
             &safety_shutdown,
             &mut reload_rx,
             &mut override_rx,
+            &mut characterization_rx,
             &config_path,
             &hwmon_root,
             &shared_toml,
@@ -245,6 +255,7 @@ async fn run_control_loop(
     safety_shutdown: &CancellationToken,
     reload_rx: &mut mpsc::Receiver<ReloadRequest>,
     override_rx: &mut mpsc::Receiver<OverrideCommand>,
+    characterization_rx: &mut mpsc::Receiver<CharacterizationCommand>,
     config_path: &Path,
     hwmon_root: &Path,
     shared_toml: &Arc<RwLock<String>>,
@@ -276,6 +287,52 @@ async fn run_control_loop(
             Some(command) = override_rx.recv() => {
                 apply_override(ctx, command);
             }
+            Some(command) = characterization_rx.recv() => {
+                apply_characterization_command(ctx, command);
+            }
+        }
+    }
+}
+
+/// Handle a characterization command from the IPC layer.
+///
+/// `Start` validates the request, opens the CSV, and replaces
+/// `ctx.characterization` with the new job. `Cancel` marks any active job for
+/// termination on the next tick (the final CSV row is still written before
+/// the job is dropped).
+fn apply_characterization_command(ctx: &mut LoopCtx, command: CharacterizationCommand) {
+    match command {
+        CharacterizationCommand::Start { params, reply } => {
+            if ctx.characterization.is_some() {
+                let _ = reply.send(Err("a characterization job is already running".to_owned()));
+                return;
+            }
+            let current = ctx.ctrl_state.current_duty.clone();
+            let result =
+                CharacterizationJob::start(params, &ctx.config, &current, 100.0, Instant::now());
+            match result {
+                Ok((job, started)) => {
+                    tracing::info!(
+                        csv = %job.csv_path().display(),
+                        total_secs = job.total_secs(),
+                        "characterization started",
+                    );
+                    ctx.characterization = Some(job);
+                    let _ = reply.send(Ok(CharacterizationStartResult {
+                        csv_path: started.csv_path,
+                        total_secs: started.total_secs,
+                    }));
+                }
+                Err(message) => {
+                    let _ = reply.send(Err(message));
+                }
+            }
+        }
+        CharacterizationCommand::Cancel => {
+            if let Some(job) = ctx.characterization.as_mut() {
+                tracing::info!("characterization cancelled");
+                job.cancel();
+            }
         }
     }
 }
@@ -288,6 +345,10 @@ async fn apply_reload(
     hwmon_root: &Path,
     shared_toml: &Arc<RwLock<String>>,
 ) {
+    if ctx.characterization.is_some() {
+        tracing::warn!("rejecting config reload while characterization is running");
+        return;
+    }
     let loaded = match &request.source {
         ReloadSource::FromDisk => match std::fs::read_to_string(config_path) {
             Ok(text) => config::parse(&text).map(|cfg| (cfg, text)),

@@ -17,6 +17,7 @@ use crate::telemetry::{CsvWriter, RingBuffer};
 use crate::types::{GroupId, Rpm, SensorId};
 
 use super::DaemonError;
+use super::characterize::CharacterizationJob;
 use super::resolve::{ResolvedChannels, resolve_channels};
 
 /// History window retained in the telemetry ring buffer.
@@ -65,6 +66,8 @@ pub struct LoopCtx {
     pub(crate) last_tachs: HashMap<GroupId, Option<Rpm>>,
     /// Monotonically increasing tick counter.
     pub(crate) tick_number: u64,
+    /// In-progress characterization job, if any.
+    pub(crate) characterization: Option<CharacterizationJob>,
 }
 
 impl LoopCtx {
@@ -112,6 +115,7 @@ impl LoopCtx {
             miss_counts: HashMap::new(),
             last_tachs: HashMap::new(),
             tick_number: 0,
+            characterization: None,
         })
     }
 

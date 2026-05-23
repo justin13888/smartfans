@@ -9,7 +9,7 @@ mod client;
 mod server;
 mod transport;
 
-pub use client::IpcClient;
+pub use client::{CharacterizationStatusReport, IpcClient};
 pub use server::{IpcServer, handle_request};
 pub use transport::{InMemoryTransport, MAX_FRAME_SIZE, Transport, UnixTransport};
 
@@ -86,6 +86,31 @@ pub enum Request {
         /// Override lifetime in seconds, or `None` for indefinite.
         timeout_secs: Option<u64>,
     },
+    /// Start a characterization sweep on the listed fan groups. Other groups
+    /// continue normal closed-loop control. Rejected if a job is already
+    /// running or any step is outside a target group's `[floor, ceiling]`.
+    StartCharacterization {
+        /// Fan groups to sweep.
+        groups: Vec<GroupId>,
+        /// Duty fractions to step through, in `[0, 1]`. Each must lie within
+        /// every target group's `[floor, ceiling]` band once expanded.
+        duty_steps: Vec<f32>,
+        /// Seconds to hold each step before advancing.
+        hold_secs: u32,
+        /// Optional CSV output path. `None` defaults to a timestamped file
+        /// under `/var/lib/smartfans`.
+        csv_path: Option<PathBuf>,
+        /// Optional per-job sensor panic temperature, °C. `None` defaults to
+        /// the minimum of each rule's `hard_limit_c` (or `ceiling_c + 10`
+        /// when no hard limit is configured).
+        abort_on_sensor_c: Option<f32>,
+    },
+    /// Cancel any in-progress characterization job. Groups under test return
+    /// to normal closed-loop control on the next tick.
+    CancelCharacterization,
+    /// Return the current characterization job's status. The status reports
+    /// `running = false` when no job is in progress.
+    GetCharacterizationStatus,
 }
 
 /// A response the daemon sends to a client.
@@ -109,6 +134,27 @@ pub enum Response {
         /// A human-readable error message.
         message: String,
     },
+    /// A characterization job started successfully.
+    CharacterizationStarted {
+        /// Filesystem path the CSV rows are being written to.
+        csv_path: PathBuf,
+        /// Estimated total job duration, seconds.
+        total_secs: u64,
+    },
+    /// Status of the current characterization job, or `running = false` when
+    /// none is in progress.
+    CharacterizationStatus {
+        /// Whether a job is in progress.
+        running: bool,
+        /// Zero-based index of the current step.
+        current_step: Option<usize>,
+        /// Target duty fraction at the current step.
+        current_duty_fraction: Option<f32>,
+        /// Seconds remaining in the current step.
+        seconds_remaining_in_step: Option<u32>,
+        /// CSV output path of the current job (when one is in progress).
+        csv_path: Option<PathBuf>,
+    },
 }
 
 /// A complete daemon state snapshot, returned by [`Request::GetState`].
@@ -130,6 +176,25 @@ pub struct DaemonState {
     pub overrides: HashMap<GroupId, Option<u64>>,
     /// Recent telemetry frames, oldest first.
     pub history: Vec<TelemetryFrame>,
+    /// Current characterization job (when one is running).
+    pub characterization: Option<CharacterizationSnapshot>,
+}
+
+/// Status of a running characterization job, embedded in [`DaemonState`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CharacterizationSnapshot {
+    /// Fan groups currently under test.
+    pub groups: Vec<GroupId>,
+    /// Zero-based index of the current step.
+    pub current_step: usize,
+    /// Number of steps in the job.
+    pub total_steps: usize,
+    /// Target duty fraction of the current step.
+    pub current_duty_fraction: f32,
+    /// Seconds remaining in the current step.
+    pub seconds_remaining_in_step: u32,
+    /// CSV output path.
+    pub csv_path: PathBuf,
 }
 
 /// One sensor's most recent reading.
@@ -201,4 +266,45 @@ pub struct OverrideCommand {
     pub duty_fraction: Option<f32>,
     /// Override lifetime in seconds, or `None` for indefinite.
     pub timeout_secs: Option<u64>,
+}
+
+/// Parameters for [`Request::StartCharacterization`], decoded into the form
+/// the daemon's main loop consumes.
+#[derive(Debug, Clone)]
+pub struct CharacterizationStartParams {
+    /// Fan groups to sweep.
+    pub groups: Vec<GroupId>,
+    /// Duty fractions to step through.
+    pub duty_steps: Vec<f32>,
+    /// Seconds to hold each step.
+    pub hold_secs: u32,
+    /// CSV output path (`None` → default).
+    pub csv_path: Option<PathBuf>,
+    /// Per-job sensor panic temperature (`None` → derive from safety config).
+    pub abort_on_sensor_c: Option<f32>,
+}
+
+/// Result of a successful [`CharacterizationCommand::Start`].
+#[derive(Debug, Clone)]
+pub struct CharacterizationStartResult {
+    /// CSV path the job is writing to.
+    pub csv_path: PathBuf,
+    /// Estimated total duration.
+    pub total_secs: u64,
+}
+
+/// A characterization command sent from the IPC handler to the daemon's main
+/// loop. The reply is delivered through the embedded one-shot channel so the
+/// client receives validation errors synchronously.
+#[derive(Debug)]
+pub enum CharacterizationCommand {
+    /// Start a new job.
+    Start {
+        /// The decoded start parameters.
+        params: CharacterizationStartParams,
+        /// Reply channel: `Ok(...)` on success, `Err(message)` on rejection.
+        reply: tokio::sync::oneshot::Sender<Result<CharacterizationStartResult, String>>,
+    },
+    /// Cancel any in-progress job.
+    Cancel,
 }

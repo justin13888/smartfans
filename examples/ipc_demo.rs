@@ -29,8 +29,16 @@ async fn main() -> eyre::Result<()> {
     let config_toml = Arc::new(RwLock::new("# demo config\n".to_owned()));
     let (reload_tx, mut reload_rx) = mpsc::channel(8);
     let (override_tx, _override_rx) = mpsc::channel(8);
+    let (characterization_tx, _characterization_rx) = mpsc::channel(8);
 
-    let server = IpcServer::new(socket.clone(), state, config_toml, reload_tx, override_tx);
+    let server = IpcServer::new(
+        socket.clone(),
+        state,
+        config_toml,
+        reload_tx,
+        override_tx,
+        characterization_tx,
+    );
     let token = CancellationToken::new();
     let server_token = token.clone();
     let handle = tokio::spawn(async move { server.run(server_token).await });

@@ -44,7 +44,8 @@ pub use control::{
     SlewLimiter,
 };
 pub use ipc::{
-    DaemonState, IpcClient, IpcError, IpcServer, Request, Response, SafetyStatus, SensorSnapshot,
+    CharacterizationSnapshot, CharacterizationStatusReport, DaemonState, IpcClient, IpcError,
+    IpcServer, Request, Response, SafetyStatus, SensorSnapshot,
 };
 pub use safety::{
     Clock, Escalation, FakeClock, Heartbeat, SafetyConfig, SafetyError, SafetyMonitor, SystemClock,

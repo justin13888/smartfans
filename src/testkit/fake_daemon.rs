@@ -1,5 +1,7 @@
 //! [`FakeDaemon`] — serves canned IPC responses for client and TUI tests.
 
+use std::path::PathBuf;
+
 use crate::ipc::{DaemonState, InMemoryTransport, Request, Response, Transport};
 
 /// A stand-in daemon that answers IPC requests with canned data.
@@ -14,6 +16,8 @@ pub struct FakeDaemon {
     config_toml: String,
     /// Response returned for [`Request::SetConfig`].
     set_config_response: Response,
+    /// Response returned for [`Request::StartCharacterization`].
+    start_characterization_response: Response,
 }
 
 impl FakeDaemon {
@@ -24,6 +28,10 @@ impl FakeDaemon {
             state,
             config_toml: String::new(),
             set_config_response: Response::Ok,
+            start_characterization_response: Response::CharacterizationStarted {
+                csv_path: PathBuf::from("/tmp/characterize.csv"),
+                total_secs: 0,
+            },
         }
     }
 
@@ -41,6 +49,20 @@ impl FakeDaemon {
         self
     }
 
+    /// Make [`Request::StartCharacterization`] fail with the given error.
+    #[must_use]
+    pub fn with_start_characterization_error(mut self, message: String) -> Self {
+        self.start_characterization_response = Response::Error { message };
+        self
+    }
+
+    /// Set the response returned for [`Request::StartCharacterization`].
+    #[must_use]
+    pub fn with_start_characterization_response(mut self, response: Response) -> Self {
+        self.start_characterization_response = response;
+        self
+    }
+
     /// Serve requests on `transport` until the peer disconnects.
     ///
     /// Intended to be spawned as a Tokio task.
@@ -52,7 +74,22 @@ impl FakeDaemon {
                     toml: self.config_toml.clone(),
                 },
                 Ok(Request::SetConfig { .. }) => self.set_config_response.clone(),
-                Ok(Request::Reload | Request::Override { .. }) => Response::Ok,
+                Ok(
+                    Request::Reload | Request::Override { .. } | Request::CancelCharacterization,
+                ) => Response::Ok,
+                Ok(Request::StartCharacterization { .. }) => {
+                    self.start_characterization_response.clone()
+                }
+                Ok(Request::GetCharacterizationStatus) => {
+                    let snap = self.state.characterization.as_ref();
+                    Response::CharacterizationStatus {
+                        running: snap.is_some(),
+                        current_step: snap.map(|s| s.current_step),
+                        current_duty_fraction: snap.map(|s| s.current_duty_fraction),
+                        seconds_remaining_in_step: snap.map(|s| s.seconds_remaining_in_step),
+                        csv_path: snap.map(|s| s.csv_path.clone()),
+                    }
+                }
                 Err(err) => Response::Error {
                     message: format!("malformed request: {err}"),
                 },
