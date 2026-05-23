@@ -308,8 +308,7 @@ fn apply_characterization_command(ctx: &mut LoopCtx, command: CharacterizationCo
                 return;
             }
             let current = ctx.ctrl_state.current_duty.clone();
-            let result =
-                CharacterizationJob::start(params, &ctx.config, &current, 100.0, Instant::now());
+            let result = CharacterizationJob::start(params, &ctx.config, &current, Instant::now());
             match result {
                 Ok((job, started)) => {
                     tracing::info!(

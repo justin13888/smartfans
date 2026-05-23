@@ -145,7 +145,6 @@ impl CharacterizationJob {
         params: CharacterizationStartParams,
         config: &Config,
         current_commands: &FanCommands,
-        default_panic_c: f32,
         now: Instant,
     ) -> Result<(Self, CharacterizationStartResult), String> {
         if params.groups.is_empty() {
@@ -211,7 +210,6 @@ impl CharacterizationJob {
             })
             .collect::<Vec<_>>();
 
-        let _ = default_panic_c; // reserved for future global override; per-rule limits are authoritative
         let sensor_columns = config
             .rules
             .iter()
@@ -541,7 +539,6 @@ hard_limit_c = 95.0
             params(dir.path().join("c.csv"), vec![0.1, 0.5], 2),
             &cfg,
             &FanCommands::new(),
-            100.0,
             Instant::now(),
         )
         .expect_err("should reject");
@@ -555,7 +552,6 @@ hard_limit_c = 95.0
             params(dir.path().join("c.csv"), vec![], 2),
             &cfg(),
             &FanCommands::new(),
-            100.0,
             Instant::now(),
         )
         .expect_err("should reject");
@@ -571,7 +567,6 @@ hard_limit_c = 95.0
             params(csv.clone(), vec![0.3, 0.5, 0.7], 2),
             &cfg,
             &FanCommands::new(),
-            100.0,
             Instant::now(),
         )
         .expect("start");
@@ -614,7 +609,6 @@ hard_limit_c = 95.0
             params(csv.clone(), vec![0.3, 0.5], 5),
             &cfg,
             &FanCommands::new(),
-            100.0,
             Instant::now(),
         )
         .expect("start");
@@ -637,7 +631,6 @@ hard_limit_c = 95.0
             params(csv, vec![0.3, 0.5], 5),
             &cfg,
             &FanCommands::new(),
-            100.0,
             Instant::now(),
         )
         .expect("start");
