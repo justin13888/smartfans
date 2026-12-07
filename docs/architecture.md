@@ -272,3 +272,73 @@ Tokio interval (poll_interval_ms)
 | Tracing spans | Each subsystem uses a named span: `sensor`, `actuator`, `control`, `safety`, `ipc` |
 | Timestamps | `std::time::Instant` internally; `std::time::SystemTime` only for CSV/IPC serialization |
 | Serde | `serde::Serialize` + `serde::Deserialize` on all IPC-visible types; `#[serde(rename_all = "snake_case")]` throughout |
+
+---
+
+## 8. Test-driven architecture
+
+Every subsystem in `src/` is built to be exercisable without real
+hardware. This is not an optional nicety — it is the constraint that
+shapes the module boundaries.
+
+The pattern is the same in every subsystem:
+
+- A **trait** defines the I/O surface (`SensorSource`, `Actuator`,
+  `Transport`, `Clock`).
+- A **real** implementation that talks to the kernel, the filesystem,
+  or the system clock.
+- A **mock** implementation driven by canned data, used in unit tests.
+- Often a **replay** or **recording** variant for golden tests and
+  post-mortem analysis (CSV-driven sensor playback, write-capturing
+  actuator wrapper, in-memory IPC transport).
+
+Higher layers take their dependencies as `Arc<dyn Trait>`, never by
+concrete type, so a test can swap a real implementation for a mock with
+a single line. The daemon's main loop is type-identical whether it's
+running against `/sys/class/hwmon/*/pwmN` or a tmpfs directory created
+by `src/testkit/sysfs.rs`.
+
+The payoff is the golden replay test (`tests/control_golden.rs`): the
+control logic is a pure function, so its output for a fixed input is
+deterministic, so a CSV of real sensor data from a live session
+produces a CSV of fan commands that is byte-for-byte stable across
+runs. When the controller is changed, the diff in the golden file *is*
+the review. End-to-end hardware verification is reduced to one
+final smoke test on a real machine.
+
+## 9. Module dependency map
+
+```
+              ┌────────────────┐
+              │   types.rs     │  (Celsius, DutyCycle, SensorId, …)
+              └───┬─────────┬──┘
+                  │         │
+        ┌─────────▼──┐  ┌───▼──────────┐
+        │   sensor   │  │   actuator   │
+        └─────┬──────┘  └──┬───────────┘
+              │            │
+        ┌─────▼────────────▼─────┐    ┌──────────────┐
+        │         control        │◀───│    config    │
+        └────────────┬───────────┘    └──────┬───────┘
+                     │                       │
+              ┌──────▼───────┐               │
+              │    safety    │               │
+              └──────┬───────┘               │
+                     │                       │
+              ┌──────▼───────────────────────▼──┐
+              │            daemon               │  (control loop, supervisor)
+              └────────┬───────────────────┬────┘
+                       │                   │
+              ┌────────▼─────┐     ┌───────▼──────┐
+              │  telemetry   │     │     ipc      │
+              └──────────────┘     └───┬──────────┘
+                                       │
+                              ┌────────▼─────────┐
+                              │   tui  /  ctl    │
+                              └──────────────────┘
+```
+
+Arrows are "uses". The graph is a DAG by construction — no module
+imports anything above it. `testkit` is the only module that crosses
+layers, and it is `#[cfg(any(test, feature = "testkit"))]`-gated so it
+never lands in the release binary.

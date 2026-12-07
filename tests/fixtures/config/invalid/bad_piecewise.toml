@@ -1,0 +1,19 @@
+[sensor_aliases]
+cpu = "k10temp:Tctl"
+
+[[fan_group]]
+id = "front"
+channels = [{ hwmon = "nct6798", pwm = 1 }]
+floor = 60
+ceiling = 255
+slew_normal = 2.0
+slew_emergency = 50.0
+dwell_secs = 30
+
+[[rule]]
+sensor = "cpu"
+target_c = 75.0
+ceiling_c = 90.0
+curve = { type = "piecewise", points = [{ temp_c = 80.0, duty_fraction = 0.5 }] }
+hysteresis_c = 2.0
+primary = "front"

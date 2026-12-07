@@ -1,0 +1,158 @@
+//! Integration test: `smartfansctl` driving a live `smartfansd`.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use smartfans::testkit::FakeSysfs;
+
+/// A configuration matching the chips that [`FakeSysfs::typical`] creates.
+const CONFIG: &str = r#"
+[sensor_aliases]
+cpu = "k10temp:Tctl"
+
+[[fan_group]]
+id = "front"
+channels = [{ hwmon = "nct6798", pwm = 1 }]
+tach_channel = { hwmon = "nct6798", fan = 1 }
+floor = 60
+ceiling = 255
+slew_normal = 2.0
+slew_emergency = 50.0
+dwell_secs = 30
+
+[[rule]]
+sensor = "cpu"
+target_c = 75.0
+ceiling_c = 90.0
+hysteresis_c = 2.0
+primary = "front"
+"#;
+
+/// A running `smartfansd`, killed when this guard is dropped.
+struct Daemon {
+    child: Child,
+    socket: PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Start a daemon against a fake hwmon tree and wait for its socket.
+fn start_daemon() -> Daemon {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hwmon = dir.path().join("hwmon");
+    FakeSysfs::typical(&hwmon).expect("fake hwmon tree");
+
+    let config_path = dir.path().join("config.toml");
+    std::fs::write(&config_path, CONFIG).expect("write config");
+    let run_dir = dir.path().join("run");
+    let socket = run_dir.join("sock");
+
+    let child = Command::new(env!("CARGO_BIN_EXE_smartfansd"))
+        .arg("--config")
+        .arg(&config_path)
+        .arg("--hwmon-root")
+        .arg(&hwmon)
+        .arg("--run-dir")
+        .arg(&run_dir)
+        .arg("--socket")
+        .arg(&socket)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn smartfansd");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !socket.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "smartfansd never created its socket",
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Daemon {
+        child,
+        socket,
+        _dir: dir,
+    }
+}
+
+/// A `smartfansctl` command pointed at `socket`.
+fn ctl(socket: &Path) -> assert_cmd::Command {
+    let mut command = assert_cmd::Command::new(env!("CARGO_BIN_EXE_smartfansctl"));
+    command.arg("--socket").arg(socket);
+    command
+}
+
+#[test]
+fn status_reports_a_running_daemon() {
+    let daemon = start_daemon();
+    ctl(&daemon.socket)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Fan Groups"));
+}
+
+#[test]
+fn json_status_is_valid_json() {
+    let daemon = start_daemon();
+    let output = ctl(&daemon.socket)
+        .args(["--json", "status"])
+        .output()
+        .expect("run smartfansctl");
+    assert!(output.status.success());
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("valid JSON output");
+    assert!(parsed.get("commands").is_some());
+}
+
+#[test]
+fn config_get_returns_the_active_config() {
+    let daemon = start_daemon();
+    ctl(&daemon.socket)
+        .args(["config", "get"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("fan_group"));
+}
+
+#[test]
+fn reload_succeeds() {
+    let daemon = start_daemon();
+    ctl(&daemon.socket).arg("reload").assert().success();
+}
+
+#[test]
+fn override_a_known_group_succeeds() {
+    let daemon = start_daemon();
+    ctl(&daemon.socket)
+        .args(["override", "front", "55"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn override_an_unknown_group_fails() {
+    let daemon = start_daemon();
+    ctl(&daemon.socket)
+        .args(["override", "ghost", "55"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("not found"));
+}
+
+#[test]
+fn status_without_a_daemon_fails_clearly() {
+    ctl(Path::new("/nonexistent/smartfans.sock"))
+        .arg("status")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("daemon is not running"));
+}

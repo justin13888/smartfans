@@ -268,6 +268,77 @@ state.smoothed[sensor] = smoothed[sensor]   // persist hysteresis state
 
 ---
 
+## Why the manual approach is sound
+
+The intuition that worries first-time readers — "we can't measure
+airflow at every component, and there are too many cross-couplings to
+model" — is correct, and it's exactly why this subsystem *does not*
+try to build a physical model.
+
+What the user must specify in `[[rule]]` is the **ordinal** relationship
+between sensors and fan groups: "this fan group affects this sensor
+more than that fan group does." They do *not* need to know how much
+more. The max-based mixing in Step 5 means even a wrong weight on a
+secondary group is harmless — it just causes that fan to do some
+unnecessary work occasionally. There's no setpoint to hit, no
+coefficient to tune, no model to fit.
+
+This works because each sensor's temperature is a monotonically
+decreasing function of the relevant fan's airflow within the operating
+range. Monotone single-input control problems are forgiving. We're not
+trying to hit a setpoint precisely; we're trying to stay below a ceiling
+with as little fan motion as possible, and *"stay below" plus "max-mix"
+plus "slew limit"* gives a stable controller without ever knowing a
+thermal coefficient.
+
+The model is "wrong" in the George Box sense, but it's the right *kind*
+of wrong for a quasi-steady-state monotone control problem with hard
+ceilings as a backstop. **Don't try to estimate airflow. Estimate
+nothing. Just regulate.**
+
+### Where the manual approach is genuinely weak
+
+Two failure modes are real, and `smartfans` addresses each:
+
+1. **Transients.** A sudden GPU load spike causes junction to overshoot
+   before the fans react. Mitigation: `target_c` is set several degrees
+   below any temperature the silicon would care about; the slack
+   absorbs the transient. The emergency-slew path handles the case
+   where the transient pushes a sensor past `ceiling_c`.
+2. **Finding the *minimum* fan speed that holds steady-state.**
+   Mitigation: the [characterization mode](characterization.md) sweeps
+   each fan group through duty cycles under the user's actual workload
+   and logs the resulting steady-state sensor values to CSV. The user
+   reads the curves and picks floors/targets with margin. One-time
+   exercise; see [`tuning.md`](tuning.md) for the workflow.
+
+The TUI Debug tab additionally shows a rolling-window correlation of
+`dPWM` vs `dT_smoothed` per `(group, sensor)` pair — purely
+observational, no physics — so a user can verify after the fact that
+each fan group actually does work on the sensors its rules claim it does.
+
+### Why not PID, auto-tuning, or ML?
+
+These are recurring proposals; the answer is the same in each case.
+
+- **PID.** A PID controller tries to drive an error term to zero. There
+  is no error term here — the system isn't tracking a setpoint, it's
+  staying below a ceiling. A PID would either be tuned so loose that
+  it's worse than the current approach, or so tight that it produces
+  exactly the noise-floor fluctuation we built this daemon to avoid.
+- **Auto-tuning.** The thing we're tuning is the user's preference for
+  noise vs. temperature. That's not learnable from sensor data alone.
+- **ML.** Cross-validation requires labelled examples of "good" fan
+  control. The user doesn't have labels. The system is also small
+  enough that the ML model would be massively over-parameterised
+  relative to the data.
+
+If you want richer behaviour, the right shape is *more rules and finer
+curves* in the existing framework, not a different controller. See
+[`tuning.md`](tuning.md) for the workflow.
+
+---
+
 ## Key Invariants
 
 These invariants are enforced by the algorithm and verified by property tests:

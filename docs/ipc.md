@@ -91,8 +91,36 @@ pub enum Request {
         /// How long the override lasts. `None` means indefinite (until cancelled).
         timeout_secs: Option<u64>,
     },
+
+    /// Start a characterization sweep on the listed fan groups. Other groups
+    /// continue normal closed-loop control. Rejected if a job is already
+    /// running or any step is outside a target group's `[floor, ceiling]`.
+    /// See [`characterization.md`](characterization.md) for the workflow.
+    StartCharacterization {
+        groups: Vec<GroupId>,
+        /// Duty fractions to step through, in `[0, 1]`.
+        duty_steps: Vec<f32>,
+        /// Seconds to hold each step.
+        hold_secs: u32,
+        /// Optional CSV output path. `None` → default `/var/lib/smartfans/characterize-<ms>.csv`.
+        csv_path: Option<std::path::PathBuf>,
+        /// Optional per-job sensor panic temperature (°C). `None` → derive
+        /// from each rule's `hard_limit_c`.
+        abort_on_sensor_c: Option<f32>,
+    },
+
+    /// Cancel any in-progress characterization job.
+    CancelCharacterization,
+
+    /// Return the current characterization job's status. `running = false`
+    /// when no job is in progress.
+    GetCharacterizationStatus,
 }
 ```
+
+While a characterization job is in progress the daemon **rejects** `SetConfig`
+and `Reload` requests with an `Error` response — the job assumes the rules are
+stable for its duration. Cancel or wait for the job first.
 
 ### Response messages
 
@@ -107,12 +135,28 @@ pub enum Response {
     /// Successful response to `GetConfig`.
     Config { toml: String },
 
-    /// Acknowledgment for `SetConfig`, `Reload`, or `Override`.
+    /// Acknowledgment for `SetConfig`, `Reload`, `Override`, or `CancelCharacterization`.
     Ok,
 
     /// Error response. Sent instead of any other variant when the daemon
     /// cannot fulfill the request.
     Error { message: String },
+
+    /// Successful response to `StartCharacterization`.
+    CharacterizationStarted {
+        csv_path: std::path::PathBuf,
+        total_secs: u64,
+    },
+
+    /// Successful response to `GetCharacterizationStatus`. `running = false`
+    /// when no job is in progress; the other fields are `None` in that case.
+    CharacterizationStatus {
+        running: bool,
+        current_step: Option<usize>,
+        current_duty_fraction: Option<f32>,
+        seconds_remaining_in_step: Option<u32>,
+        csv_path: Option<std::path::PathBuf>,
+    },
 }
 ```
 
@@ -146,7 +190,26 @@ pub struct DaemonState {
     pub overrides: std::collections::HashMap<GroupId, Option<u64>>,
 
     /// Telemetry ring: recent frames in chronological order.
+    ///
+    /// Up to **300 frames** — five minutes at the default 1 Hz poll
+    /// interval — long enough for the TUI's correlation view to find
+    /// meaningful transitions.
     pub history: Vec<crate::telemetry::TelemetryFrame>,
+
+    /// Snapshot of the currently-running characterization job, or `None`
+    /// when no job is active.
+    pub characterization: Option<CharacterizationSnapshot>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CharacterizationSnapshot {
+    pub groups: Vec<GroupId>,
+    /// Zero-based index of the current step.
+    pub current_step: usize,
+    pub total_steps: usize,
+    pub current_duty_fraction: f32,
+    pub seconds_remaining_in_step: u32,
+    pub csv_path: std::path::PathBuf,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

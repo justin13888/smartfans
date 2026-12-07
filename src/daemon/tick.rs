@@ -1,0 +1,497 @@
+//! [`control_tick`] — one iteration of the control loop.
+//!
+//! The ordering matters: sensors are read, the controller computes commands,
+//! a heartbeat is sent to the safety monitor *before* the duties are written
+//! (so the monitor reflects this tick's intent), then the duties are written,
+//! telemetry recorded, and the shared [`DaemonState`] snapshot updated.
+
+use std::collections::HashMap;
+use std::time::Instant;
+
+use crate::config::Config;
+use crate::ipc::{DaemonState, SensorSnapshot};
+use crate::safety::Heartbeat;
+use crate::telemetry::TelemetryFrame;
+use crate::types::{
+    DutyCycle, FanCommands, GroupId, Rpm, SensorId, SensorReadings, unix_millis_now,
+};
+
+use super::ControlLoopError;
+use super::characterize::JobTickOutcome;
+use super::loopctx::{ActiveOverride, LoopCtx};
+
+/// Number of recent telemetry frames included in a [`DaemonState`] snapshot.
+///
+/// Chosen to cover five minutes at the default 1 Hz poll interval — long
+/// enough for the TUI's `(dPWM, dT)` correlation view to find meaningful
+/// transitions but short enough to stay live (changes within a minute of a
+/// config tweak still show up).
+const HISTORY_FRAMES: usize = 300;
+
+/// Advance the control loop by one tick.
+///
+/// # Errors
+///
+/// Returns [`ControlLoopError`] if the sensors cannot be read, every actuator
+/// write fails, or the telemetry CSV write fails.
+pub async fn control_tick(ctx: &mut LoopCtx, now: Instant) -> Result<(), ControlLoopError> {
+    let readings = ctx.sensor.read()?;
+    update_miss_counts(&mut ctx.miss_counts, &ctx.config, &readings);
+
+    // Drop overrides whose deadline has passed.
+    ctx.overrides
+        .retain(|_, over| over.expires_at.is_none_or(|deadline| now < deadline));
+
+    // The controller always runs — even under an override — so the snapshot
+    // shows the computed duty and the binding rule stays live.
+    let (mut commands, next_state) = ctx.controller.step(&readings, ctx.ctrl_state.clone(), now);
+    ctx.ctrl_state = next_state;
+    apply_overrides(&mut commands, &ctx.overrides, &ctx.config);
+
+    // Characterization preempts the controller for its target groups (other
+    // groups continue normal closed-loop control). The job tick may decide to
+    // terminate; if so, the final CSV row is still written below with the
+    // post-actuator-write tach readings.
+    let job_outcome = advance_characterization(ctx, now, &readings, &mut commands);
+
+    // Heartbeat before the writes: it reflects this tick's intent. The tach
+    // readings are the previous tick's (this tick's are read after the writes).
+    ctx.tick_number += 1;
+    let heartbeat = build_heartbeat(ctx, &readings, &commands, now);
+    ctx.watchdog.ping(heartbeat);
+
+    write_duties(ctx, &commands)?;
+
+    let tachs = read_tachs(ctx);
+    ctx.last_tachs.clone_from(&tachs);
+
+    finish_characterization(ctx, job_outcome, &readings, &commands, &tachs);
+
+    let frame = build_frame(&readings, &commands, &tachs);
+    ctx.ring.push(frame.clone());
+    if let Some(csv) = ctx.csv.as_mut() {
+        csv.write(&frame)?;
+    }
+
+    let snapshot = build_daemon_state(ctx, &readings, &commands, &tachs, now);
+    *ctx.state.write().await = snapshot;
+    Ok(())
+}
+
+/// If a characterization job is active, advance it and apply its per-group
+/// duty overrides to `commands`. Returns the outcome so the caller can write
+/// the CSV row after tachs are sampled.
+fn advance_characterization(
+    ctx: &mut LoopCtx,
+    now: Instant,
+    readings: &SensorReadings,
+    commands: &mut FanCommands,
+) -> Option<JobTickOutcome> {
+    let job = ctx.characterization.as_mut()?;
+    let outcome = job.advance(now, readings);
+    for (group, duty) in &outcome.overrides {
+        commands.insert(group.clone(), *duty);
+    }
+    Some(outcome)
+}
+
+/// Write the characterization CSV row (now that tachs are available) and drop
+/// the job if this tick was terminal.
+fn finish_characterization(
+    ctx: &mut LoopCtx,
+    outcome: Option<JobTickOutcome>,
+    readings: &SensorReadings,
+    commands: &FanCommands,
+    tachs: &HashMap<GroupId, Option<Rpm>>,
+) {
+    let Some(outcome) = outcome else { return };
+    let Some(job) = ctx.characterization.as_mut() else {
+        return;
+    };
+    if let Err(err) = job.write_csv_row(
+        &outcome,
+        commands,
+        readings,
+        &ctx.ctrl_state.smoothed,
+        tachs,
+    ) {
+        tracing::warn!(error = %err, "characterization CSV write failed");
+    }
+    if let Some(termination) = outcome.terminal {
+        tracing::info!(reason = termination.reason(), "characterization job ended",);
+        ctx.characterization = None;
+    }
+}
+
+/// Increment the miss count of every absent sensor; reset present ones.
+fn update_miss_counts(
+    miss: &mut HashMap<SensorId, u32>,
+    config: &Config,
+    readings: &SensorReadings,
+) {
+    for rule in &config.rules {
+        let count = miss.entry(rule.sensor_id.clone()).or_insert(0);
+        if readings.contains_key(&rule.sensor_id) {
+            *count = 0;
+        } else {
+            *count += 1;
+        }
+    }
+}
+
+/// Replace commanded duties for any group with an active override.
+fn apply_overrides(
+    commands: &mut FanCommands,
+    overrides: &HashMap<GroupId, ActiveOverride>,
+    config: &Config,
+) {
+    for (group, over) in overrides {
+        if let Some(group_config) = config.fan_groups.get(group) {
+            let duty = DutyCycle::from_fraction(over.fraction)
+                .clamp(group_config.floor, group_config.ceiling);
+            commands.insert(group.clone(), duty);
+        }
+    }
+}
+
+/// Write every group's duty to every one of its channels.
+fn write_duties(ctx: &LoopCtx, commands: &FanCommands) -> Result<(), ControlLoopError> {
+    let mut attempted = 0_usize;
+    let mut failed = 0_usize;
+    for (group, duty) in commands {
+        if let Some(resolved) = ctx.resolved.groups.get(group) {
+            for channel in &resolved.channels {
+                attempted += 1;
+                if let Err(err) = ctx.actuator.set_duty(channel, *duty) {
+                    failed += 1;
+                    tracing::warn!(
+                        channel = %channel,
+                        error = %err,
+                        "set_duty failed",
+                    );
+                }
+            }
+        }
+    }
+    // A single bad channel is tolerated; a total failure is not.
+    if attempted > 0 && failed == attempted {
+        Err(ControlLoopError::ActuatorFailure)
+    } else {
+        Ok(())
+    }
+}
+
+/// Read each group's tachometer (if it has one configured).
+fn read_tachs(ctx: &LoopCtx) -> HashMap<GroupId, Option<Rpm>> {
+    ctx.resolved
+        .groups
+        .iter()
+        .map(|(group, resolved)| {
+            let tach = resolved
+                .tach
+                .as_ref()
+                .and_then(|channel| ctx.actuator.tach(channel).ok().flatten());
+            (group.clone(), tach)
+        })
+        .collect()
+}
+
+/// Assemble the heartbeat sent to the safety monitor.
+fn build_heartbeat(
+    ctx: &LoopCtx,
+    readings: &SensorReadings,
+    commands: &FanCommands,
+    now: Instant,
+) -> Heartbeat {
+    Heartbeat {
+        tick_number: ctx.tick_number,
+        at: now,
+        sensor_miss_counts: ctx.miss_counts.clone(),
+        tach_readings: ctx.last_tachs.clone(),
+        current_duties: commands.clone(),
+        sensor_values: readings
+            .iter()
+            .map(|(id, reading)| (id.clone(), reading.value))
+            .collect(),
+    }
+}
+
+/// Assemble a telemetry frame for this tick.
+fn build_frame(
+    readings: &SensorReadings,
+    commands: &FanCommands,
+    tachs: &HashMap<GroupId, Option<Rpm>>,
+) -> TelemetryFrame {
+    TelemetryFrame {
+        timestamp_ms: unix_millis_now(),
+        sensors: readings
+            .iter()
+            .map(|(id, reading)| (id.0.clone(), reading.value.0))
+            .collect(),
+        commands: commands
+            .iter()
+            .map(|(group, duty)| (group.0.clone(), duty.as_fraction()))
+            .collect(),
+        tachs: tachs
+            .iter()
+            .map(|(group, tach)| (group.0.clone(), tach.map(|rpm| rpm.0)))
+            .collect(),
+    }
+}
+
+/// Assemble the shared daemon-state snapshot.
+fn build_daemon_state(
+    ctx: &LoopCtx,
+    readings: &SensorReadings,
+    commands: &FanCommands,
+    tachs: &HashMap<GroupId, Option<Rpm>>,
+    now: Instant,
+) -> DaemonState {
+    let binding = ctx.controller.binding_rules(readings, &ctx.ctrl_state);
+    DaemonState {
+        sensors: readings
+            .iter()
+            .map(|(id, reading)| {
+                (
+                    id.clone(),
+                    SensorSnapshot {
+                        value: reading.value.0,
+                        timestamp_ms: reading.timestamp_ms,
+                    },
+                )
+            })
+            .collect(),
+        smoothed_sensors: ctx
+            .ctrl_state
+            .smoothed
+            .iter()
+            .map(|(id, temp)| (id.clone(), temp.0))
+            .collect(),
+        commands: commands
+            .iter()
+            .map(|(group, duty)| (group.clone(), duty.as_fraction()))
+            .collect(),
+        tachs: tachs
+            .iter()
+            .map(|(group, tach)| (group.clone(), tach.map(|rpm| rpm.0)))
+            .collect(),
+        binding_rules: binding
+            .iter()
+            .map(|(group, sensor)| (group.clone(), alias_for(&ctx.config, sensor)))
+            .collect(),
+        safety_status: ctx.safety_status.borrow().clone(),
+        overrides: ctx
+            .overrides
+            .iter()
+            .map(|(group, over)| {
+                (
+                    group.clone(),
+                    over.expires_at
+                        .map(|deadline| deadline.saturating_duration_since(now).as_secs()),
+                )
+            })
+            .collect(),
+        history: ctx.ring.recent(HISTORY_FRAMES).cloned().collect(),
+        characterization: ctx.characterization.as_ref().map(|job| job.snapshot(now)),
+    }
+}
+
+/// Find the configured alias for a sensor id, falling back to the id itself.
+fn alias_for(config: &Config, sensor_id: &SensorId) -> String {
+    config
+        .rules
+        .iter()
+        .find(|rule| &rule.sensor_id == sensor_id)
+        .map_or_else(|| sensor_id.0.clone(), |rule| rule.sensor_alias.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config;
+    use crate::types::{Celsius, SensorReading};
+
+    const CONFIG: &str = r#"
+[sensor_aliases]
+cpu = "k10temp:Tctl"
+[[fan_group]]
+id = "front"
+channels = [{ hwmon = "nct6798", pwm = 1 }]
+floor = 60
+ceiling = 255
+slew_normal = 2.0
+slew_emergency = 50.0
+dwell_secs = 30
+[[rule]]
+sensor = "cpu"
+target_c = 75.0
+ceiling_c = 90.0
+hysteresis_c = 2.0
+primary = "front"
+"#;
+
+    #[test]
+    fn miss_counts_increment_then_reset() {
+        let cfg = config::parse(CONFIG).expect("config");
+        let mut miss = HashMap::new();
+        let id = SensorId::from("k10temp:Tctl");
+
+        update_miss_counts(&mut miss, &cfg, &SensorReadings::new());
+        update_miss_counts(&mut miss, &cfg, &SensorReadings::new());
+        assert_eq!(miss[&id], 2);
+
+        let mut present = SensorReadings::new();
+        present.insert(
+            id.clone(),
+            SensorReading {
+                id: id.clone(),
+                value: Celsius(60.0),
+                timestamp_ms: 0,
+            },
+        );
+        update_miss_counts(&mut miss, &cfg, &present);
+        assert_eq!(miss[&id], 0);
+    }
+
+    #[test]
+    fn overrides_replace_commands_clamped_to_the_band() {
+        let cfg = config::parse(CONFIG).expect("config");
+        let mut commands = FanCommands::new();
+        commands.insert(GroupId::from("front"), DutyCycle(100));
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            GroupId::from("front"),
+            ActiveOverride {
+                fraction: 0.0,
+                expires_at: None,
+            },
+        );
+        apply_overrides(&mut commands, &overrides, &cfg);
+        // 0.0 maps below the floor (60) and is clamped up to it.
+        assert_eq!(commands[&GroupId::from("front")], DutyCycle(60));
+    }
+
+    #[test]
+    fn alias_for_resolves_the_rule_alias() {
+        let cfg = config::parse(CONFIG).expect("config");
+        assert_eq!(alias_for(&cfg, &SensorId::from("k10temp:Tctl")), "cpu",);
+        assert_eq!(alias_for(&cfg, &SensorId::from("unknown")), "unknown",);
+    }
+
+    mod loop_tests {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use tokio::sync::RwLock;
+        use tokio_util::sync::CancellationToken;
+
+        use crate::actuator::{Actuator, MockActuator};
+        use crate::config;
+        use crate::daemon::control_tick;
+        use crate::daemon::loopctx::{ActiveOverride, LoopCtx};
+        use crate::ipc::DaemonState;
+        use crate::safety::{SafetyConfig, SafetyMonitor, SystemClock};
+        use crate::sensor::{MockHwmonSource, SensorSource};
+        use crate::testkit::FakeSysfs;
+        use crate::types::{DutyCycle, GroupId};
+
+        /// Build a loop context wired to a mock sensor and actuator.
+        fn loop_ctx(
+            readings: &[(&str, f32)],
+        ) -> (
+            LoopCtx,
+            Arc<MockActuator>,
+            Arc<RwLock<DaemonState>>,
+            tempfile::TempDir,
+        ) {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut tree = FakeSysfs::create(dir.path()).expect("tree");
+            let chip = tree.add_chip("nct6798").expect("chip");
+            chip.add_pwm(1, 0, 5).expect("pwm");
+            chip.add_fan(1, 1_000).expect("fan");
+
+            let config = Arc::new(config::parse(super::CONFIG).expect("config"));
+            let sensor: Arc<dyn SensorSource> = Arc::new(MockHwmonSource::from_static(readings));
+            let mock = Arc::new(MockActuator::empty());
+            let actuator: Arc<dyn Actuator> = mock.clone();
+            let state = Arc::new(RwLock::new(DaemonState::default()));
+
+            let (_monitor, watchdog, safety_status) = SafetyMonitor::new(
+                SafetyConfig::default(),
+                Arc::clone(&actuator),
+                SystemClock,
+                32,
+                CancellationToken::new(),
+            );
+            let ctx = LoopCtx::build(
+                config,
+                dir.path(),
+                sensor,
+                actuator,
+                Arc::clone(&state),
+                watchdog,
+                safety_status,
+            )
+            .expect("build loop context");
+            (ctx, mock, state, dir)
+        }
+
+        #[tokio::test]
+        async fn tick_writes_duty_and_publishes_state() {
+            let (mut ctx, mock, state, _dir) = loop_ctx(&[("k10temp:Tctl", 85.0)]);
+
+            let mut now = Instant::now();
+            for _ in 0..20 {
+                now += Duration::from_secs(1);
+                control_tick(&mut ctx, now).await.expect("tick");
+            }
+
+            // A hot CPU drives the group above its floor of 60.
+            assert!(
+                mock.duty_log().values().any(|duty| *duty > DutyCycle(60)),
+                "expected the group to ramp above its floor",
+            );
+            let snapshot = state.read().await;
+            assert!(snapshot.commands.contains_key(&GroupId::from("front")));
+            assert!(
+                snapshot
+                    .sensors
+                    .contains_key(&crate::types::SensorId::from("k10temp:Tctl"))
+            );
+        }
+
+        #[tokio::test]
+        async fn an_override_pins_the_group_duty() {
+            let (mut ctx, mock, _state, _dir) = loop_ctx(&[("k10temp:Tctl", 60.0)]);
+            ctx.overrides.insert(
+                GroupId::from("front"),
+                ActiveOverride {
+                    fraction: 0.8,
+                    expires_at: None,
+                },
+            );
+
+            control_tick(&mut ctx, Instant::now()).await.expect("tick");
+            // 0.8 of full scale is 204, within the [60, 255] band.
+            assert!(
+                mock.duty_log().values().any(|duty| *duty == DutyCycle(204)),
+                "expected the override duty to be written",
+            );
+        }
+
+        #[tokio::test]
+        async fn an_expired_override_is_dropped() {
+            let (mut ctx, _mock, _state, _dir) = loop_ctx(&[("k10temp:Tctl", 60.0)]);
+            ctx.overrides.insert(
+                GroupId::from("front"),
+                ActiveOverride {
+                    fraction: 0.8,
+                    expires_at: Some(Instant::now() - Duration::from_secs(5)),
+                },
+            );
+
+            control_tick(&mut ctx, Instant::now()).await.expect("tick");
+            assert!(ctx.overrides.is_empty(), "expired override should be gone");
+        }
+    }
+}

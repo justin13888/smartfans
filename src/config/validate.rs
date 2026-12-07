@@ -1,0 +1,473 @@
+//! Validation: convert a raw [`RawConfig`] into a checked [`Config`].
+//!
+//! Every cross-reference is resolved and every invariant from the design's
+//! validation rules is enforced before an `Ok(Config)` is returned.
+
+use std::collections::{HashMap, HashSet};
+
+use indexmap::IndexMap;
+
+use crate::control::ResponseCurve;
+use crate::types::{Celsius, DutyCycle, GroupId, SensorId};
+
+use super::schema::RawConfig;
+use super::{
+    ChannelSpec, Config, ConfigError, DaemonConfig, FanGroupConfig, RuleConfig, SecondaryGroup,
+    TachChannel,
+};
+
+/// Validate a raw config, producing a fully-resolved [`Config`].
+///
+/// # Errors
+///
+/// Returns the first [`ConfigError`] encountered.
+pub(super) fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
+    let daemon = validate_daemon(&raw)?;
+    let fan_groups = validate_fan_groups(&raw)?;
+    let sensor_aliases: HashMap<String, SensorId> = raw
+        .sensor_aliases
+        .iter()
+        .map(|(alias, id)| (alias.clone(), SensorId::from(id.clone())))
+        .collect();
+    let rules = validate_rules(&raw, &fan_groups, &sensor_aliases)?;
+    check_all_groups_referenced(&fan_groups, &rules)?;
+
+    Ok(Config {
+        daemon,
+        sensor_aliases,
+        fan_groups,
+        rules,
+    })
+}
+
+/// Validate and convert the `[daemon]` table.
+fn validate_daemon(raw: &RawConfig) -> Result<DaemonConfig, ConfigError> {
+    if raw.daemon.poll_interval_ms == 0 {
+        return Err(ConfigError::InvalidPollInterval);
+    }
+    if raw.daemon.max_consecutive_failures == 0 {
+        return Err(ConfigError::InvalidMaxFailures);
+    }
+    Ok(DaemonConfig {
+        poll_interval_ms: raw.daemon.poll_interval_ms,
+        max_consecutive_failures: raw.daemon.max_consecutive_failures,
+        min_stable_secs: raw.daemon.min_stable_secs,
+        telemetry_csv_path: raw.daemon.telemetry_csv_path.clone(),
+        ipc_socket_path: raw.daemon.ipc_socket_path.clone(),
+    })
+}
+
+/// Validate and convert every `[[fan_group]]`.
+fn validate_fan_groups(raw: &RawConfig) -> Result<IndexMap<GroupId, FanGroupConfig>, ConfigError> {
+    let mut groups = IndexMap::new();
+    for group in &raw.fan_group {
+        if group.floor >= group.ceiling {
+            return Err(ConfigError::FloorAboveCeiling {
+                group: group.id.clone(),
+                floor: group.floor,
+                ceiling: group.ceiling,
+            });
+        }
+        for rate in [group.slew_normal, group.slew_emergency] {
+            if !rate.is_finite() || rate <= 0.0 {
+                return Err(ConfigError::InvalidSlewRate {
+                    group: group.id.clone(),
+                    rate,
+                });
+            }
+        }
+        if group.dwell_secs == 0 {
+            return Err(ConfigError::InvalidDwellSecs {
+                group: group.id.clone(),
+            });
+        }
+
+        let id = GroupId::from(group.id.clone());
+        groups.insert(
+            id.clone(),
+            FanGroupConfig {
+                id,
+                channels: group
+                    .channels
+                    .iter()
+                    .map(|channel| ChannelSpec {
+                        hwmon_chip: channel.hwmon.clone(),
+                        pwm_index: channel.pwm,
+                    })
+                    .collect(),
+                tach_channel: group.tach_channel.as_ref().map(|tach| TachChannel {
+                    hwmon_chip: tach.hwmon.clone(),
+                    fan_index: tach.fan,
+                }),
+                floor: DutyCycle(group.floor),
+                ceiling: DutyCycle(group.ceiling),
+                slew_normal: group.slew_normal,
+                slew_emergency: group.slew_emergency,
+                dwell_secs: group.dwell_secs,
+            },
+        );
+    }
+    Ok(groups)
+}
+
+/// Validate and convert every `[[rule]]`.
+fn validate_rules(
+    raw: &RawConfig,
+    fan_groups: &IndexMap<GroupId, FanGroupConfig>,
+    sensor_aliases: &HashMap<String, SensorId>,
+) -> Result<Vec<RuleConfig>, ConfigError> {
+    let mut rules = Vec::with_capacity(raw.rule.len());
+    for rule in &raw.rule {
+        let sensor_id =
+            sensor_aliases
+                .get(&rule.sensor)
+                .ok_or_else(|| ConfigError::UndefinedSensorInRule {
+                    alias: rule.sensor.clone(),
+                })?;
+
+        if rule.target_c >= rule.ceiling_c {
+            return Err(ConfigError::TargetAboveCeiling {
+                sensor: rule.sensor.clone(),
+                target: rule.target_c,
+                ceiling: rule.ceiling_c,
+            });
+        }
+        if let Some(limit) = rule.hard_limit_c
+            && limit <= rule.ceiling_c
+        {
+            return Err(ConfigError::HardLimitBelowCeiling {
+                sensor: rule.sensor.clone(),
+                limit,
+                ceiling: rule.ceiling_c,
+            });
+        }
+
+        require_group(fan_groups, &rule.primary, &rule.sensor)?;
+        let secondary = match &rule.secondary {
+            None => None,
+            Some(secondary) => {
+                require_group(fan_groups, &secondary.group, &rule.sensor)?;
+                if !secondary.weight.is_finite()
+                    || secondary.weight <= 0.0
+                    || secondary.weight > 1.0
+                {
+                    return Err(ConfigError::InvalidWeight {
+                        weight: secondary.weight,
+                    });
+                }
+                Some(SecondaryGroup {
+                    group: GroupId::from(secondary.group.clone()),
+                    weight: secondary.weight,
+                })
+            }
+        };
+
+        validate_curve(&rule.curve, &rule.sensor)?;
+
+        rules.push(RuleConfig {
+            sensor_alias: rule.sensor.clone(),
+            sensor_id: sensor_id.clone(),
+            target_c: Celsius(rule.target_c),
+            ceiling_c: Celsius(rule.ceiling_c),
+            curve: rule.curve.clone(),
+            hysteresis_c: rule.hysteresis_c,
+            hard_limit_c: rule.hard_limit_c.map(Celsius),
+            primary: GroupId::from(rule.primary.clone()),
+            secondary,
+        });
+    }
+    Ok(rules)
+}
+
+/// Return an [`ConfigError::UndefinedGroup`] if `group` is not a known group.
+fn require_group(
+    fan_groups: &IndexMap<GroupId, FanGroupConfig>,
+    group: &str,
+    sensor: &str,
+) -> Result<(), ConfigError> {
+    if fan_groups.contains_key(&GroupId::from(group.to_owned())) {
+        Ok(())
+    } else {
+        Err(ConfigError::UndefinedGroup {
+            sensor: sensor.to_owned(),
+            group: group.to_owned(),
+        })
+    }
+}
+
+/// Validate a piecewise curve: at least two breakpoints, strictly increasing
+/// temperatures, non-decreasing duty fractions, all duties in `[0, 1]`.
+///
+/// The non-decreasing-duty requirement goes slightly beyond the written rule;
+/// it guarantees the controller's monotonicity property (raising a temperature
+/// can never lower a commanded duty).
+fn validate_curve(curve: &ResponseCurve, sensor: &str) -> Result<(), ConfigError> {
+    let ResponseCurve::Piecewise { points } = curve else {
+        return Ok(());
+    };
+    let monotone = points.windows(2).all(|pair| {
+        pair[0].temp_c < pair[1].temp_c && pair[0].duty_fraction <= pair[1].duty_fraction
+    });
+    let in_range = points
+        .iter()
+        .all(|point| (0.0..=1.0).contains(&point.duty_fraction));
+    if points.len() < 2 || !monotone || !in_range {
+        return Err(ConfigError::InvalidPiecewiseCurve {
+            sensor: sensor.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Ensure every fan group is referenced by at least one rule.
+fn check_all_groups_referenced(
+    fan_groups: &IndexMap<GroupId, FanGroupConfig>,
+    rules: &[RuleConfig],
+) -> Result<(), ConfigError> {
+    let mut referenced: HashSet<&GroupId> = HashSet::new();
+    for rule in rules {
+        referenced.insert(&rule.primary);
+        if let Some(secondary) = &rule.secondary {
+            referenced.insert(&secondary.group);
+        }
+    }
+    for group_id in fan_groups.keys() {
+        if !referenced.contains(group_id) {
+            return Err(ConfigError::UnreferencedGroup {
+                group: group_id.0.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::parse;
+    use super::*;
+
+    /// A complete, valid two-group configuration used as a tweak base.
+    const VALID: &str = r#"
+[daemon]
+poll_interval_ms = 1000
+max_consecutive_failures = 5
+
+[sensor_aliases]
+cpu = "k10temp:Tctl"
+gpu = "amdgpu:junction"
+
+[[fan_group]]
+id = "front"
+channels = [{ hwmon = "nct6798", pwm = 1 }]
+tach_channel = { hwmon = "nct6798", fan = 1 }
+floor = 60
+ceiling = 255
+slew_normal = 2.0
+slew_emergency = 50.0
+dwell_secs = 30
+
+[[fan_group]]
+id = "top"
+channels = [{ hwmon = "nct6798", pwm = 2 }]
+floor = 50
+ceiling = 255
+slew_normal = 2.0
+slew_emergency = 50.0
+dwell_secs = 30
+
+[[rule]]
+sensor = "cpu"
+target_c = 75.0
+ceiling_c = 90.0
+hysteresis_c = 2.0
+hard_limit_c = 95.0
+primary = "front"
+secondary = { group = "top", weight = 0.4 }
+
+[[rule]]
+sensor = "gpu"
+target_c = 70.0
+ceiling_c = 95.0
+curve = { type = "quadratic" }
+hysteresis_c = 3.0
+primary = "top"
+"#;
+
+    #[test]
+    fn valid_config_passes() {
+        let config = parse(VALID).expect("valid config");
+        assert_eq!(config.fan_groups.len(), 2);
+        assert_eq!(config.rules.len(), 2);
+        assert_eq!(config.rules[0].hard_limit_c, Some(Celsius(95.0)));
+        assert_eq!(
+            config.rules[0]
+                .secondary
+                .as_ref()
+                .expect("secondary")
+                .weight,
+            0.4,
+        );
+    }
+
+    #[test]
+    fn zero_poll_interval_is_rejected() {
+        let toml = VALID.replace("poll_interval_ms = 1000", "poll_interval_ms = 0");
+        assert!(matches!(
+            parse(&toml),
+            Err(ConfigError::InvalidPollInterval)
+        ));
+    }
+
+    #[test]
+    fn zero_max_failures_is_rejected() {
+        let toml = VALID.replace(
+            "max_consecutive_failures = 5",
+            "max_consecutive_failures = 0",
+        );
+        assert!(matches!(parse(&toml), Err(ConfigError::InvalidMaxFailures)));
+    }
+
+    #[test]
+    fn floor_above_ceiling_is_rejected() {
+        // Drive the "front" group's floor above its ceiling. Both groups'
+        // ceilings drop to 100; only "front" (floor 200) becomes invalid.
+        let toml = VALID
+            .replace("floor = 60", "floor = 200")
+            .replace("ceiling = 255", "ceiling = 100");
+        let err = parse(&toml).expect_err("floor above ceiling");
+        assert!(matches!(err, ConfigError::FloorAboveCeiling { .. }));
+        assert!(err.to_string().contains("must be less than ceiling"));
+    }
+
+    #[test]
+    fn non_positive_slew_rate_is_rejected() {
+        let toml = VALID.replace("slew_normal = 2.0", "slew_normal = 0.0");
+        assert!(matches!(
+            parse(&toml),
+            Err(ConfigError::InvalidSlewRate { .. })
+        ));
+    }
+
+    #[test]
+    fn zero_dwell_is_rejected() {
+        let toml = VALID.replace("dwell_secs = 30", "dwell_secs = 0");
+        assert!(matches!(
+            parse(&toml),
+            Err(ConfigError::InvalidDwellSecs { .. })
+        ));
+    }
+
+    #[test]
+    fn rule_with_undefined_sensor_alias_is_rejected() {
+        let toml = VALID.replace(r#"sensor = "cpu""#, r#"sensor = "ghost""#);
+        assert!(matches!(
+            parse(&toml),
+            Err(ConfigError::UndefinedSensorInRule { .. }),
+        ));
+    }
+
+    #[test]
+    fn target_above_ceiling_is_rejected() {
+        let toml = VALID.replace("target_c = 75.0", "target_c = 99.0");
+        assert!(matches!(
+            parse(&toml),
+            Err(ConfigError::TargetAboveCeiling { .. }),
+        ));
+    }
+
+    #[test]
+    fn hard_limit_below_ceiling_is_rejected() {
+        let toml = VALID.replace("hard_limit_c = 95.0", "hard_limit_c = 85.0");
+        assert!(matches!(
+            parse(&toml),
+            Err(ConfigError::HardLimitBelowCeiling { .. }),
+        ));
+    }
+
+    #[test]
+    fn rule_with_unknown_primary_group_is_rejected() {
+        let toml = VALID.replace(r#"primary = "front""#, r#"primary = "ghost""#);
+        assert!(matches!(
+            parse(&toml),
+            Err(ConfigError::UndefinedGroup { .. })
+        ));
+    }
+
+    #[test]
+    fn secondary_weight_out_of_range_is_rejected() {
+        let toml = VALID.replace("weight = 0.4", "weight = 1.5");
+        assert!(matches!(
+            parse(&toml),
+            Err(ConfigError::InvalidWeight { .. })
+        ));
+        let zero = VALID.replace("weight = 0.4", "weight = 0.0");
+        assert!(matches!(
+            parse(&zero),
+            Err(ConfigError::InvalidWeight { .. })
+        ));
+    }
+
+    #[test]
+    fn unreferenced_group_is_rejected() {
+        // Drop the rule that references the "top" group.
+        let toml = VALID.replace(
+            "[[rule]]\nsensor = \"gpu\"\ntarget_c = 70.0\nceiling_c = 95.0\ncurve = { type = \"quadratic\" }\nhysteresis_c = 3.0\nprimary = \"top\"\n",
+            "",
+        );
+        // Also drop the secondary so "top" is truly unreferenced.
+        let toml = toml.replace(r#"secondary = { group = "top", weight = 0.4 }"#, "");
+        assert!(matches!(
+            parse(&toml),
+            Err(ConfigError::UnreferencedGroup { .. })
+        ));
+    }
+
+    #[test]
+    fn piecewise_with_one_point_is_rejected() {
+        let toml = VALID.replace(
+            r#"curve = { type = "quadratic" }"#,
+            r#"curve = { type = "piecewise", points = [{ temp_c = 70.0, duty_fraction = 0.0 }] }"#,
+        );
+        assert!(matches!(
+            parse(&toml),
+            Err(ConfigError::InvalidPiecewiseCurve { .. }),
+        ));
+    }
+
+    #[test]
+    fn piecewise_unsorted_points_are_rejected() {
+        let toml = VALID.replace(
+            r#"curve = { type = "quadratic" }"#,
+            r#"curve = { type = "piecewise", points = [{ temp_c = 90.0, duty_fraction = 0.0 }, { temp_c = 70.0, duty_fraction = 1.0 }] }"#,
+        );
+        assert!(matches!(
+            parse(&toml),
+            Err(ConfigError::InvalidPiecewiseCurve { .. }),
+        ));
+    }
+
+    #[test]
+    fn piecewise_decreasing_duty_is_rejected() {
+        let toml = VALID.replace(
+            r#"curve = { type = "quadratic" }"#,
+            r#"curve = { type = "piecewise", points = [{ temp_c = 70.0, duty_fraction = 0.9 }, { temp_c = 90.0, duty_fraction = 0.2 }] }"#,
+        );
+        assert!(matches!(
+            parse(&toml),
+            Err(ConfigError::InvalidPiecewiseCurve { .. }),
+        ));
+    }
+
+    #[test]
+    fn valid_piecewise_curve_passes() {
+        let toml = VALID.replace(
+            r#"curve = { type = "quadratic" }"#,
+            r#"curve = { type = "piecewise", points = [{ temp_c = 70.0, duty_fraction = 0.0 }, { temp_c = 95.0, duty_fraction = 1.0 }] }"#,
+        );
+        let config = parse(&toml).expect("valid piecewise");
+        assert!(matches!(
+            config.rules[1].curve,
+            ResponseCurve::Piecewise { .. },
+        ));
+    }
+}

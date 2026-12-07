@@ -1,0 +1,136 @@
+//! Raw TOML deserialization structs.
+//!
+//! These mirror the on-disk schema exactly. [`super::validate`] converts a
+//! [`RawConfig`] into a validated [`super::Config`]. They derive `Serialize`
+//! so a config can be round-tripped back to TOML text.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::control::ResponseCurve;
+
+/// Top-level raw configuration, deserialized straight from the TOML file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawConfig {
+    /// The `[daemon]` table.
+    #[serde(default)]
+    pub daemon: RawDaemon,
+    /// The `[sensor_aliases]` table: alias → sensor-id string.
+    #[serde(default)]
+    pub sensor_aliases: HashMap<String, String>,
+    /// The `[[fan_group]]` array.
+    #[serde(default)]
+    pub fan_group: Vec<RawFanGroup>,
+    /// The `[[rule]]` array.
+    #[serde(default)]
+    pub rule: Vec<RawRule>,
+}
+
+/// The `[daemon]` table.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct RawDaemon {
+    /// Control-loop interval, milliseconds.
+    pub poll_interval_ms: u64,
+    /// Consecutive control-loop failures before the supervisor gives up.
+    pub max_consecutive_failures: u32,
+    /// Seconds of stable operation that reset the failure counter.
+    pub min_stable_secs: u64,
+    /// Optional path to append a telemetry CSV.
+    pub telemetry_csv_path: Option<PathBuf>,
+    /// Unix-domain socket path for IPC.
+    pub ipc_socket_path: PathBuf,
+}
+
+impl Default for RawDaemon {
+    fn default() -> Self {
+        Self {
+            poll_interval_ms: 1000,
+            max_consecutive_failures: 5,
+            min_stable_secs: 60,
+            telemetry_csv_path: None,
+            ipc_socket_path: PathBuf::from("/run/fanctld/sock"),
+        }
+    }
+}
+
+/// One `[[fan_group]]` entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawFanGroup {
+    /// Unique group identifier.
+    pub id: String,
+    /// PWM channels driven together.
+    pub channels: Vec<RawChannel>,
+    /// Optional tachometer channel for health monitoring.
+    #[serde(default)]
+    pub tach_channel: Option<RawTachChannel>,
+    /// Minimum duty cycle (PWM 0-255).
+    pub floor: u8,
+    /// Maximum duty cycle (PWM 0-255).
+    pub ceiling: u8,
+    /// Normal-operation slew rate, PWM steps per second.
+    pub slew_normal: f32,
+    /// Emergency slew rate, PWM steps per second.
+    pub slew_emergency: f32,
+    /// Minimum seconds between duty changes.
+    pub dwell_secs: u32,
+}
+
+/// One PWM channel reference inside a fan group.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawChannel {
+    /// hwmon chip name (the `name` file's contents).
+    pub hwmon: String,
+    /// PWM index — the `N` in `pwmN`.
+    pub pwm: u8,
+}
+
+/// A tachometer channel reference.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawTachChannel {
+    /// hwmon chip name (the `name` file's contents).
+    pub hwmon: String,
+    /// Fan index — the `N` in `fanN_input`.
+    pub fan: u8,
+}
+
+/// One `[[rule]]` entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawRule {
+    /// Sensor alias from `[sensor_aliases]`.
+    pub sensor: String,
+    /// Temperature below which the fan group stays at its floor.
+    pub target_c: f32,
+    /// Temperature at which the fan group reaches its ceiling.
+    pub ceiling_c: f32,
+    /// Response curve between target and ceiling.
+    #[serde(default)]
+    pub curve: ResponseCurve,
+    /// Hysteresis deadband, degrees Celsius.
+    pub hysteresis_c: f32,
+    /// Optional hard panic threshold (must exceed `ceiling_c`).
+    #[serde(default)]
+    pub hard_limit_c: Option<f32>,
+    /// Fan group that receives this rule's full demand.
+    pub primary: String,
+    /// Optional fan group that receives a weighted fraction of the demand.
+    #[serde(default)]
+    pub secondary: Option<RawSecondary>,
+}
+
+/// The optional `secondary` table of a rule.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawSecondary {
+    /// Secondary fan group identifier.
+    pub group: String,
+    /// Demand weight, in `(0.0, 1.0]`.
+    pub weight: f32,
+}

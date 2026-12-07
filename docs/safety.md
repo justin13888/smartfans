@@ -282,3 +282,94 @@ Spawn `SafetyMonitor::new(config, mock_actuator, fake_clock, 1)`:
 - Send heartbeats with `ConsecutiveSensorFailures` → assert `MockActuator::duty_log()` shows `safe_high_duty` on all channels.
 - Send heartbeat with `HardLimitCrossed` → assert `MockActuator::was_released() == true`.
 - Close the watchdog channel (simulate clean shutdown) → assert `run()` returns without calling `release_all()`.
+
+---
+
+## Release-on-exit invariant
+
+No matter how the daemon ends, every PWM channel it asserted control over
+returns to its original `pwmN_enable` value — usually `5` (motherboard
+automatic). This is the only invariant the rest of this document is
+ultimately in service of. The chain of guarantees:
+
+| Exit path | Where `release_all()` fires | Cleanup file? |
+|---|---|---|
+| Clean shutdown (`Ok` from supervisor) | Tail of `daemon::run` after the supervisor loop exits | Yes — `pwm_originals.json` removed |
+| `SIGTERM` / `SIGINT` | Cancellation token wakes the supervisor; same tail as clean shutdown | Yes |
+| `SIGHUP` (reload) | Not a shutdown — `apply_reload` re-resolves channels and may `release` the dropped ones | n/a |
+| Panic on the control thread | `install_release_panic_hook` (`src/main.rs:60`) calls `release_all()` synchronously before unwinding | Yes |
+| Panic on a Tokio worker | Tokio aborts the runtime; the supervisor's `tokio::select!` returns an error; release happens in the supervisor's error arm and the panic hook | Yes |
+| Restart-supervisor backoff | `actuator.release_all()` between every failed iteration (`daemon/mod.rs:211`) | Yes (and re-asserted on next `take_control`) |
+| Watchdog timeout | systemd sends `SIGTERM` first, then `SIGKILL` after `TimeoutStopSec`; the SIGTERM path runs cleanly | Yes (on SIGTERM); no on hard kill |
+| `SIGKILL` (kernel out-of-memory, hard kill) | Nothing runs in the dying process | **No** — but the file persists |
+| systemd `failed` state after `StartLimitBurst` | The previous shutdown attempt ran the SIGTERM path | Yes |
+
+### The `SIGKILL` / process-crash corner
+
+After a `SIGKILL` (or a kernel panic, or a power loss) the daemon's panic
+hook does not run. PWM channels stay in `pwmN_enable = 1` (manual) at
+whatever duty was last written. Two things still hold:
+
+1. **`/run/fanctld/pwm_originals.json` survives** as long as the system is
+   alive (it's on tmpfs, but tmpfs is preserved across daemon exits within
+   a boot). On the next daemon start, `RealHwmonActuator::new` reads this
+   file into its `owned` map *before* taking control of anything, so the
+   next `release_all()` call (or even the next clean shutdown) restores
+   the originals.
+2. **A reboot resets everything anyway** — the BIOS reinitialises the
+   super-I/O chip and motherboard automatic control resumes at boot.
+
+### Async-safety of the panic hook
+
+`actuator.release_all()` is **synchronous**. It uses `std::fs::write` for
+each `pwmN_enable` write, not Tokio I/O. The hook runs in the panicking
+thread's context, which is exactly what we want — even if the Tokio
+runtime is being torn down, sync sysfs writes still succeed.
+
+The actuator's mutex uses `unwrap_or_else(PoisonError::into_inner)`
+(`src/actuator/hwmon.rs:71`), so a panic mid-mutation does not deadlock
+the hook trying to acquire the same lock. Inside `release_all` every
+write is wrapped in `if let Err(err) = ...` with logging — a single
+failing channel does not abort the iteration over the rest.
+
+The hook is also reentrancy-safe: if `release_all` itself panicked (it
+won't, by inspection), the default panic handler would still print the
+panic before aborting.
+
+### What is *not* guaranteed
+
+- **Time bound**: the SIGTERM path includes the supervisor draining
+  in-flight IPC requests, flushing the telemetry CSV, etc. Up to several
+  seconds may elapse between the signal and the actual PWM release.
+  systemd's `TimeoutStopSec` (default 90 s) is the hard cap; on hitting
+  it systemd issues `SIGKILL` and the recover-on-next-start path takes
+  over.
+- **Atomicity across multiple channels**: `release_all` writes channels
+  one at a time. If the process dies between two channels (a
+  near-impossible window for a sync handler), the first half is restored
+  and the second half is recovered on next start.
+
+### Manual verification
+
+To smoke-test the invariant on a real machine:
+
+```bash
+sudo systemctl start smartfansd
+sleep 5
+sudo cat /sys/class/hwmon/hwmonX/pwmN_enable   # should read 1 (manual)
+sudo kill -TERM "$(pidof smartfansd)"
+sudo cat /sys/class/hwmon/hwmonX/pwmN_enable   # should read 5 (motherboard auto)
+```
+
+And to verify the hard-kill recovery path:
+
+```bash
+sudo systemctl start smartfansd
+sleep 5
+sudo kill -KILL "$(pidof smartfansd)"          # bypasses every handler
+sudo cat /sys/class/hwmon/hwmonX/pwmN_enable   # still 1 (manual, stuck)
+sudo cat /run/fanctld/pwm_originals.json       # contains the originals
+sudo systemctl start smartfansd                # picks up originals, releases
+sleep 2 && sudo systemctl stop smartfansd
+sudo cat /sys/class/hwmon/hwmonX/pwmN_enable   # 5 again
+```
