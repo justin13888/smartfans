@@ -88,7 +88,8 @@ fn install_panic_hook(actuator: Arc<dyn Actuator>) {
     }));
 }
 
-#[tokio::main]
+// One control loop and a few clients do not need a thread per core.
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> eyre::Result<ExitCode> {
     let args = Args::parse();
     color_eyre::install()?;

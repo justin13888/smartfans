@@ -276,6 +276,12 @@ fn render_status(state: &DaemonState) -> String {
     let mut sensors: Vec<_> = state.sensors.iter().collect();
     sensors.sort_by(|a, b| a.0.cmp(b.0));
 
+    let names = state.sensors.keys().map(|id| id.0.len());
+    let width = names
+        .chain(state.commands.keys().map(|id| id.0.len()))
+        .max()
+        .unwrap_or(0);
+
     let _ = writeln!(out, "Sensors");
     for (id, snapshot) in sensors {
         let smoothed = state
@@ -285,7 +291,7 @@ fn render_status(state: &DaemonState) -> String {
             .unwrap_or(snapshot.value);
         let _ = writeln!(
             out,
-            "  {:<22} {:>6.1}°C  (smoothed {smoothed:.1}°C)",
+            "  {:<width$} {:>6.1}°C  (smoothed {smoothed:.1}°C)",
             id.0, snapshot.value,
         );
     }
@@ -299,7 +305,7 @@ fn render_status(state: &DaemonState) -> String {
         let binding = state.binding_rules.get(id).map_or("—", String::as_str);
         let _ = writeln!(
             out,
-            "  {:<22} {:>5.1}%  {tach_text:>10}  binding {binding}",
+            "  {:<width$} {:>5.1}%  {tach_text:>10}  binding {binding}",
             id.0,
             fraction * 100.0,
         );
