@@ -31,7 +31,7 @@ async fn main() -> eyre::Result<()> {
         return Ok(run_app(app).await?);
     };
     app.refresh().await;
-    let mut terminal = Terminal::new(TestBackend::new(92, 16))?;
+    let mut terminal = Terminal::new(TestBackend::new(92, 17))?;
     terminal.draw(|frame| app.draw(frame))?;
     std::fs::write(path, svg(terminal.backend().buffer()))?;
     Ok(())
