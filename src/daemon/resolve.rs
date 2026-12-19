@@ -9,7 +9,7 @@ use std::path::Path;
 
 use indexmap::IndexMap;
 
-use crate::config::Config;
+use crate::config::{Config, ConfigError};
 use crate::hwmon::Catalogue;
 use crate::safety::SafetyConfig;
 use crate::sensor::{self, SensorDescriptor};
@@ -52,7 +52,8 @@ impl ResolvedChannels {
 /// # Errors
 ///
 /// Returns [`DaemonError::Hwmon`] if the tree cannot be scanned, or the config
-/// names a chip that is absent or ambiguous.
+/// names a chip that is absent or ambiguous, and [`DaemonError::Config`] if two
+/// references turn out to be the same channel.
 pub fn resolve_channels(
     config: &Config,
     hwmon_root: &Path,
@@ -60,14 +61,17 @@ pub fn resolve_channels(
     let catalogue = Catalogue::scan(hwmon_root)?;
     let resolve_dir = |chip: &str| catalogue.find(chip).map(|chip| chip.dir.clone());
 
+    let mut claimed = HashSet::new();
     let mut groups = IndexMap::new();
     for (id, group) in &config.fan_groups {
         let mut channels = Vec::with_capacity(group.channels.len());
         for spec in &group.channels {
-            channels.push(PwmChannel::new(
-                resolve_dir(&spec.hwmon_chip)?,
-                spec.pwm_index,
-            ));
+            let channel = PwmChannel::new(resolve_dir(&spec.hwmon_chip)?, spec.pwm_index);
+            // One chip can be named in several ways, which parsing cannot see.
+            if !claimed.insert(channel.clone()) {
+                return Err(ConfigError::Duplicate(format!("channel {channel}")).into());
+            }
+            channels.push(channel);
         }
         let tach = match &group.tach_channel {
             None => None,

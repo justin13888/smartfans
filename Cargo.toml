@@ -17,7 +17,6 @@ csv = "1.4.0"
 eyre = "0.6.12"
 indexmap = { version = "2.14.0", features = ["serde"] }
 libc = "0.2.186"
-notify = "8.2.0"
 ratatui = "0.30.0"
 sd-notify = "0.5.0"
 serde = { version = "1.0.228", features = ["derive"] }

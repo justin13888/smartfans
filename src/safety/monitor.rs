@@ -20,11 +20,19 @@ const QUEUE: usize = 32;
 #[error("the safety monitor is not running")]
 pub struct MonitorGone;
 
+/// What the control loop tells the monitor.
+enum Message {
+    /// A tick has run.
+    Heartbeat(Heartbeat),
+    /// Judge by new thresholds from now on.
+    Configure(SafetyConfig),
+}
+
 /// The control loop's end of the channel to the monitor.
 #[derive(Clone)]
 pub struct WatchdogHandle {
     /// Closed when the last handle is dropped, which stops the monitor.
-    sender: SyncSender<Heartbeat>,
+    sender: SyncSender<Message>,
 }
 
 impl WatchdogHandle {
@@ -35,10 +43,23 @@ impl WatchdogHandle {
     ///
     /// Returns [`MonitorGone`] if nobody is watching any more.
     pub fn ping(&self, heartbeat: Heartbeat) -> Result<(), MonitorGone> {
-        match self.sender.try_send(heartbeat) {
+        match self.sender.try_send(Message::Heartbeat(heartbeat)) {
             Ok(()) | Err(TrySendError::Full(_)) => Ok(()),
             Err(TrySendError::Disconnected(_)) => Err(MonitorGone),
         }
+    }
+
+    /// Replace the thresholds, starting with the next heartbeat sent. Anything
+    /// already latched stays latched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MonitorGone`] if the monitor is not keeping up, in which case
+    /// the old thresholds stay.
+    pub fn reconfigure(&self, config: SafetyConfig) -> Result<(), MonitorGone> {
+        self.sender
+            .try_send(Message::Configure(config))
+            .map_err(|_| MonitorGone)
     }
 }
 
@@ -82,19 +103,31 @@ pub fn spawn(
 fn run(
     mut assessor: Assessor,
     actuator: &dyn Actuator,
-    heartbeats: &Receiver<Heartbeat>,
+    messages: &Receiver<Message>,
     status: &watch::Sender<SafetyStatus>,
     keep_alive: impl Fn(),
 ) {
     let mut last = Instant::now();
+    let mut deadline = last + assessor.config().heartbeat_timeout;
     loop {
-        let fault = match heartbeats.recv_timeout(assessor.config().heartbeat_timeout) {
-            Ok(heartbeat) => {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let fault = match messages.recv_timeout(wait) {
+            Ok(Message::Heartbeat(heartbeat)) => {
                 keep_alive();
                 last = heartbeat.at;
+                deadline = last + assessor.config().heartbeat_timeout;
                 assessor.assess(&heartbeat)
             }
-            Err(RecvTimeoutError::Timeout) => assessor.silence(last, Instant::now()),
+            Ok(Message::Configure(config)) => {
+                assessor.reconfigure(config);
+                deadline = last + assessor.config().heartbeat_timeout;
+                continue;
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let now = Instant::now();
+                deadline = now + assessor.config().heartbeat_timeout;
+                Some(Fault::LoopSilent(now.saturating_duration_since(last)))
+            }
             Err(RecvTimeoutError::Disconnected) => return,
         };
         act(fault, actuator, status);

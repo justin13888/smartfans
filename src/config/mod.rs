@@ -9,12 +9,9 @@ mod schema;
 mod validate;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use indexmap::IndexMap;
-use notify::Watcher as _;
-use tokio::sync::watch;
 
 use crate::control::ResponseCurve;
 use crate::sensor::{self, SensorDescriptor, SensorSpec};
@@ -342,66 +339,6 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
     parse(&text)
 }
 
-/// Watch a config file and reload it on modification.
-///
-/// Returns a [`watch::Receiver`] that always holds the latest *valid*
-/// configuration: if a reload produces an invalid config the error is logged
-/// and the previous config is retained.
-///
-/// # Errors
-///
-/// Returns [`ConfigError::Io`] if the filesystem watch cannot be established.
-pub fn watch(
-    path: PathBuf,
-    initial: Arc<Config>,
-) -> Result<watch::Receiver<Arc<Config>>, ConfigError> {
-    let (tx, rx) = watch::channel(initial);
-    let reload_path = path.clone();
-
-    let mut watcher =
-        notify::recommended_watcher(move |result: notify::Result<notify::Event>| match result {
-            Ok(event) if event.kind.is_modify() || event.kind.is_create() => {
-                apply_reload(&reload_path, &tx);
-            }
-            Ok(_) => {}
-            Err(err) => {
-                tracing::warn!(error = %err, "config file watch error");
-            }
-        })
-        .map_err(watch_error)?;
-    watcher
-        .watch(&path, notify::RecursiveMode::NonRecursive)
-        .map_err(watch_error)?;
-
-    // The watcher (and its background thread) must outlive the returned
-    // receiver. Leaking it is intentional: config watching runs for the
-    // entire lifetime of the process.
-    std::mem::forget(watcher);
-    Ok(rx)
-}
-
-/// Reload the config at `path` and publish it, keeping the previous config on
-/// failure. Extracted from [`watch`] so the reload logic is testable without
-/// the filesystem-watch machinery.
-fn apply_reload(path: &Path, tx: &watch::Sender<Arc<Config>>) {
-    match load(path) {
-        Ok(config) => {
-            tracing::info!(path = %path.display(), "configuration reloaded");
-            let _ = tx.send(Arc::new(config));
-        }
-        Err(err) => tracing::warn!(
-            error = %err,
-            path = %path.display(),
-            "config reload failed; keeping previous configuration",
-        ),
-    }
-}
-
-/// Map a filesystem-watch error into a [`ConfigError`].
-fn watch_error(err: notify::Error) -> ConfigError {
-    ConfigError::Io(std::io::Error::other(err))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,49 +422,5 @@ primary = "front"
         let raw2: schema::RawConfig = toml::from_str(&reserialized).expect("reparse");
         let config2 = validate(raw2).expect("revalidate");
         assert_eq!(config1, config2);
-    }
-
-    #[tokio::test]
-    async fn watch_reloads_on_file_change() {
-        let mut file = tempfile::NamedTempFile::new().expect("temp file");
-        file.write_all(MINIMAL.as_bytes()).expect("write");
-        file.flush().expect("flush");
-
-        let initial = Arc::new(load(file.path()).expect("load"));
-        let mut rx = watch(file.path().to_path_buf(), initial).expect("watch");
-
-        // Overwrite with a config that uses a different poll interval.
-        let updated = MINIMAL.replace("[daemon]", "[daemon]\npoll_interval_ms = 500");
-        std::fs::write(file.path(), updated).expect("rewrite");
-
-        // The watcher is eventually-consistent: a read that races a mid-write
-        // file can deliver an intermediate config, so wait for the final one.
-        let observed = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if rx.borrow().daemon.poll_interval_ms == 500 {
-                    break;
-                }
-                if rx.changed().await.is_err() {
-                    break;
-                }
-            }
-        })
-        .await;
-        assert!(observed.is_ok(), "watcher did not observe the new config");
-        assert_eq!(rx.borrow().daemon.poll_interval_ms, 500);
-    }
-
-    #[test]
-    fn apply_reload_keeps_previous_config_on_invalid_file() {
-        let mut file = tempfile::NamedTempFile::new().expect("temp file");
-        file.write_all(MINIMAL.as_bytes()).expect("write");
-        file.flush().expect("flush");
-        let initial = Arc::new(load(file.path()).expect("load"));
-        let (tx, rx) = watch::channel(initial);
-
-        std::fs::write(file.path(), "garbage = =").expect("rewrite");
-        apply_reload(file.path(), &tx);
-        // The receiver still holds the original, valid config.
-        assert_eq!(rx.borrow().rules.len(), 1);
     }
 }

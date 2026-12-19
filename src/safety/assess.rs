@@ -49,13 +49,6 @@ impl Assessor {
             .max_by_key(Fault::severity)
     }
 
-    /// Return a fault if the loop has been silent too long.
-    #[must_use]
-    pub fn silence(&self, last_heartbeat: Instant, now: Instant) -> Option<Fault> {
-        let silent = now.saturating_duration_since(last_heartbeat);
-        (silent > self.config.heartbeat_timeout).then_some(Fault::LoopSilent(silent))
-    }
-
     /// Sensors at or past their hard limit.
     fn hard_limits<'a>(&'a self, heartbeat: &'a Heartbeat) -> impl Iterator<Item = Fault> + 'a {
         self.config.hard_limits.iter().filter_map(|(id, limit)| {
@@ -190,17 +183,6 @@ mod tests {
             assessor.assess(&both),
             Some(Fault::HardLimit { .. })
         ));
-    }
-
-    #[test]
-    fn silence_is_critical_once_past_the_deadline() {
-        let assessor = assessor();
-        let last = Instant::now();
-        assert_eq!(assessor.silence(last, last + Duration::from_secs(5)), None);
-        let fault = assessor
-            .silence(last, last + Duration::from_secs(6))
-            .expect("silent");
-        assert_eq!(fault.severity(), Severity::Critical);
     }
 
     #[test]

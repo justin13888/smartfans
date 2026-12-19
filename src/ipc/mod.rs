@@ -235,31 +235,13 @@ impl std::fmt::Display for SafetyStatus {
     }
 }
 
-/// Source of a configuration reload, carried by a [`ReloadRequest`].
+/// Where a new configuration comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReloadSource {
     /// Re-read the configuration file from disk.
     FromDisk,
     /// Apply the supplied TOML text in place of the file.
     Inline(String),
-}
-
-/// A reload request sent from the IPC handler to the daemon's main loop.
-#[derive(Debug, Clone)]
-pub struct ReloadRequest {
-    /// Where the new configuration comes from.
-    pub source: ReloadSource,
-}
-
-/// An override command sent from the IPC handler to the daemon's main loop.
-#[derive(Debug, Clone)]
-pub struct OverrideCommand {
-    /// The fan group to override.
-    pub group: GroupId,
-    /// Duty as a fraction `[0, 1]`, or `None` to cancel the override.
-    pub duty_fraction: Option<f32>,
-    /// Override lifetime in seconds, or `None` for indefinite.
-    pub timeout_secs: Option<u64>,
 }
 
 /// Parameters for [`Request::StartCharacterization`], decoded into the form
@@ -278,7 +260,7 @@ pub struct CharacterizationStartParams {
     pub abort_on_sensor_c: Option<f32>,
 }
 
-/// Result of a successful [`CharacterizationCommand::Start`].
+/// Result of a successful [`Command::StartCharacterization`].
 #[derive(Debug, Clone)]
 pub struct CharacterizationStartResult {
     /// CSV path the job is writing to.
@@ -287,18 +269,38 @@ pub struct CharacterizationStartResult {
     pub total_secs: u64,
 }
 
-/// A characterization command sent from the IPC handler to the daemon's main
-/// loop. The reply is delivered through the embedded one-shot channel so the
-/// client receives validation errors synchronously.
+/// Carries the outcome of a [`Command`] back to whoever asked for it.
+pub type Reply<T> = tokio::sync::oneshot::Sender<Result<T, String>>;
+
+/// Something for the control loop to do between ticks.
 #[derive(Debug)]
-pub enum CharacterizationCommand {
-    /// Start a new job.
-    Start {
-        /// The decoded start parameters.
-        params: CharacterizationStartParams,
-        /// Reply channel: `Ok(...)` on success, `Err(message)` on rejection.
-        reply: tokio::sync::oneshot::Sender<Result<CharacterizationStartResult, String>>,
+pub enum Command {
+    /// Replace the configuration. Answered once the new one is in force, or
+    /// has been rejected without any effect.
+    Reload {
+        /// Where the new configuration comes from.
+        source: ReloadSource,
+        /// Told the outcome.
+        reply: Reply<()>,
     },
-    /// Cancel any in-progress job.
-    Cancel,
+    /// Pin a fan group to a duty, or cancel that.
+    Override {
+        /// The fan group.
+        group: GroupId,
+        /// Duty as a fraction `[0, 1]`, or `None` to cancel.
+        duty_fraction: Option<f32>,
+        /// Lifetime in seconds, or `None` for indefinite.
+        timeout_secs: Option<u64>,
+        /// Told the outcome.
+        reply: Reply<()>,
+    },
+    /// Start a characterization sweep.
+    StartCharacterization {
+        /// What to sweep.
+        params: CharacterizationStartParams,
+        /// Told the outcome.
+        reply: Reply<CharacterizationStartResult>,
+    },
+    /// Stop the sweep in progress, if any.
+    CancelCharacterization,
 }

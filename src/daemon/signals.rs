@@ -2,15 +2,15 @@
 //! triggers a configuration reload.
 
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::ipc::{ReloadRequest, ReloadSource};
+use crate::ipc::{Command, ReloadSource};
 
 /// Spawn a task that translates Unix signals into daemon control events.
 ///
 /// `SIGTERM` and `SIGINT` cancel `shutdown`; `SIGHUP` sends a from-disk
-/// [`ReloadRequest`] on `reload_tx`.
+/// [`Command::Reload`].
 ///
 /// # Errors
 ///
@@ -18,7 +18,7 @@ use crate::ipc::{ReloadRequest, ReloadSource};
 /// called from within a Tokio runtime.
 pub fn install(
     shutdown: CancellationToken,
-    reload_tx: mpsc::Sender<ReloadRequest>,
+    commands: mpsc::Sender<Command>,
 ) -> std::io::Result<()> {
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
@@ -39,11 +39,9 @@ pub fn install(
                 }
                 _ = sighup.recv() => {
                     tracing::info!("received SIGHUP — reloading configuration");
-                    let _ = reload_tx
-                        .send(ReloadRequest {
-                            source: ReloadSource::FromDisk,
-                        })
-                        .await;
+                    let (reply, _) = oneshot::channel();
+                    let source = ReloadSource::FromDisk;
+                    let _ = commands.send(Command::Reload { source, reply }).await;
                 }
             }
         }

@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{RwLock, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::transport::{Transport, UnixTransport};
 use super::{
-    CharacterizationCommand, CharacterizationStartParams, DaemonState, IpcError, OverrideCommand,
-    ReloadRequest, ReloadSource, Request, Response,
+    CharacterizationStartParams, Command, DaemonState, IpcError, ReloadSource, Reply, Request,
+    Response,
 };
 
 /// Listens on a Unix-domain socket and dispatches requests to [`handle_request`].
@@ -23,12 +23,8 @@ pub struct IpcServer {
     state: Arc<RwLock<DaemonState>>,
     /// The active configuration's source TOML, for [`Request::GetConfig`].
     config_toml: Arc<RwLock<String>>,
-    /// Channel to request a configuration reload.
-    reload_tx: mpsc::Sender<ReloadRequest>,
-    /// Channel to apply or cancel a fan-group override.
-    override_tx: mpsc::Sender<OverrideCommand>,
-    /// Channel to start or cancel a characterization job.
-    characterization_tx: mpsc::Sender<CharacterizationCommand>,
+    /// The control loop's inbox.
+    commands: mpsc::Sender<Command>,
 }
 
 impl IpcServer {
@@ -38,17 +34,13 @@ impl IpcServer {
         socket_path: PathBuf,
         state: Arc<RwLock<DaemonState>>,
         config_toml: Arc<RwLock<String>>,
-        reload_tx: mpsc::Sender<ReloadRequest>,
-        override_tx: mpsc::Sender<OverrideCommand>,
-        characterization_tx: mpsc::Sender<CharacterizationCommand>,
+        commands: mpsc::Sender<Command>,
     ) -> Self {
         Self {
             socket_path,
             state,
             config_toml,
-            reload_tx,
-            override_tx,
-            characterization_tx,
+            commands,
         }
     }
 
@@ -79,14 +71,10 @@ impl IpcServer {
                     Ok((stream, _addr)) => {
                         let state = Arc::clone(&self.state);
                         let config_toml = Arc::clone(&self.config_toml);
-                        let reload_tx = self.reload_tx.clone();
-                        let override_tx = self.override_tx.clone();
-                        let characterization_tx = self.characterization_tx.clone();
+                        let commands = self.commands.clone();
                         tokio::spawn(async move {
-                            if let Err(err) = serve_connection(
-                                stream, state, config_toml, reload_tx, override_tx, characterization_tx,
-                            )
-                            .await
+                            if let Err(err) =
+                                serve_connection(stream, state, config_toml, commands).await
                             {
                                 tracing::warn!(error = %err, "ipc connection error");
                             }
@@ -104,17 +92,15 @@ impl IpcServer {
     }
 }
 
-/// Dispatch one request, producing the [`Response`] to send back.
+/// Answer one request.
 ///
-/// A pure handler (its only side effects are through the provided shared state
-/// and channels), extracted so it can be unit-tested without a live socket.
+/// Its only side effects go through the shared state and the control loop, so
+/// it can be tested without a socket.
 pub async fn handle_request(
     request: Request,
     state: &RwLock<DaemonState>,
     config_toml: &RwLock<String>,
-    reload_tx: &mpsc::Sender<ReloadRequest>,
-    override_tx: &mpsc::Sender<OverrideCommand>,
-    characterization_tx: &mpsc::Sender<CharacterizationCommand>,
+    commands: &mpsc::Sender<Command>,
 ) -> Response {
     match request {
         Request::GetState => Response::State(Box::new(state.read().await.clone())),
@@ -124,63 +110,28 @@ pub async fn handle_request(
         },
 
         Request::SetConfig { toml } => {
-            if state.read().await.characterization.is_some() {
-                return Response::Error {
-                    message: "cannot apply config while characterization is running".to_owned(),
-                };
-            }
-            match crate::config::parse(&toml) {
-                Ok(_) => {
-                    send_reload(
-                        reload_tx,
-                        ReloadRequest {
-                            source: ReloadSource::Inline(toml),
-                        },
-                    )
-                    .await
-                }
-                Err(err) => Response::Error {
-                    message: err.to_string(),
-                },
-            }
+            let source = ReloadSource::Inline(toml);
+            acknowledge(ask(commands, |reply| Command::Reload { source, reply }).await)
         }
 
         Request::Reload => {
-            if state.read().await.characterization.is_some() {
-                return Response::Error {
-                    message: "cannot reload while characterization is running".to_owned(),
-                };
-            }
-            send_reload(
-                reload_tx,
-                ReloadRequest {
-                    source: ReloadSource::FromDisk,
-                },
-            )
-            .await
+            let source = ReloadSource::FromDisk;
+            acknowledge(ask(commands, |reply| Command::Reload { source, reply }).await)
         }
 
         Request::Override {
             group,
             duty_fraction,
             timeout_secs,
-        } => {
-            if !state.read().await.commands.contains_key(&group) {
-                return Response::Error {
-                    message: format!("fan group '{group}' not found"),
-                };
-            }
-            let command = OverrideCommand {
+        } => acknowledge(
+            ask(commands, |reply| Command::Override {
                 group,
                 duty_fraction,
                 timeout_secs,
-            };
-            if override_tx.send(command).await.is_err() {
-                shutting_down()
-            } else {
-                Response::Ok
-            }
-        }
+                reply,
+            })
+            .await,
+        ),
 
         Request::StartCharacterization {
             groups,
@@ -189,45 +140,29 @@ pub async fn handle_request(
             csv_path,
             abort_on_sensor_c,
         } => {
-            if state.read().await.characterization.is_some() {
-                return Response::Error {
-                    message: "a characterization job is already running".to_owned(),
-                };
-            }
-            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-            let command = CharacterizationCommand::Start {
-                params: CharacterizationStartParams {
-                    groups,
-                    duty_steps,
-                    hold_secs,
-                    csv_path,
-                    abort_on_sensor_c,
-                },
-                reply: reply_tx,
+            let params = CharacterizationStartParams {
+                groups,
+                duty_steps,
+                hold_secs,
+                csv_path,
+                abort_on_sensor_c,
             };
-            if characterization_tx.send(command).await.is_err() {
-                return shutting_down();
-            }
-            match reply_rx.await {
-                Ok(Ok(result)) => Response::CharacterizationStarted {
+            let started = ask(commands, |reply| Command::StartCharacterization {
+                params,
+                reply,
+            });
+            match started.await {
+                Ok(result) => Response::CharacterizationStarted {
                     csv_path: result.csv_path,
                     total_secs: result.total_secs,
                 },
-                Ok(Err(message)) => Response::Error { message },
-                Err(_) => shutting_down(),
+                Err(message) => Response::Error { message },
             }
         }
 
         Request::CancelCharacterization => {
-            if characterization_tx
-                .send(CharacterizationCommand::Cancel)
-                .await
-                .is_err()
-            {
-                shutting_down()
-            } else {
-                Response::Ok
-            }
+            let sent = commands.send(Command::CancelCharacterization).await;
+            acknowledge(sent.map_err(|_| SHUTTING_DOWN.to_owned()))
         }
 
         Request::GetCharacterizationStatus => {
@@ -243,19 +178,25 @@ pub async fn handle_request(
     }
 }
 
-/// Send a reload request, mapping a closed channel to a clear error.
-async fn send_reload(reload_tx: &mpsc::Sender<ReloadRequest>, request: ReloadRequest) -> Response {
-    if reload_tx.send(request).await.is_err() {
-        shutting_down()
-    } else {
-        Response::Ok
-    }
+/// The error when the control loop no longer answers.
+const SHUTTING_DOWN: &str = "daemon is shutting down";
+
+/// Send the control loop a command and wait for its answer.
+async fn ask<T>(
+    commands: &mpsc::Sender<Command>,
+    command: impl FnOnce(Reply<T>) -> Command,
+) -> Result<T, String> {
+    let (reply, answer) = oneshot::channel();
+    let gone = || SHUTTING_DOWN.to_owned();
+    commands.send(command(reply)).await.map_err(|_| gone())?;
+    answer.await.map_err(|_| gone())?
 }
 
-/// The error response used when a command channel is closed.
-fn shutting_down() -> Response {
-    Response::Error {
-        message: "daemon is shutting down".to_owned(),
+/// Turn an outcome with nothing to report into a response.
+fn acknowledge(outcome: Result<(), String>) -> Response {
+    match outcome {
+        Ok(()) => Response::Ok,
+        Err(message) => Response::Error { message },
     }
 }
 
@@ -264,9 +205,7 @@ async fn serve_connection(
     stream: UnixStream,
     state: Arc<RwLock<DaemonState>>,
     config_toml: Arc<RwLock<String>>,
-    reload_tx: mpsc::Sender<ReloadRequest>,
-    override_tx: mpsc::Sender<OverrideCommand>,
-    characterization_tx: mpsc::Sender<CharacterizationCommand>,
+    commands: mpsc::Sender<Command>,
 ) -> Result<(), IpcError> {
     let mut transport = UnixTransport::new(stream);
     loop {
@@ -277,17 +216,7 @@ async fn serve_connection(
         };
 
         let response = match serde_json::from_slice::<Request>(&frame) {
-            Ok(request) => {
-                handle_request(
-                    request,
-                    &state,
-                    &config_toml,
-                    &reload_tx,
-                    &override_tx,
-                    &characterization_tx,
-                )
-                .await
-            }
+            Ok(request) => handle_request(request, &state, &config_toml, &commands).await,
             Err(err) => Response::Error {
                 message: format!("malformed request: {err}"),
             },
@@ -345,252 +274,79 @@ mod tests {
     use super::*;
     use crate::types::GroupId;
 
-    const VALID_CONFIG: &str = r#"
-[sensors]
-cpu = "k10temp:Tctl"
-[[fan_group]]
-id = "front"
-channels = [{ hwmon = "nct6798", pwm = 1 }]
-floor = 60
-ceiling = 255
-slew_normal = 2.0
-slew_emergency = 50.0
-dwell_secs = 30
-[[rule]]
-sensor = "cpu"
-target_c = 75.0
-ceiling_c = 90.0
-hysteresis_c = 2.0
-primary = "front"
-"#;
-
-    /// Build the shared handler inputs with one known fan group, "front".
-    #[allow(clippy::type_complexity)] // a bundle of test fixtures
-    fn fixtures() -> (
-        RwLock<DaemonState>,
-        RwLock<String>,
-        mpsc::Sender<ReloadRequest>,
-        mpsc::Receiver<ReloadRequest>,
-        mpsc::Sender<OverrideCommand>,
-        mpsc::Receiver<OverrideCommand>,
-        mpsc::Sender<CharacterizationCommand>,
-        mpsc::Receiver<CharacterizationCommand>,
-    ) {
-        let mut daemon_state = DaemonState::default();
-        daemon_state.commands.insert(GroupId::from("front"), 0.5);
-        let (reload_tx, reload_rx) = mpsc::channel(4);
-        let (override_tx, override_rx) = mpsc::channel(4);
-        let (characterization_tx, characterization_rx) = mpsc::channel(4);
-        (
-            RwLock::new(daemon_state),
-            RwLock::new(VALID_CONFIG.to_owned()),
-            reload_tx,
-            reload_rx,
-            override_tx,
-            override_rx,
-            characterization_tx,
-            characterization_rx,
-        )
-    }
-
-    #[tokio::test]
-    async fn get_state_returns_the_shared_state() {
-        let (state, toml, reload_tx, _rr, override_tx, _or, characterization_tx, _cr) = fixtures();
-        let response = handle_request(
-            Request::GetState,
-            &state,
-            &toml,
-            &reload_tx,
-            &override_tx,
-            &characterization_tx,
-        )
-        .await;
-        match response {
-            Response::State(returned) => {
-                assert!(returned.commands.contains_key(&GroupId::from("front")));
+    /// Handle one request, letting `answer` stand in for the control loop.
+    async fn handle(request: Request, answer: impl FnOnce(Command)) -> Response {
+        let mut state = DaemonState::default();
+        state.commands.insert(GroupId::from("front"), 0.5);
+        let (state, toml) = (RwLock::new(state), RwLock::new("active".to_owned()));
+        let (sender, mut commands) = mpsc::channel(1);
+        let control_loop = async {
+            if let Some(command) = commands.recv().await {
+                answer(command);
             }
-            other => panic!("expected State, got {other:?}"),
-        }
+        };
+        let handler = async {
+            let response = handle_request(request, &state, &toml, &sender).await;
+            drop(sender);
+            response
+        };
+        tokio::join!(handler, control_loop).0
+    }
+
+    fn unexpected(command: Command) {
+        panic!("the control loop was bothered with {command:?}");
     }
 
     #[tokio::test]
-    async fn get_config_returns_the_toml_text() {
-        let (state, toml, reload_tx, _rr, override_tx, _or, characterization_tx, _cr) = fixtures();
-        let response = handle_request(
-            Request::GetConfig,
-            &state,
-            &toml,
-            &reload_tx,
-            &override_tx,
-            &characterization_tx,
-        )
-        .await;
+    async fn queries_are_answered_from_the_shared_state() {
+        let Response::State(state) = handle(Request::GetState, unexpected).await else {
+            panic!("expected the state");
+        };
+        assert!(state.commands.contains_key(&GroupId::from("front")));
         assert_eq!(
-            response,
+            handle(Request::GetConfig, unexpected).await,
             Response::Config {
-                toml: VALID_CONFIG.to_owned(),
+                toml: "active".to_owned(),
+            },
+        );
+        assert!(matches!(
+            handle(Request::GetCharacterizationStatus, unexpected).await,
+            Response::CharacterizationStatus { running: false, .. },
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_reload_reports_what_the_control_loop_decided() {
+        let accepted = handle(Request::Reload, |command| {
+            let Command::Reload { source, reply } = command else {
+                panic!("expected a reload");
+            };
+            assert_eq!(source, ReloadSource::FromDisk);
+            reply.send(Ok(())).expect("reply");
+        });
+        assert_eq!(accepted.await, Response::Ok);
+
+        let toml = "new".to_owned();
+        let rejected = handle(Request::SetConfig { toml }, |command| {
+            let Command::Reload { source, reply } = command else {
+                panic!("expected a reload");
+            };
+            assert_eq!(source, ReloadSource::Inline("new".to_owned()));
+            reply.send(Err("no such sensor".to_owned())).expect("reply");
+        });
+        assert_eq!(
+            rejected.await,
+            Response::Error {
+                message: "no such sensor".to_owned(),
             },
         );
     }
 
     #[tokio::test]
-    async fn set_config_validates_and_enqueues_a_reload() {
-        let (state, toml, reload_tx, mut reload_rx, override_tx, _or, characterization_tx, _cr) =
-            fixtures();
-        let response = handle_request(
-            Request::SetConfig {
-                toml: VALID_CONFIG.to_owned(),
-            },
-            &state,
-            &toml,
-            &reload_tx,
-            &override_tx,
-            &characterization_tx,
-        )
-        .await;
-        assert_eq!(response, Response::Ok);
-        let queued = reload_rx.try_recv().expect("reload queued");
-        assert!(matches!(queued.source, ReloadSource::Inline(_)));
-    }
-
-    #[tokio::test]
-    async fn set_config_rejects_invalid_toml() {
-        let (state, toml, reload_tx, _rr, override_tx, _or, characterization_tx, _cr) = fixtures();
-        let response = handle_request(
-            Request::SetConfig {
-                toml: "this is not = valid".to_owned(),
-            },
-            &state,
-            &toml,
-            &reload_tx,
-            &override_tx,
-            &characterization_tx,
-        )
-        .await;
-        assert!(matches!(response, Response::Error { .. }));
-    }
-
-    #[tokio::test]
-    async fn reload_enqueues_a_from_disk_request() {
-        let (state, toml, reload_tx, mut reload_rx, override_tx, _or, characterization_tx, _cr) =
-            fixtures();
-        let response = handle_request(
-            Request::Reload,
-            &state,
-            &toml,
-            &reload_tx,
-            &override_tx,
-            &characterization_tx,
-        )
-        .await;
-        assert_eq!(response, Response::Ok);
+    async fn a_control_loop_that_never_answers_is_an_error() {
         assert!(matches!(
-            reload_rx.try_recv().expect("reload queued").source,
-            ReloadSource::FromDisk,
+            handle(Request::Reload, drop).await,
+            Response::Error { .. },
         ));
-    }
-
-    #[tokio::test]
-    async fn override_of_known_group_is_enqueued() {
-        let (state, toml, reload_tx, _rr, override_tx, mut override_rx, characterization_tx, _cr) =
-            fixtures();
-        let response = handle_request(
-            Request::Override {
-                group: GroupId::from("front"),
-                duty_fraction: Some(0.7),
-                timeout_secs: Some(60),
-            },
-            &state,
-            &toml,
-            &reload_tx,
-            &override_tx,
-            &characterization_tx,
-        )
-        .await;
-        assert_eq!(response, Response::Ok);
-        let command = override_rx.try_recv().expect("override queued");
-        assert_eq!(command.group, GroupId::from("front"));
-        assert_eq!(command.duty_fraction, Some(0.7));
-    }
-
-    #[tokio::test]
-    async fn override_of_unknown_group_is_rejected() {
-        let (state, toml, reload_tx, _rr, override_tx, _or, characterization_tx, _cr) = fixtures();
-        let response = handle_request(
-            Request::Override {
-                group: GroupId::from("ghost"),
-                duty_fraction: Some(0.5),
-                timeout_secs: None,
-            },
-            &state,
-            &toml,
-            &reload_tx,
-            &override_tx,
-            &characterization_tx,
-        )
-        .await;
-        assert!(matches!(response, Response::Error { .. }));
-    }
-
-    #[tokio::test]
-    async fn reload_is_rejected_while_characterizing() {
-        let (state, toml, reload_tx, _rr, override_tx, _or, characterization_tx, _cr) = fixtures();
-        // Stamp the state as if a job is in progress.
-        state.write().await.characterization = Some(crate::ipc::CharacterizationSnapshot {
-            groups: vec![GroupId::from("front")],
-            current_step: 0,
-            total_steps: 3,
-            current_duty_fraction: 0.3,
-            seconds_remaining_in_step: 60,
-            csv_path: std::path::PathBuf::from("/tmp/x.csv"),
-        });
-        let response = handle_request(
-            Request::Reload,
-            &state,
-            &toml,
-            &reload_tx,
-            &override_tx,
-            &characterization_tx,
-        )
-        .await;
-        assert!(matches!(response, Response::Error { .. }));
-    }
-
-    #[tokio::test]
-    async fn cancel_characterization_enqueues_a_cancel() {
-        let (state, toml, reload_tx, _rr, override_tx, _or, characterization_tx, mut cr) =
-            fixtures();
-        let response = handle_request(
-            Request::CancelCharacterization,
-            &state,
-            &toml,
-            &reload_tx,
-            &override_tx,
-            &characterization_tx,
-        )
-        .await;
-        assert_eq!(response, Response::Ok);
-        assert!(matches!(
-            cr.try_recv().expect("cancel queued"),
-            CharacterizationCommand::Cancel,
-        ));
-    }
-
-    #[tokio::test]
-    async fn get_characterization_status_reports_no_job_when_idle() {
-        let (state, toml, reload_tx, _rr, override_tx, _or, characterization_tx, _cr) = fixtures();
-        let response = handle_request(
-            Request::GetCharacterizationStatus,
-            &state,
-            &toml,
-            &reload_tx,
-            &override_tx,
-            &characterization_tx,
-        )
-        .await;
-        match response {
-            Response::CharacterizationStatus { running, .. } => assert!(!running),
-            other => panic!("expected CharacterizationStatus, got {other:?}"),
-        }
     }
 }

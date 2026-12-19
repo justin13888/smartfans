@@ -146,6 +146,17 @@ impl Rig {
             .expect("run failsafe")
     }
 
+    /// Rewrite the configuration file and ask the daemon to load it.
+    fn reload(&self, config: &str) -> ExitStatus {
+        fs::write(self.dir.path().join("config.toml"), config).expect("config");
+        Command::new(env!("CARGO_BIN_EXE_smartfansctl"))
+            .arg("--socket")
+            .arg(self.dir.path().join("sock"))
+            .arg("reload")
+            .status()
+            .expect("run smartfansctl")
+    }
+
     fn record(&self) -> PathBuf {
         self.dir.path().join("run/pwm_originals.json")
     }
@@ -295,6 +306,39 @@ fn passing_the_hard_limit_latches_full_speed() {
         (1, 255),
         "cooling down must not release the latch"
     );
+}
+
+#[test]
+fn a_reload_changes_the_hard_limit_too() {
+    let rig = Rig::start();
+    let stricter = CONFIG
+        .replace("target_c = 60.0", "target_c = 20.0")
+        .replace("ceiling_c = 85.0", "ceiling_c = 40.0")
+        .replace("hard_limit_c = 95.0", "hard_limit_c = 45.0");
+    assert!(rig.reload(&stricter).success());
+    rig.wait_for_full_speed();
+
+    // Going back to the lax limits does not undo the latch.
+    assert!(rig.reload(CONFIG).success());
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(rig.fan(), (1, 255));
+}
+
+#[test]
+fn a_reload_the_hardware_cannot_satisfy_is_rejected() {
+    let rig = Rig::start();
+    for broken in [
+        CONFIG.replace("k10temp:Tctl", "k10temp:Nope"),
+        CONFIG.replace("nct6798", "nct0000"),
+        "nonsense".to_owned(),
+    ] {
+        assert!(!rig.reload(&broken).success());
+    }
+    // The old configuration still drives the fan.
+    rig.cpu.add_temp(1, Some("Tctl"), 84_000).expect("warm up");
+    rig.wait_for("the fan to follow", |enable, duty| {
+        enable == 1 && duty > 150 && duty <= 200
+    });
 }
 
 #[test]

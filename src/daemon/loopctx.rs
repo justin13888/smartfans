@@ -14,11 +14,11 @@ use crate::ipc::{DaemonState, SafetyStatus};
 use crate::safety::WatchdogHandle;
 use crate::sensor::{SensorSource, SensorSpec};
 use crate::telemetry::{CsvWriter, RingBuffer};
-use crate::types::{GroupId, Rpm, SensorId};
+use crate::types::{GroupId, PwmChannel, Rpm, SensorId};
 
 use super::DaemonError;
 use super::characterize::CharacterizationJob;
-use super::resolve::{ResolvedChannels, resolve_channels};
+use super::resolve::{ResolvedChannels, resolve_channels, safety_config_from};
 
 /// History window retained in the telemetry ring buffer.
 const HISTORY_WINDOW_SECS: u64 = 1800;
@@ -102,21 +102,16 @@ impl LoopCtx {
         sensor.watch(&watched(&config));
         let capacity =
             RingBuffer::capacity_for_window(config.daemon.poll_interval_ms, HISTORY_WINDOW_SECS);
-        let csv = config.daemon.telemetry_csv_path.as_ref().and_then(|path| {
-            CsvWriter::open(path.clone(), CSV_ROTATION_BYTES)
-                .inspect_err(|error| tracing::warn!(%error, "telemetry is not being recorded"))
-                .ok()
-        });
 
         Ok(Self {
             controller: Controller::new(Arc::clone(&config)),
             ctrl_state,
-            config,
             sensor,
             actuator,
             resolved,
             ring: RingBuffer::new(capacity.max(1)),
-            csv,
+            csv: open_csv(&config),
+            config,
             csv_failing: false,
             state,
             watchdog,
@@ -128,41 +123,48 @@ impl LoopCtx {
         })
     }
 
-    /// Re-apply a new configuration in place: re-resolve channels, re-sync
-    /// actuator ownership, and rebuild the controller, carrying surviving
-    /// groups' current duties across so fans do not drop to their floor.
+    /// Switch to a new configuration, safety thresholds included. Groups that
+    /// survive keep their current duty.
     ///
     /// # Errors
     ///
-    /// Returns [`DaemonError`] if the new config's channels cannot be resolved
-    /// or newly-added channels cannot be acquired.
+    /// Returns [`DaemonError`] if the hardware does not provide what the new
+    /// configuration names. The old one then stays in force.
     pub fn rebuild_for_config(
         &mut self,
         config: Arc<Config>,
         hwmon_root: &Path,
     ) -> Result<(), DaemonError> {
+        let available = self.sensor.discover()?;
+        config.validate_sensor_ids(&available)?;
         let resolved = resolve_channels(&config, hwmon_root)?;
-
         let old: HashSet<_> = self.resolved.all_channels().into_iter().collect();
         let new: HashSet<_> = resolved.all_channels().into_iter().collect();
-        for channel in old.difference(&new) {
-            if let Err(err) = self.actuator.release(channel) {
-                tracing::warn!(
-                    channel = %channel,
-                    error = %err,
-                    "releasing a dropped channel on reload failed",
-                );
-            }
-        }
-        self.sensor.watch(&watched(&config));
+
         let mut ctrl_state = ControllerState::initial(&config);
         for (group, duty) in &self.ctrl_state.current_duty {
-            if ctrl_state.current_duty.contains_key(group) {
-                ctrl_state.current_duty.insert(group.clone(), *duty);
+            if let Some(initial) = ctrl_state.current_duty.get_mut(group) {
+                *initial = *duty;
             }
         }
-        take_channels(&resolved, &config, self.actuator.as_ref(), &mut ctrl_state)?;
+        let acquired = take_channels(&resolved, &config, self.actuator.as_ref(), &mut ctrl_state)
+            .and_then(|()| {
+                let safety = safety_config_from(&config, &available);
+                Ok(self.watchdog.reconfigure(safety)?)
+            });
+        if let Err(error) = acquired {
+            self.release(new.difference(&old));
+            return Err(error);
+        }
 
+        // Nothing below can fail.
+        self.release(old.difference(&new));
+        self.sensor.watch(&watched(&config));
+        self.miss_counts
+            .retain(|id, _| config.rules.iter().any(|rule| rule.sensor_id == *id));
+        if config.daemon.telemetry_csv_path != self.config.daemon.telemetry_csv_path {
+            self.csv = open_csv(&config);
+        }
         self.controller = Controller::new(Arc::clone(&config));
         self.ctrl_state = ctrl_state;
         self.resolved = resolved;
@@ -170,6 +172,24 @@ impl LoopCtx {
         self.overrides.clear();
         Ok(())
     }
+
+    /// Hand channels back to the firmware. One that will not go back is left
+    /// at full speed by the actuator.
+    fn release<'a>(&self, channels: impl Iterator<Item = &'a PwmChannel>) {
+        for channel in channels {
+            if let Err(error) = self.actuator.release(channel) {
+                tracing::error!(%channel, %error, "could not hand a channel back to the firmware");
+            }
+        }
+    }
+}
+
+/// Open the telemetry CSV, if one is configured and writable.
+fn open_csv(config: &Config) -> Option<CsvWriter> {
+    let path = config.daemon.telemetry_csv_path.clone()?;
+    CsvWriter::open(path, CSV_ROTATION_BYTES)
+        .inspect_err(|error| tracing::warn!(%error, "telemetry is not being recorded"))
+        .ok()
 }
 
 /// Take every channel and start each group no lower than its fastest channel is

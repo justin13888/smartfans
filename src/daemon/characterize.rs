@@ -126,8 +126,6 @@ pub(crate) struct CharacterizationJob {
     step_started_at: Instant,
     /// Wall-clock time of the previous `advance` call (or job start).
     last_tick_at: Instant,
-    /// Total seconds the job is expected to run.
-    total_secs: u64,
     /// Cancellation request from IPC. Honoured on the next `advance`.
     cancel_requested: bool,
 }
@@ -231,7 +229,6 @@ impl CharacterizationJob {
             current_step: 0,
             step_started_at: now,
             last_tick_at: now,
-            total_secs,
             cancel_requested: false,
         };
         Ok((
@@ -404,11 +401,6 @@ impl CharacterizationJob {
     /// CSV path the job is writing to.
     pub(crate) fn csv_path(&self) -> &Path {
         &self.csv_path
-    }
-
-    /// Total estimated job duration, seconds.
-    pub(crate) fn total_secs(&self) -> u64 {
-        self.total_secs
     }
 
     /// Produce a terminal outcome and ensure the final CSV row carries the
