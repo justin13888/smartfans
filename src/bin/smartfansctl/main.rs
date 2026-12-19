@@ -16,7 +16,7 @@ use smartfans::types::GroupId;
 #[command(name = "smartfansctl", about = "Control the smartfans daemon", version = smartfans::VERSION)]
 struct Cli {
     /// IPC socket path.
-    #[arg(long, default_value = "/run/fanctld/sock")]
+    #[arg(long, default_value = "/run/smartfans/sock")]
     socket: PathBuf,
     /// Print machine-readable JSON instead of human-readable text.
     #[arg(long)]
@@ -262,7 +262,7 @@ fn describe_ipc_error(err: &IpcError, socket: &Path) -> String {
             )
         }
         IpcError::Io(io) if io.kind() == ErrorKind::PermissionDenied => format!(
-            "permission denied connecting to {} — are you in the 'fanctl' group?",
+            "permission denied connecting to {} — are you in the 'smartfans' group?",
             socket.display(),
         ),
         IpcError::DaemonError { message } => message.clone(),

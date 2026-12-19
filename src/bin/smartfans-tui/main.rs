@@ -16,7 +16,7 @@ use clap::Parser;
 )]
 struct Args {
     /// IPC socket path.
-    #[arg(long, default_value = "/run/fanctld/sock")]
+    #[arg(long, default_value = "/run/smartfans/sock")]
     socket: PathBuf,
 }
 

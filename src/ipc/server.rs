@@ -298,15 +298,15 @@ async fn serve_connection(
     }
 }
 
-/// Apply the IPC socket's permissions: mode `0660`, group-owned by `fanctl`
+/// Apply the IPC socket's permissions: mode `0660`, group-owned by `smartfans`
 /// when that group exists. Best-effort — failures are logged, not fatal.
 fn set_socket_permissions(path: &Path) {
     if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660)) {
         tracing::warn!(error = %err, "failed to set ipc socket mode");
     }
-    match lookup_group_gid("fanctl") {
+    match lookup_group_gid("smartfans") {
         Some(gid) => chown_to_gid(path, gid),
-        None => tracing::debug!("group 'fanctl' not found; leaving ipc socket group unchanged",),
+        None => tracing::debug!("group 'smartfans' not found; leaving ipc socket group unchanged",),
     }
 }
 

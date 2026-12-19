@@ -52,7 +52,7 @@ impl Default for RawDaemon {
             max_consecutive_failures: 5,
             min_stable_secs: 60,
             telemetry_csv_path: None,
-            ipc_socket_path: PathBuf::from("/run/fanctld/sock"),
+            ipc_socket_path: PathBuf::from("/run/smartfans/sock"),
         }
     }
 }

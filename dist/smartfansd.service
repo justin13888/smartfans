@@ -30,8 +30,8 @@ Restart=on-failure
 RestartSec=5
 # The control loop pings the watchdog every tick (~1 Hz).
 WatchdogSec=15
-# Creates /run/fanctld for the singleton lock, PWM-originals file, and socket.
-RuntimeDirectory=fanctld
+# Creates /run/smartfans for the singleton lock, PWM-originals file, and socket.
+RuntimeDirectory=smartfans
 RuntimeDirectoryMode=0750
 # Creates /var/lib/smartfans for characterization CSV output.
 StateDirectory=smartfans
@@ -76,7 +76,7 @@ AmbientCapabilities=
 UMask=0077
 # Whitelist the paths the daemon actually writes. The hwmon entry is the
 # critical one — that's where PWM writes go.
-ReadWritePaths=/sys/class/hwmon /run/fanctld /var/lib/smartfans /var/log/smartfans
+ReadWritePaths=/sys/class/hwmon /run/smartfans /var/lib/smartfans /var/log/smartfans
 ReadOnlyPaths=/etc/smartfans
 RemoveIPC=yes
 KeyringMode=private

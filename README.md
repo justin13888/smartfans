@@ -39,7 +39,7 @@ sudo install -Dm644 dist/smartfansd.service      /etc/systemd/system/smartfansd.
 sudo install -Dm644 dist/config.example.toml     /etc/smartfans/config.toml
 
 # Let unprivileged users reach the IPC socket.
-sudo groupadd -f fanctl && sudo usermod -aG fanctl "$USER"
+sudo groupadd -f smartfans && sudo usermod -aG smartfans "$USER"
 
 sudo systemctl daemon-reload
 sudo systemctl enable --now smartfansd

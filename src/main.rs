@@ -34,7 +34,7 @@ struct Args {
     #[arg(long, default_value = "/sys/class/hwmon")]
     hwmon_root: PathBuf,
     /// Runtime directory for the lock and PWM-originals files.
-    #[arg(long, default_value = "/run/fanctld")]
+    #[arg(long, default_value = "/run/smartfans")]
     run_dir: PathBuf,
     /// Override the IPC socket path from the configuration.
     #[arg(long)]
@@ -153,7 +153,7 @@ mod tests {
         let args = Args::try_parse_from(["smartfansd"]).expect("args parse");
         assert_eq!(args.config, PathBuf::from("/etc/smartfans/config.toml"));
         assert_eq!(args.hwmon_root, PathBuf::from("/sys/class/hwmon"));
-        assert_eq!(args.run_dir, PathBuf::from("/run/fanctld"));
+        assert_eq!(args.run_dir, PathBuf::from("/run/smartfans"));
         assert_eq!(args.log_level, "info");
     }
 }

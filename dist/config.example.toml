@@ -14,8 +14,8 @@ poll_interval_ms = 1000
 max_consecutive_failures = 5
 # Seconds of stable operation that reset the failure counter.
 min_stable_secs = 60
-# IPC socket path (group-owned by `fanctl`, mode 0660).
-ipc_socket_path = "/run/fanctld/sock"
+# IPC socket path (group-owned by `smartfans`, mode 0660).
+ipc_socket_path = "/run/smartfans/sock"
 # Uncomment to append a telemetry CSV for long-term analysis.
 # telemetry_csv_path = "/var/log/smartfans/telemetry.csv"
 
