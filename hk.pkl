@@ -1,0 +1,45 @@
+amends "package://github.com/jdx/hk/releases/download/v2.16.0/hk@2.16.0#/Config.pkl"
+import "package://github.com/jdx/hk/releases/download/v2.16.0/hk@2.16.0#/Builtins.pkl"
+
+local linters = new Mapping<String, Step> {
+    ["cargo_fmt"] {
+        glob = List("**/*.rs", "rustfmt.toml")
+        check = "cargo fmt --check"
+        fix = "cargo fmt"
+    }
+    ["cargo_clippy"] {
+        glob = List("**/*.rs", "**/Cargo.toml", "Cargo.lock")
+        check = "cargo clippy --all-targets --locked -- -D warnings"
+    }
+    ["taplo_format"] = Builtins.taplo_format
+    // Check only: its autofix rewrites crate names and identifiers.
+    ["typos"] { check = "typos --force-exclude {{files}}" }
+    ["actionlint"] = Builtins.actionlint
+    ["shellcheck"] = Builtins.shellcheck
+}
+
+hooks {
+    ["pre-commit"] {
+        fix = true
+        stash = "git"
+        steps = linters
+    }
+    ["commit-msg"] {
+        steps {
+            ["conventional_commit"] = Builtins.check_conventional_commit
+        }
+    }
+    ["pre-push"] {
+        steps {
+            ["deny"] { check = "mise run deny" }
+            ["test"] { check = "mise run test" }
+        }
+    }
+    ["check"] {
+        steps = linters
+    }
+    ["fix"] {
+        fix = true
+        steps = linters
+    }
+}

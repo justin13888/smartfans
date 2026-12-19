@@ -72,10 +72,10 @@ Run any subsystem standalone with the example programs, e.g.
 
 | Command          | Description                       |
 | ---------------- | --------------------------------- |
-| `just test`      | Run the test suite                |
-| `just lint`      | Clippy (`-D warnings`, all targets) |
-| `just format`    | Format the code                   |
-| `just coverage`  | LLVM line coverage (minimum 80%)  |
+| `mise run test` | Run the test suite                |
+| `mise run lint` | Clippy (`-D warnings`, all targets) |
+| `mise run fmt`  | Format the code                   |
+| `mise run coverage` | LLVM line coverage (minimum 80%)  |
 
 The crate is split into independently-testable subsystems, each behind a trait
 with mock implementations, so almost everything runs with no real hardware.

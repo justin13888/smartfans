@@ -35,11 +35,11 @@ fn mini_control_loop_records_calls_and_restores_hardware() {
         .iter()
         .filter(|e| matches!(e, ActuatorEvent::SetDuty { .. }))
         .count();
-    let release_alls = log
+    let release_all_calls = log
         .iter()
         .filter(|e| matches!(e, ActuatorEvent::ReleaseAll { .. }))
         .count();
-    assert_eq!((take_controls, set_duties, release_alls), (1, 5, 1));
+    assert_eq!((take_controls, set_duties, release_all_calls), (1, 5, 1));
 
     // The last duty written reached the sysfs file...
     assert_eq!(

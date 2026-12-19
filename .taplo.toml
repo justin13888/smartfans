@@ -1,0 +1,7 @@
+include = ["**/*.toml"]
+# Fixtures are inputs, and some are deliberately malformed.
+exclude = ["target/**", "tests/fixtures/**"]
+
+[formatting]
+array_auto_collapse = false
+column_width = 120

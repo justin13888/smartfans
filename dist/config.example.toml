@@ -21,8 +21,8 @@ ipc_socket_path = "/run/fanctld/sock"
 
 # Short aliases for the stable "{chip}:{label}" sensor IDs.
 [sensor_aliases]
-cpu_tctl       = "k10temp:Tctl"
-gpu_junction   = "amdgpu:junction"
+cpu_tctl = "k10temp:Tctl"
+gpu_junction = "amdgpu:junction"
 nvme_composite = "nvme:Composite"
 
 # A fan group is one or more PWM channels driven together. `floor` must sit

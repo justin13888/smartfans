@@ -1,0 +1,6 @@
+[files]
+extend-exclude = ["LICENSE", "Cargo.lock", "mise.lock", "tests/golden/"]
+
+[default.extend-words]
+unparseable = "unparseable"
+ratatui = "ratatui"

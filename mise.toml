@@ -1,0 +1,56 @@
+# Tools and tasks. Hooks, CI and humans all run the same `mise run <task>`.
+# Rust comes from rustup via rust-toolchain.toml.
+
+min_version = "2026.10.0"
+
+[settings]
+lockfile = true
+
+[tools]
+hk = "2.16.0"
+pkl = "0.33.1"
+cargo-deny = "0.22.3"
+"cargo:cargo-llvm-cov" = "0.8.7"
+taplo = "0.10.0"
+typos = "1.53.0"
+actionlint = "1.7.12"
+shellcheck = "0.12.0"
+
+[env]
+HK_MISE = "1"
+
+[tasks.setup]
+description = "Install the Rust toolchain and git hooks"
+run = ["rustup toolchain install", "hk install --mise"]
+
+[tasks.fmt]
+description = "Format Rust and TOML"
+run = ["cargo fmt", "taplo format"]
+
+[tasks.lint]
+description = "Run every linter over the whole tree"
+run = "hk check --all"
+
+[tasks.fix]
+description = "Run every linter in fix mode"
+run = "hk fix --all"
+
+[tasks.test]
+description = "Run the test suite"
+run = "cargo test --locked"
+
+[tasks.coverage]
+description = "Fail if line coverage drops below 80%"
+run = "cargo llvm-cov --locked --fail-under-lines 80"
+
+[tasks.deny]
+description = "Check licences, advisories, bans and sources"
+run = "cargo deny check"
+
+[tasks.bench]
+description = "Run the benchmarks"
+run = "cargo bench"
+
+[tasks.ci]
+description = "Everything CI gates on"
+run = ["mise run lint", "mise run deny", "mise run coverage"]
