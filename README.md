@@ -1,98 +1,105 @@
 # smartfans
 
-A Linux fan-control daemon optimised for a *steady, quiet* acoustic profile
-rather than minimal temperature.
+[![HAI Scale: M2 — Mixed, even split](https://haiscale.amolven.com/badge/M2.svg)](https://haiscale.amolven.com/M2/)
+[![CI](https://github.com/justin13888/smartfans/actions/workflows/ci.yml/badge.svg)](https://github.com/justin13888/smartfans/actions/workflows/ci.yml)
 
-The motherboard already keeps the system safe — but it does so by ramping fans
-up and down constantly, and a fluctuating noise floor is far more annoying than
-a steady one. `smartfans` takes exclusive control of the PWM channels you
-nominate and drives them to be "thermally adequate, acoustically boring": wide
-hysteresis, slow slew rates, and long dwell times, with hard temperature
-ceilings as a backstop.
+Motherboards keep a computer cool by changing fan speed all the time, and the
+changing is what you hear. smartfans is a Linux daemon that keeps the fans slow
+and steady, and moves them only when a temperature really calls for it.
 
-## Components
+![The smartfans monitor, showing four temperatures rising and three fan groups responding](docs/monitor.svg)
 
-| Binary          | Role                                                              |
-| --------------- | ----------------------------------------------------------------- |
-| `smartfansd`    | The daemon. Runs as root; the sole writer of `/sys/class/hwmon/*/pwmN`. |
-| `smartfansctl`  | One-shot CLI client — status, config, reload, override.           |
-| `smartfans-tui` | Interactive terminal UI for monitoring and live tuning.           |
+- **Any sensor can drive any fan.** Let the drives steer the fans in front of
+  them, not the CPU.
+- **It fails loud.** If the daemon crashes, hangs or loses a sensor, the fans go
+  to [full speed](docs/safety.md).
+- **You can watch first.** Observe mode shows what it would do without touching
+  a fan.
+- **Nothing to install with it.** The binaries are static and use no
+  libraries from your system.
 
-The two clients are unprivileged and talk to the daemon over a Unix-domain
-socket; all hardware control stays in the daemon.
+> [!WARNING]
+> smartfans is tested against simulated hardware and has not yet driven a real
+> fan. Stay near the machine the first time, and follow the
+> [acceptance checklist](https://github.com/justin13888/smartfans/issues/15).
 
-## Building
+## Install
 
-```bash
-cargo build --release
+You need x86-64 Linux with systemd 254 or newer, such as Fedora or AlmaLinux 10.
+Download the RPM from the
+[latest release](https://github.com/justin13888/smartfans/releases/latest). It
+is not GPG-signed; check where it was built instead:
+
+```sh
+gh attestation verify smartfans-*.rpm --repo justin13888/smartfans
 ```
 
-This produces `target/release/{smartfansd,smartfansctl,smartfans-tui}`.
+Then install it:
 
-## Installing
+```sh
+sudo dnf install --nogpgcheck ./smartfans-*.rpm   # Fedora, AlmaLinux
+sudo rpm-ostree install ./smartfans-*.rpm         # Silverblue, then reboot
+```
 
-```bash
-sudo install -Dm755 target/release/smartfansd    /usr/local/bin/smartfansd
-sudo install -Dm755 target/release/smartfansctl  /usr/local/bin/smartfansctl
-sudo install -Dm755 target/release/smartfans-tui /usr/local/bin/smartfans-tui
-sudo install -Dm644 dist/smartfansd.service      /etc/systemd/system/smartfansd.service
-sudo install -Dm644 dist/config.example.toml     /etc/smartfans/config.toml
+Nothing runs until you enable it.
 
-# Let unprivileged users reach the IPC socket.
-sudo groupadd -f smartfans && sudo usermod -aG smartfans "$USER"
+## Set up
 
-sudo systemctl daemon-reload
+Find the names of your sensors and fans:
+
+```sh
+smartfansctl sensors
+```
+
+Copy the [example configuration](dist/config.example.toml), put those names in
+it, and check it against the machine:
+
+```sh
+sudo install -Dm644 /usr/share/doc/smartfans/config.example.toml /etc/smartfans/config.toml
+sudoedit /etc/smartfans/config.toml
+smartfansd check-config --hardware
+```
+
+See what it would do. This needs no root and changes nothing:
+
+```sh
+run="$XDG_RUNTIME_DIR/smartfans"
+smartfansd --observe --run-dir "$run" --socket "$run/sock"
+smartfans-tui                                     # in a second terminal
+```
+
+When you like what you see, hand over the fans:
+
+```sh
 sudo systemctl enable --now smartfansd
+sudo usermod -aG smartfans "$USER"                # log in again to use the clients
 ```
 
-On many AM5/X670 boards the Nuvoton super-I/O chip needs
-`acpi_enforce_resources=lax` on the kernel command line before the `nct6775`
-driver will bind.
+Stopping the service gives the fans back to the firmware.
 
-## Configuration
+## Use
 
-Edit `/etc/smartfans/config.toml` — see [`dist/config.example.toml`](dist/config.example.toml)
-for a fully-commented reference. Discover your hardware's sensor IDs and fan
-channels with `smartfansctl sensors`. Apply changes with
-`smartfansctl reload` (or `kill -HUP`); the daemon also watches the file.
-
-## Usage
-
-```bash
-smartfansctl status                 # sensors, fan groups, safety state
-smartfansctl sensors       # raw sensor IDs (for config authoring)
-smartfansctl override front 60      # pin a group to 60% duty
-smartfans-tui                       # interactive monitor
+```sh
+smartfans-tui                                     # live view
+smartfansctl status                               # the same, once
+smartfansctl override front_intake 60             # hold 60% for an hour
+smartfansctl override front_intake --cancel
+smartfansctl reload                               # after editing the configuration
 ```
 
-Run any subsystem standalone with the example programs, e.g.
-`cargo run --example sensor_dump` or `cargo run --example control_sim`.
+## Drive temperatures
 
-## Development
+smartfans reads what the kernel puts in hwmon. Fedora includes drives there;
+load `drivetemp` for SATA ones. AlmaLinux 10 builds its kernel without drive
+temperatures, so there the drives
+[cannot steer the fans yet](https://github.com/justin13888/smartfans/issues/4).
 
-| Command          | Description                       |
-| ---------------- | --------------------------------- |
-| `mise run test` | Run the test suite                |
-| `mise run lint` | Clippy (`-D warnings`, all targets) |
-| `mise run fmt`  | Format the code                   |
-| `mise run coverage` | LLVM line coverage (minimum 80%)  |
+## More
 
-The crate is split into independently-testable subsystems, each behind a trait
-with mock implementations, so almost everything runs with no real hardware.
-`smartfansd --hwmon-root <dir>` runs the whole daemon against a fake `hwmon`
-tree.
+- [How it works](docs/architecture.md), including metrics and Nuvoton boards
+- [What happens when something fails](docs/safety.md)
 
-## Documentation
+To work on it, install [mise](https://mise.jdx.dev), then run `mise run setup`
+and `mise run ci`.
 
-The full design and reference docs live in [`docs/`](docs/).
-
-| Group | Documents |
-| --- | --- |
-| Getting started | [setup.md](docs/setup.md) · [systemd.md](docs/systemd.md) · [tuning.md](docs/tuning.md) |
-| Reference | [architecture.md](docs/architecture.md) · [config.md](docs/config.md) · [ipc.md](docs/ipc.md) · [ctl.md](docs/ctl.md) · [tui.md](docs/tui.md) |
-| Subsystems | [sensor.md](docs/sensor.md) · [actuator.md](docs/actuator.md) · [control.md](docs/control.md) · [safety.md](docs/safety.md) · [telemetry.md](docs/telemetry.md) |
-| Operations | [characterization.md](docs/characterization.md) |
-
-## License
-
-AGPL-3.0 — see [LICENSE](LICENSE) for details.
+Licensed under [AGPL-3.0](LICENSE).
