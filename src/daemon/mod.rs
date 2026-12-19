@@ -6,6 +6,7 @@
 //! while it retries; if they keep failing, it exits and leaves them there.
 
 pub(crate) mod characterize;
+mod failsafe;
 mod hardware;
 mod loopctx;
 mod resolve;
@@ -14,6 +15,7 @@ pub mod singleton;
 mod sysnotify;
 mod tick;
 
+pub use failsafe::failsafe;
 pub use hardware::wait as wait_for_hardware;
 pub use loopctx::{ActiveOverride, LoopCtx};
 pub use resolve::{ResolvedChannels, ResolvedGroup, resolve_channels, safety_config_from};

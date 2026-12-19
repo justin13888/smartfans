@@ -138,6 +138,14 @@ impl Rig {
         }
     }
 
+    /// Run `smartfansd failsafe`, as the unit's `ExecStopPost=` does.
+    fn failsafe(&self) -> ExitStatus {
+        smartfansd(self.dir.path())
+            .arg("failsafe")
+            .status()
+            .expect("run failsafe")
+    }
+
     fn record(&self) -> PathBuf {
         self.dir.path().join("run/pwm_originals.json")
     }
@@ -151,18 +159,25 @@ impl Drop for Rig {
 }
 
 fn spawn(dir: &Path) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_smartfansd"))
+    smartfansd(dir)
+        .arg("--socket")
+        .arg(dir.join("sock"))
+        .spawn()
+        .expect("spawn smartfansd")
+}
+
+/// The daemon's command line for a rig's directory.
+fn smartfansd(dir: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_smartfansd"));
+    command
         .arg("--config")
         .arg(dir.join("config.toml"))
         .arg("--hwmon-root")
         .arg(dir.join("hwmon"))
         .arg("--run-dir")
         .arg(dir.join("run"))
-        .arg("--socket")
-        .arg(dir.join("sock"))
-        .stdin(Stdio::null())
-        .spawn()
-        .expect("spawn smartfansd")
+        .stdin(Stdio::null());
+    command
 }
 
 #[test]
@@ -223,6 +238,47 @@ fn a_full_disk_does_not_cost_fan_control() {
     rig.wait_for("the fan to follow", |enable, duty| {
         enable == 1 && duty > 150 && duty <= 200
     });
+}
+
+#[test]
+fn the_failsafe_command_rescues_the_fans_after_a_kill() {
+    let mut rig = Rig::start();
+    rig.kill();
+    assert!(rig.failsafe().success());
+    assert_eq!(rig.fan(), (1, 255));
+    assert!(rig.failsafe().success(), "running it twice is fine");
+
+    // The next clean stop can still give the fans back to the firmware.
+    rig.restart();
+    rig.wait_for("control to resume", |_, duty| (60..=200).contains(&duty));
+    rig.signal("TERM");
+    assert!(rig.wait_for_exit().success());
+    assert_eq!(rig.fan().0, 5);
+}
+
+#[test]
+fn the_failsafe_command_leaves_the_firmware_alone_after_a_clean_stop() {
+    let mut rig = Rig::start();
+    rig.signal("TERM");
+    rig.wait_for_exit();
+    let before = rig.fan();
+    assert!(rig.failsafe().success());
+    assert_eq!(rig.fan(), before);
+}
+
+#[test]
+fn a_corrupt_record_falls_back_to_the_configured_channels() {
+    let mut rig = Rig::start();
+    rig.kill();
+    fs::write(rig.record(), "{").expect("corrupt");
+    rig.board.add_pwm(1, 61, 1).expect("reset the duty");
+    assert!(rig.failsafe().success());
+    assert_eq!(rig.fan(), (1, 255));
+
+    rig.board.add_pwm(1, 61, 1).expect("reset the duty");
+    rig.restart();
+    assert!(!rig.wait_for_exit().success());
+    assert_eq!(rig.fan(), (1, 255));
 }
 
 #[test]

@@ -22,6 +22,8 @@ StartLimitBurst=5
 # The daemon signals readiness with sd_notify after its first control tick.
 Type=notify
 ExecStart=/usr/local/bin/smartfansd --config /etc/smartfans/config.toml
+# Runs however the daemon ended, SIGKILL included. Does nothing after a clean stop.
+ExecStopPost=/usr/local/bin/smartfansd failsafe --config /etc/smartfans/config.toml
 # The daemon must write /sys/class/hwmon/*/pwmN. File ownership (root) is
 # the gate, NOT any capability bit — so CapabilityBoundingSet stays empty
 # (see below).
@@ -33,6 +35,8 @@ WatchdogSec=15
 # Creates /run/smartfans for the singleton lock, PWM-originals file, and socket.
 RuntimeDirectory=smartfans
 RuntimeDirectoryMode=0750
+# It also records how the firmware ran the fans, which must outlive a crash.
+RuntimeDirectoryPreserve=yes
 # Creates /var/lib/smartfans for characterization CSV output.
 StateDirectory=smartfans
 StateDirectoryMode=0750

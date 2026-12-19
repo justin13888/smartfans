@@ -5,7 +5,10 @@ mod mock;
 mod originals;
 
 pub use hwmon::RealHwmonActuator;
+pub(crate) use hwmon::drive_full_speed;
 pub use mock::MockActuator;
+
+use std::path::Path;
 
 use crate::hwmon::HwmonError;
 use crate::types::{DutyCycle, PwmChannel, Rpm};
@@ -47,6 +50,16 @@ pub enum ActuatorError {
         /// The value read back.
         enable: u8,
     },
+}
+
+/// The channels a record says are under manual control.
+///
+/// # Errors
+///
+/// Returns [`ActuatorError::Record`] if a record exists but is unusable.
+pub(crate) fn recorded_channels(path: &Path) -> Result<Vec<PwmChannel>, ActuatorError> {
+    let originals = originals::Originals::load(path.into()).map_err(ActuatorError::Record)?;
+    Ok(originals.channels())
 }
 
 /// Controls a set of PWM fan channels.

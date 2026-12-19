@@ -1,0 +1,58 @@
+//! Full speed without a daemon, for when the daemon has died.
+
+use std::path::Path;
+
+use crate::actuator;
+use crate::config;
+use crate::hwmon::Catalogue;
+use crate::types::PwmChannel;
+
+use super::DaemonError;
+
+/// Force every channel a dead daemon left under manual control to full speed.
+///
+/// The record of original settings says which those are, and is kept for the
+/// next start to restore from. After a clean stop there is none, so nothing is
+/// touched. If it is unreadable, the configuration says which channels to take.
+///
+/// # Errors
+///
+/// Returns the last failure, after trying every channel.
+pub fn failsafe(record: &Path, config: &Path, hwmon_root: &Path) -> Result<(), DaemonError> {
+    let channels = match actuator::recorded_channels(record) {
+        Ok(channels) => channels,
+        Err(error) => {
+            tracing::error!(%error, "falling back to the channels in the configuration");
+            configured_channels(config, hwmon_root)?
+        }
+    };
+    let mut outcome = Ok(());
+    for channel in channels {
+        match actuator::drive_full_speed(&channel) {
+            Ok(()) => tracing::warn!(%channel, "forced to full speed"),
+            Err(error) => {
+                tracing::error!(%channel, %error, "could not force full speed");
+                outcome = Err(error.into());
+            }
+        }
+    }
+    outcome
+}
+
+/// Every configured channel whose chip is present.
+fn configured_channels(config: &Path, hwmon_root: &Path) -> Result<Vec<PwmChannel>, DaemonError> {
+    let config = config::load(config)?;
+    let catalogue = Catalogue::scan(hwmon_root)?;
+    Ok(config
+        .fan_groups
+        .values()
+        .flat_map(|group| &group.channels)
+        .filter_map(|spec| match catalogue.find(&spec.hwmon_chip) {
+            Ok(chip) => Some(PwmChannel::new(&chip.dir, spec.pwm_index)),
+            Err(error) => {
+                tracing::error!(%error, "cannot force full speed");
+                None
+            }
+        })
+        .collect())
+}

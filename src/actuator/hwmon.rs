@@ -150,7 +150,7 @@ impl Actuator for RealHwmonActuator {
 /// Prefers manual mode at maximum duty, because that reads back as a duty. If
 /// the chip will not hold it, `pwmN_enable = 0` means "no control, full speed"
 /// throughout the hwmon ABI.
-pub(super) fn drive_full_speed(channel: &PwmChannel) -> Result<(), ActuatorError> {
+pub(crate) fn drive_full_speed(channel: &PwmChannel) -> Result<(), ActuatorError> {
     let manual = || -> Result<bool, HwmonError> {
         attr::write(&channel.enable_path(), MANUAL)?;
         attr::write(&channel.pwm_path(), DutyCycle::MAX.0)?;

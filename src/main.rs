@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use eyre::WrapErr as _;
 use smartfans::actuator::{Actuator, RealHwmonActuator};
 use smartfans::config;
@@ -27,14 +27,17 @@ use tracing_subscriber::util::SubscriberInitExt as _;
     version = smartfans::VERSION
 )]
 struct Args {
+    /// What to do instead of controlling the fans.
+    #[command(subcommand)]
+    command: Option<Command>,
     /// Path to the TOML configuration file.
-    #[arg(long, default_value = "/etc/smartfans/config.toml")]
+    #[arg(long, global = true, default_value = "/etc/smartfans/config.toml")]
     config: PathBuf,
     /// hwmon sysfs root (override for hardware-free testing).
-    #[arg(long, default_value = "/sys/class/hwmon")]
+    #[arg(long, global = true, default_value = "/sys/class/hwmon")]
     hwmon_root: PathBuf,
     /// Runtime directory for the lock and PWM-originals files.
-    #[arg(long, default_value = "/run/smartfans")]
+    #[arg(long, global = true, default_value = "/run/smartfans")]
     run_dir: PathBuf,
     /// Override the IPC socket path from the configuration.
     #[arg(long)]
@@ -42,6 +45,13 @@ struct Args {
     /// Default log level used when `RUST_LOG` is unset.
     #[arg(long, default_value = "info")]
     log_level: String,
+}
+
+/// One-shot alternatives to running the daemon.
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Force fans left behind by a dead daemon to full speed.
+    Failsafe,
 }
 
 /// Initialise tracing: the systemd journal when available, else stderr.
@@ -71,12 +81,22 @@ async fn main() -> eyre::Result<()> {
     color_eyre::install()?;
     init_tracing(&args.log_level);
 
+    let record = args.run_dir.join("pwm_originals.json");
+    if let Some(Command::Failsafe) = args.command {
+        return daemon::failsafe(&record, &args.config, &args.hwmon_root)
+            .wrap_err("forcing the fans to full speed");
+    }
+
     let _lock = daemon::singleton::acquire(&args.run_dir.join("lock"))
         .wrap_err("acquiring the smartfansd singleton lock")?;
 
-    let actuator = RealHwmonActuator::new(args.run_dir.join("pwm_originals.json"))
-        .wrap_err("initialising the hwmon actuator")?;
-    let actuator: Arc<dyn Actuator> = Arc::new(actuator);
+    let actuator: Arc<dyn Actuator> = match RealHwmonActuator::new(&record) {
+        Ok(actuator) => Arc::new(actuator),
+        Err(error) => {
+            daemon::failsafe(&record, &args.config, &args.hwmon_root)?;
+            return Err(error).wrap_err("initialising the hwmon actuator");
+        }
+    };
     install_panic_hook(Arc::clone(&actuator));
     if !actuator.owned_channels().is_empty() {
         tracing::warn!("the previous run did not stop cleanly; fans at full speed until ready");
