@@ -24,6 +24,8 @@ const MIN_FLOOR: u8 = 20;
 /// Control-loop interval bounds. The upper one keeps two ticks inside the
 /// safety monitor's heartbeat deadline.
 const POLL_INTERVAL_MS: std::ops::RangeInclusive<u64> = 100..=2_000;
+/// The unit's `TimeoutStartSec=` must be longer than this.
+const MAX_HARDWARE_WAIT_SECS: u32 = 300;
 /// Temperatures a rule may name.
 const RULE_TEMP_C: std::ops::RangeInclusive<f32> = 0.0..=150.0;
 /// A wider deadband than this would hide a real rise.
@@ -86,6 +88,13 @@ fn validate_sensors(raw: &RawConfig) -> Result<IndexMap<String, SensorSpec>, Con
 
 /// Validate and convert the `[daemon]` table.
 fn validate_daemon(raw: &RawConfig) -> Result<DaemonConfig, ConfigError> {
+    if raw.daemon.hardware_wait_secs > MAX_HARDWARE_WAIT_SECS {
+        return Err(ConfigError::OutOfRange {
+            field: "hardware_wait_secs".to_owned(),
+            value: raw.daemon.hardware_wait_secs.into(),
+            allowed: "at most 300",
+        });
+    }
     if !POLL_INTERVAL_MS.contains(&raw.daemon.poll_interval_ms) {
         return Err(ConfigError::OutOfRange {
             field: "poll_interval_ms".to_owned(),

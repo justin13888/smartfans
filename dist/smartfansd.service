@@ -1,59 +1,48 @@
-# systemd unit for the smartfans fan-control daemon.
-#
-# Install:
-#   install -Dm755 target/release/smartfansd /usr/local/bin/smartfansd
-#   install -Dm644 dist/smartfansd.service /etc/systemd/system/smartfansd.service
-#   install -Dm644 dist/config.example.toml /etc/smartfans/config.toml
-#   systemctl daemon-reload && systemctl enable --now smartfansd
-#
-# Verify the sandbox with `systemd-analyze security smartfansd.service` —
-# the expected exposure level is around 1.5–2.5 ("OK"). See docs/systemd.md
-# for the rationale behind each directive below.
-
 [Unit]
 Description=smartfans fan-control daemon
 Documentation=https://github.com/justin13888/smartfans
-After=multi-user.target
-# Restart-loop backstop: at most StartLimitBurst starts per interval.
-StartLimitIntervalSec=300
-StartLimitBurst=5
+# Never give up: the fans are at full speed until a start succeeds.
+StartLimitIntervalSec=0
 
 [Service]
-# The daemon signals readiness with sd_notify after its first control tick.
+# Ready after the first control tick. Must allow for hardware_wait_secs.
 Type=notify
-ExecStart=/usr/local/bin/smartfansd --config /etc/smartfans/config.toml
+TimeoutStartSec=330
+ExecStart=/usr/bin/smartfansd
 # Runs however the daemon ended, SIGKILL included. Does nothing after a clean stop.
-ExecStopPost=/usr/local/bin/smartfansd failsafe --config /etc/smartfans/config.toml
-# The daemon must write /sys/class/hwmon/*/pwmN. File ownership (root) is
-# the gate, NOT any capability bit — so CapabilityBoundingSet stays empty
-# (see below).
-User=root
+ExecStopPost=/usr/bin/smartfansd failsafe
+TimeoutStopSec=15
+# A hung daemon is killed outright rather than waited for.
+TimeoutAbortSec=5
 Restart=on-failure
 RestartSec=5
-# The control loop pings the watchdog every tick (~1 Hz).
+RestartSteps=5
+RestartMaxDelaySec=300
+# Fed by the safety monitor while the control loop is alive.
 WatchdogSec=15
-# Creates /run/smartfans for the singleton lock, PWM-originals file, and socket.
+OOMScoreAdjust=-900
+
+# Root owns the PWM files. The group is who may use the socket.
+User=root
+Group=smartfans
+UMask=0027
 RuntimeDirectory=smartfans
 RuntimeDirectoryMode=0750
-# It also records how the firmware ran the fans, which must outlive a crash.
+# Holds the record of how the firmware ran the fans, which must outlive a crash.
 RuntimeDirectoryPreserve=yes
-# Creates /var/lib/smartfans for characterization CSV output.
 StateDirectory=smartfans
 StateDirectoryMode=0750
-# Creates /var/log/smartfans for optional telemetry CSV.
 LogsDirectory=smartfans
 LogsDirectoryMode=0750
 
-# ──────────────────────────── Hardening ──────────────────────────────
-#
-# DO NOT enable ProtectKernelTunables=yes. It makes /sys read-only,
-# which breaks PWM writes to /sys/class/hwmon/*/pwmN. The daemon will
-# fail every tick. This omission is intentional; see docs/systemd.md §4.
-#
-NoNewPrivileges=yes
+# Not ProtectKernelTunables=: it makes /sys read-only, and with it the fans.
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
@@ -61,31 +50,19 @@ ProtectClock=yes
 ProtectHostname=yes
 ProtectProc=invisible
 ProcSubset=pid
-RestrictNamespaces=yes
-LockPersonality=yes
-MemoryDenyWriteExecute=yes
-RestrictRealtime=yes
-RestrictSUIDSGID=yes
-# Daemon needs AF_UNIX for the IPC socket and sd_notify; nothing else.
-RestrictAddressFamilies=AF_UNIX
-# Belt over the suspenders — even if a dependency tries to open TCP, BPF blocks it.
-IPAddressDeny=any
-SystemCallArchitectures=native
-SystemCallFilter=@system-service
-SystemCallFilter=~@privileged @resources @mount @reboot @swap @raw-io @cpu-emulation @debug @clock @module
-# No capabilities needed: PWM writes are gated by file ownership.
 CapabilityBoundingSet=
 AmbientCapabilities=
-# Characterization CSVs and the originals file end up root-only.
-UMask=0077
-# Whitelist the paths the daemon actually writes. The hwmon entry is the
-# critical one — that's where PWM writes go.
-ReadWritePaths=/sys/class/hwmon /run/smartfans /var/lib/smartfans /var/log/smartfans
-ReadOnlyPaths=/etc/smartfans
+NoNewPrivileges=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
 RemoveIPC=yes
 KeyringMode=private
-# This daemon failing is a thermal risk — bias the OOM killer away from it.
-OOMScoreAdjust=-500
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
 
 [Install]
 WantedBy=multi-user.target

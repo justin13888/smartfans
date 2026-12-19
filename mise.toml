@@ -48,6 +48,10 @@ run = "cargo llvm-cov --locked --fail-under-lines 80"
 description = "Check licences, advisories, bans and sources"
 run = "cargo deny check"
 
+[tasks.unit]
+description = "Check the systemd units and their sandbox"
+run = "scripts/check-unit.sh"
+
 [tasks.bench]
 description = "Run the benchmarks"
 run = "cargo bench"
@@ -62,4 +66,4 @@ shell = "bash -c"
 
 [tasks.ci]
 description = "Everything CI gates on"
-run = ["mise run lint", "mise run deny", "mise run coverage"]
+run = ["mise run lint", "mise run deny", "mise run unit", "mise run coverage"]
