@@ -74,6 +74,11 @@ description = "Package the static binaries as an RPM"
 depends = ["dist"]
 run = "cargo generate-rpm --target x86_64-unknown-linux-musl"
 
+[tasks.package]
+description = "Collect the release files: tarball, RPM and checksums"
+depends = ["rpm"]
+run = "scripts/package.sh"
+
 [tasks.systemd]
 description = "Install the RPM in systemd containers and break the daemon in each"
 depends = ["rpm"]

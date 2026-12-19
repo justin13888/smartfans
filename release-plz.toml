@@ -1,0 +1,19 @@
+[workspace]
+# Versions come from git tags. Nothing goes to crates.io.
+git_only = true
+# Only merging the release PR makes a release.
+release_always = false
+git_tag_name = "v{{ version }}"
+# The release workflow publishes it once the artifacts are attached.
+git_release_draft = true
+semver_check = false
+pr_labels = ["release"]
+
+[changelog]
+commit_parsers = [
+  { message = "^feat", group = "Added" },
+  { message = "^fix", group = "Fixed" },
+  { message = "^perf", group = "Changed" },
+  { message = "^refactor.*!:", group = "Changed" },
+  { message = ".*", skip = true },
+]
