@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        task: [lint, deny, unit, coverage, dist]
+        task: [lint, deny, unit, coverage, rpm]
     name: ${{ matrix.task }}
     runs-on: ubuntu-24.04
     steps:

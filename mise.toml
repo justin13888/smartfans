@@ -11,6 +11,7 @@ hk = "2.16.0"
 pkl = "0.33.1"
 cargo-deny = "0.22.3"
 "cargo:cargo-llvm-cov" = "0.8.7"
+"cargo:cargo-generate-rpm" = "0.21.1"
 taplo = "0.10.0"
 typos = "1.53.0"
 actionlint = "1.7.12"
@@ -63,6 +64,11 @@ run = [
   "scripts/assert-static.sh target/x86_64-unknown-linux-musl/release/smartfans{d,ctl,-tui}",
 ]
 shell = "bash -c"
+
+[tasks.rpm]
+description = "Package the static binaries as an RPM"
+depends = ["dist"]
+run = "cargo generate-rpm --target x86_64-unknown-linux-musl"
 
 [tasks.ci]
 description = "Everything CI gates on"

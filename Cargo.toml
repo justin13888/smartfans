@@ -51,6 +51,42 @@ strip = "symbols"
 # The panic hook makes the hardware safe first; unwinding would only let a half-dead daemon linger.
 panic = "abort"
 
+[package.metadata.generate-rpm]
+summary = "Quiet, fail-safe fan control"
+url = "https://github.com/justin13888/smartfans"
+# The binaries are static.
+auto-req = "disabled"
+assets = [
+  { source = "target/release/smartfansd", dest = "/usr/bin/smartfansd", mode = "755" },
+  { source = "target/release/smartfansctl", dest = "/usr/bin/smartfansctl", mode = "755" },
+  { source = "target/release/smartfans-tui", dest = "/usr/bin/smartfans-tui", mode = "755" },
+  { source = "dist/smartfansd.service", dest = "/usr/lib/systemd/system/smartfansd.service", mode = "644" },
+  { source = "dist/smartfans-observe.service", dest = "/usr/lib/systemd/user/smartfans-observe.service", mode = "644" },
+  { source = "dist/smartfans.sysusers", dest = "/usr/lib/sysusers.d/smartfans.conf", mode = "644" },
+  { source = "dist/config.example.toml", dest = "/usr/share/doc/smartfans/config.example.toml", mode = "644", doc = true },
+  { source = "README.md", dest = "/usr/share/doc/smartfans/README.md", mode = "644", doc = true },
+  { source = "LICENSE", dest = "/usr/share/licenses/smartfans/LICENSE", mode = "644" },
+]
+# Nothing is enabled on install: fan control needs a configuration first.
+post_install_script = """
+systemd-sysusers smartfans.conf || :
+systemctl daemon-reload || :
+"""
+pre_uninstall_script = """
+if [ "$1" -eq 0 ]; then
+  systemctl disable --now smartfansd.service || :
+fi
+"""
+post_uninstall_script = """
+systemctl daemon-reload || :
+if [ "$1" -ge 1 ]; then
+  systemctl try-restart smartfansd.service || :
+fi
+"""
+
+[package.metadata.generate-rpm.requires]
+systemd = ">= 254"
+
 [lib]
 name = "smartfans"
 path = "src/lib.rs"
