@@ -4,7 +4,8 @@
 //! and tracing, takes the singleton lock, loads the configuration, builds the
 //! real hwmon sensor and actuator, and hands off to [`smartfans::daemon::run`].
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
@@ -58,6 +59,12 @@ struct Args {
 enum Command {
     /// Force fans left behind by a dead daemon to full speed.
     Failsafe,
+    /// Check a configuration file, then exit. Needs no privileges.
+    CheckConfig {
+        /// Also look for every sensor and fan channel on this machine.
+        #[arg(long)]
+        hardware: bool,
+    },
 }
 
 /// Initialise tracing: the systemd journal when available, else stderr.
@@ -82,15 +89,22 @@ fn install_panic_hook(actuator: Arc<dyn Actuator>) {
 }
 
 #[tokio::main]
-async fn main() -> eyre::Result<()> {
+async fn main() -> eyre::Result<ExitCode> {
     let args = Args::parse();
     color_eyre::install()?;
     init_tracing(&args.log_level);
 
     let record = args.run_dir.join("pwm_originals.json");
-    if let Some(Command::Failsafe) = args.command {
-        return daemon::failsafe(&record, &args.config, &args.hwmon_root)
-            .wrap_err("forcing the fans to full speed");
+    match args.command {
+        Some(Command::Failsafe) => {
+            daemon::failsafe(&record, &args.config, &args.hwmon_root)
+                .wrap_err("forcing the fans to full speed")?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some(Command::CheckConfig { hardware }) => {
+            return check_config(&args.config, hardware.then_some(&args.hwmon_root));
+        }
+        None => {}
     }
 
     let _lock = daemon::singleton::acquire(&args.run_dir.join("lock"))
@@ -117,7 +131,26 @@ async fn main() -> eyre::Result<()> {
     if outcome.is_err() {
         actuator.latch_full_speed();
     }
-    outcome
+    outcome.map(|()| ExitCode::SUCCESS)
+}
+
+/// Print what is wrong with a configuration, and fail if it would not run.
+fn check_config(path: &Path, hwmon_root: Option<&PathBuf>) -> eyre::Result<ExitCode> {
+    let config = match config::load(path) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("{}: {error}", path.display());
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    let report = daemon::check::check(&config, hwmon_root.map(PathBuf::as_path))?;
+    print!("{report}");
+    if report.passed() {
+        println!("{} is valid", path.display());
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::FAILURE)
+    }
 }
 
 /// Load the configuration, wait for the hardware and run until told to stop.

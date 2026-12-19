@@ -6,6 +6,7 @@
 //! while it retries; if they keep failing, it exits and leaves them there.
 
 pub(crate) mod characterize;
+pub mod check;
 mod commands;
 mod failsafe;
 mod hardware;

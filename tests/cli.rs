@@ -156,3 +156,61 @@ fn status_without_a_daemon_fails_clearly() {
         .failure()
         .stderr(predicates::str::contains("daemon is not running"));
 }
+
+/// `smartfansd check-config` on a file.
+fn check_config(config: &Path) -> assert_cmd::Command {
+    let mut command = assert_cmd::Command::new(env!("CARGO_BIN_EXE_smartfansd"));
+    command.arg("check-config").arg("--config").arg(config);
+    command
+}
+
+#[test]
+fn check_config_agrees_with_every_fixture() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config");
+    let files = |kind| {
+        std::fs::read_dir(fixtures.join(kind))
+            .expect("fixtures")
+            .map(|entry| entry.expect("entry").path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
+    };
+    for path in files("valid") {
+        check_config(&path).assert().success();
+    }
+    for path in files("invalid") {
+        let expected = std::fs::read_to_string(path.with_extension("expected_error"));
+        check_config(&path)
+            .assert()
+            .code(1)
+            .stderr(predicates::str::contains(
+                expected.unwrap_or_default().trim().to_owned(),
+            ));
+    }
+}
+
+#[test]
+fn check_config_compares_with_the_hardware() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hwmon = dir.path().join("hwmon");
+    FakeSysfs::typical(&hwmon).expect("tree");
+    let config = dir.path().join("config.toml");
+
+    std::fs::write(&config, CONFIG).expect("write");
+    check_config(&config)
+        .args(["--hardware", "--hwmon-root"])
+        .arg(&hwmon)
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("has no hard_limit_c"));
+
+    let wrong = CONFIG
+        .replace("k10temp:Tctl", "k10temp:Nope")
+        .replace("pwm = 1", "pwm = 9");
+    std::fs::write(&config, wrong).expect("write");
+    check_config(&config)
+        .args(["--hardware", "--hwmon-root"])
+        .arg(&hwmon)
+        .assert()
+        .code(1)
+        .stdout(predicates::str::contains("no k10temp:Nope here"))
+        .stdout(predicates::str::contains("nct6798 has no pwm9"));
+}
