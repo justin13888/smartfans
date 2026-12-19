@@ -1,7 +1,7 @@
 # Minimal configuration: one fan group, one rule, daemon defaults, and a
 # curve omitted so it falls back to the default (linear).
 
-[sensor_aliases]
+[sensors]
 cpu = "k10temp:Tctl"
 
 [[fan_group]]

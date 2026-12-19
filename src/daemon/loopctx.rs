@@ -12,7 +12,7 @@ use crate::config::Config;
 use crate::control::{Controller, ControllerState};
 use crate::ipc::{DaemonState, SafetyStatus};
 use crate::safety::WatchdogHandle;
-use crate::sensor::SensorSource;
+use crate::sensor::{SensorSource, SensorSpec};
 use crate::telemetry::{CsvWriter, RingBuffer};
 use crate::types::{GroupId, Rpm, SensorId};
 
@@ -92,6 +92,7 @@ impl LoopCtx {
             actuator.take_control(&channel)?;
         }
 
+        sensor.watch(&watched(&config));
         let capacity =
             RingBuffer::capacity_for_window(config.daemon.poll_interval_ms, HISTORY_WINDOW_SECS);
         let csv = match &config.daemon.telemetry_csv_path {
@@ -149,6 +150,7 @@ impl LoopCtx {
             self.actuator.take_control(channel)?;
         }
 
+        self.sensor.watch(&watched(&config));
         let mut ctrl_state = ControllerState::initial(&config);
         for (group, duty) in &self.ctrl_state.current_duty {
             if ctrl_state.current_duty.contains_key(group) {
@@ -163,4 +165,15 @@ impl LoopCtx {
         self.overrides.clear();
         Ok(())
     }
+}
+
+/// The sensors some rule depends on. Aliases nothing uses are never read, so
+/// naming a disk does not keep it awake.
+fn watched(config: &Config) -> Vec<SensorSpec> {
+    config
+        .sensors
+        .values()
+        .filter(|spec| config.rules.iter().any(|rule| rule.sensor_id == spec.id))
+        .cloned()
+        .collect()
 }

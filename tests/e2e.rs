@@ -4,12 +4,12 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use smartfans::sensor::{RealHwmonSource, SensorSource};
+use smartfans::sensor::{RealHwmonSource, SensorSource, SensorSpec};
 use smartfans::testkit::FakeSysfs;
 
 /// A one-group configuration matching the fake tree built below.
 const CONFIG: &str = r#"
-[sensor_aliases]
+[sensors]
 cpu = "k10temp:Tctl"
 
 [[fan_group]]
@@ -111,10 +111,14 @@ fn daemon_takes_control_then_restores_on_sigterm() {
 #[test]
 #[ignore = "requires a real hwmon tree"]
 fn real_hwmon_discovery_smoke() {
-    let source = RealHwmonSource::new("/sys/class/hwmon", 0).expect("open real hwmon");
+    let source = RealHwmonSource::new("/sys/class/hwmon");
     let sensors = source.discover().expect("discover sensors");
-    assert!(!sensors.is_empty(), "expected at least one hwmon sensor");
-    let readings = source.read().expect("read sensors");
+    let specs: Vec<_> = sensors
+        .iter()
+        .map(|sensor| SensorSpec::every_tick(sensor.id.as_str()))
+        .collect();
+    source.watch(&specs);
+    let readings = source.read(Instant::now()).expect("read sensors");
     assert!(
         !readings.is_empty(),
         "expected at least one readable sensor"

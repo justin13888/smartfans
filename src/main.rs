@@ -83,19 +83,13 @@ async fn main() -> eyre::Result<()> {
         config.daemon.ipc_socket_path = socket;
     }
 
-    let sensor = RealHwmonSource::new(&args.hwmon_root, 0)
-        .wrap_err("initialising the hwmon sensor source")?;
+    let sensor = RealHwmonSource::new(&args.hwmon_root);
     let actuator = RealHwmonActuator::new(args.run_dir.join("pwm_originals.json"))
         .wrap_err("initialising the hwmon actuator")?;
     let sensor: Arc<dyn SensorSource> = Arc::new(sensor);
     let actuator: Arc<dyn Actuator> = Arc::new(actuator);
 
-    let discovered: Vec<_> = sensor
-        .discover()
-        .wrap_err("discovering hwmon sensors")?
-        .into_iter()
-        .map(|descriptor| descriptor.id)
-        .collect();
+    let discovered = sensor.discover().wrap_err("discovering hwmon sensors")?;
     config
         .validate_sensor_ids(&discovered)
         .wrap_err("validating the configured sensor IDs against the hardware")?;

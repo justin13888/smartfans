@@ -17,7 +17,7 @@ use smartfans::sensor::{MockHwmonSource, SensorSource};
 use smartfans::types::{GroupId, SensorId};
 
 const CONFIG: &str = r#"
-[sensor_aliases]
+[sensors]
 cpu = "k10temp:Tctl"
 
 [[fan_group]]
@@ -58,7 +58,7 @@ fn main() -> eyre::Result<()> {
     println!("----   -----  --------   -------   -----   ---------");
     for tick in 0..cpu_run.len() {
         now += Duration::from_secs(1);
-        let readings = source.read()?;
+        let readings = source.read(Instant::now())?;
         let raw = readings[&cpu].value.0;
         let (commands, next) = controller.step(&readings, state, now);
 

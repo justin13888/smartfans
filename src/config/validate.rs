@@ -3,11 +3,13 @@
 //! Every cross-reference is resolved and every invariant from the design's
 //! validation rules is enforced before an `Ok(Config)` is returned.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::time::Duration;
 
 use indexmap::IndexMap;
 
 use crate::control::ResponseCurve;
+use crate::sensor::SensorSpec;
 use crate::types::{Celsius, DutyCycle, GroupId, SensorId};
 
 use super::schema::RawConfig;
@@ -24,20 +26,33 @@ use super::{
 pub(super) fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
     let daemon = validate_daemon(&raw)?;
     let fan_groups = validate_fan_groups(&raw)?;
-    let sensor_aliases: HashMap<String, SensorId> = raw
-        .sensor_aliases
-        .iter()
-        .map(|(alias, id)| (alias.clone(), SensorId::from(id.clone())))
-        .collect();
-    let rules = validate_rules(&raw, &fan_groups, &sensor_aliases)?;
+    let sensors = sensors(&raw);
+    let rules = validate_rules(&raw, &fan_groups, &sensors)?;
     check_all_groups_referenced(&fan_groups, &rules)?;
 
     Ok(Config {
         daemon,
-        sensor_aliases,
+        sensors,
         fan_groups,
         rules,
     })
+}
+
+/// Convert the `[sensors]` table.
+fn sensors(raw: &RawConfig) -> IndexMap<String, SensorSpec> {
+    raw.sensors
+        .iter()
+        .map(|(alias, sensor)| {
+            let detail = sensor.detail();
+            let spec = SensorSpec {
+                id: SensorId::from(detail.id),
+                poll_interval: detail
+                    .poll_secs
+                    .map(|secs| Duration::from_secs(secs.into())),
+            };
+            (alias.clone(), spec)
+        })
+        .collect()
 }
 
 /// Validate and convert the `[daemon]` table.
@@ -114,12 +129,12 @@ fn validate_fan_groups(raw: &RawConfig) -> Result<IndexMap<GroupId, FanGroupConf
 fn validate_rules(
     raw: &RawConfig,
     fan_groups: &IndexMap<GroupId, FanGroupConfig>,
-    sensor_aliases: &HashMap<String, SensorId>,
+    sensors: &IndexMap<String, SensorSpec>,
 ) -> Result<Vec<RuleConfig>, ConfigError> {
     let mut rules = Vec::with_capacity(raw.rule.len());
     for rule in &raw.rule {
-        let sensor_id =
-            sensor_aliases
+        let sensor =
+            sensors
                 .get(&rule.sensor)
                 .ok_or_else(|| ConfigError::UndefinedSensorInRule {
                     alias: rule.sensor.clone(),
@@ -166,7 +181,7 @@ fn validate_rules(
 
         rules.push(RuleConfig {
             sensor_alias: rule.sensor.clone(),
-            sensor_id: sensor_id.clone(),
+            sensor_id: sensor.id.clone(),
             target_c: Celsius(rule.target_c),
             ceiling_c: Celsius(rule.ceiling_c),
             curve: rule.curve.clone(),
@@ -252,7 +267,7 @@ mod tests {
 poll_interval_ms = 1000
 max_consecutive_failures = 5
 
-[sensor_aliases]
+[sensors]
 cpu = "k10temp:Tctl"
 gpu = "amdgpu:junction"
 

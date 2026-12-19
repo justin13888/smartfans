@@ -20,8 +20,9 @@ pub use mock::MockHwmonSource;
 pub use replay::ReplayHwmonSource;
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-use crate::types::{SensorId, SensorReadings};
+use crate::types::{Celsius, SensorId, SensorReadings};
 
 /// Errors produced by the sensor subsystem.
 ///
@@ -46,7 +47,7 @@ pub enum SensorError {
     },
 
     /// A sensor returned a temperature outside the plausible range.
-    #[error("sensor {id:?} returned a bogus value: {value}°C (valid range: -40..120)")]
+    #[error("sensor {id:?} returned an impossible value: {value}°C")]
     BogusReading {
         /// Identifier of the offending sensor.
         id: SensorId,
@@ -54,67 +55,93 @@ pub enum SensorError {
         value: f32,
     },
 
-    /// A sensor reported an unchanged value for too many consecutive polls.
-    #[error("sensor {id:?} appears stuck: same value for {polls} consecutive polls")]
-    StuckSensor {
-        /// Identifier of the stuck sensor.
+    /// The driver reports the sensor itself as broken.
+    #[error("sensor {id:?} reports a hardware fault")]
+    Faulty {
+        /// Identifier of the faulty sensor.
         id: SensorId,
-        /// Number of consecutive identical polls observed.
-        polls: u32,
-    },
-
-    /// An hwmon device vanished between discovery and a read.
-    #[error(
-        "hwmon device at {} disappeared between discovery and read",
-        .path.display()
-    )]
-    DeviceGone {
-        /// The hwmon path that disappeared.
-        path: PathBuf,
     },
 }
 
-/// Metadata about a sensor discovered at startup.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A temperature sensor the hardware offers.
+#[derive(Debug, Clone, PartialEq)]
 pub struct SensorDescriptor {
-    /// Stable identifier used everywhere in config and IPC.
+    /// Shortest identifier that is unambiguous on this machine.
     pub id: SensorId,
-    /// Human-readable label from `tempN_label`, or `"tempN"` if absent.
+    /// Identifier that stays valid if a second chip of the same kind appears.
+    pub qualified_id: SensorId,
+    /// Label from `tempN_label`, or `"tempN"` if absent.
     pub label: String,
-    /// Absolute path to the `tempN_input` sysfs file.
+    /// The `N` in `tempN`.
+    pub index: u8,
+    /// Absolute path to the `tempN_input` file.
     pub sysfs_path: PathBuf,
-    /// Value of the hwmon `name` file, e.g. `"k10temp"`, `"amdgpu"`, `"nvme"`.
+    /// Driver name, e.g. `"k10temp"`.
     pub chip_name: String,
+    /// Thresholds the driver reports.
+    pub limits: Limits,
 }
 
-/// Source of temperature sensor data.
-///
-/// All implementations are `Send + Sync` so a single source can be shared
-/// across Tokio tasks behind an `Arc` without locking.
+/// Driver-reported temperature thresholds.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Limits {
+    /// Highest normal operating temperature.
+    pub max: Option<Celsius>,
+    /// Temperature at which the part is at risk.
+    pub crit: Option<Celsius>,
+}
+
+/// A request to read one sensor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SensorSpec {
+    /// The sensor, by short or qualified ID.
+    pub id: SensorId,
+    /// Minimum time between hardware reads; `None` picks a default for the
+    /// kind of chip.
+    pub poll_interval: Option<Duration>,
+}
+
+impl SensorSpec {
+    /// Read `id` on every control tick.
+    #[must_use]
+    pub fn every_tick(id: &str) -> Self {
+        Self {
+            id: SensorId::from(id),
+            poll_interval: Some(Duration::ZERO),
+        }
+    }
+}
+
+/// Source of temperature readings.
 pub trait SensorSource: Send + Sync {
-    /// Enumerate every sensor this source can provide.
-    ///
-    /// Called once at daemon startup. Returns an error only if discovery
-    /// itself is broken (e.g. the hwmon root is inaccessible); an individual
-    /// sensor that is absent is simply omitted from the result.
+    /// List every sensor the source offers.
     ///
     /// # Errors
     ///
-    /// Returns [`SensorError`] if the sensor catalogue cannot be enumerated.
+    /// Returns [`SensorError`] if the sensors cannot be enumerated.
     fn discover(&self) -> Result<Vec<SensorDescriptor>, SensorError>;
 
-    /// Read all currently-available sensors.
+    /// Choose which sensors [`read`](SensorSource::read) covers, forgetting
+    /// any previous choice. Scripted sources ignore this.
+    fn watch(&self, _specs: &[SensorSpec]) {}
+
+    /// Return the current reading of every watched sensor.
     ///
-    /// A sensor that fails to read for a transient reason (I/O error, bogus
-    /// value, stuck value) is omitted from the returned map rather than
-    /// failing the whole call; the caller tracks consecutive-miss counts.
-    /// This method is non-blocking and completes well within one poll
-    /// interval.
+    /// A sensor that cannot be read is left out, so the caller can count
+    /// consecutive misses.
     ///
     /// # Errors
     ///
     /// Returns [`SensorError`] only if the source as a whole is unreadable.
-    fn read(&self) -> Result<SensorReadings, SensorError>;
+    fn read(&self, now: Instant) -> Result<SensorReadings, SensorError>;
+}
+
+/// Find the sensor a short or qualified ID refers to.
+#[must_use]
+pub fn find<'a>(available: &'a [SensorDescriptor], id: &SensorId) -> Option<&'a SensorDescriptor> {
+    available
+        .iter()
+        .find(|sensor| sensor.id == *id || sensor.qualified_id == *id)
 }
 
 /// Build a placeholder [`SensorDescriptor`] for a non-hardware source (mock or
@@ -123,8 +150,11 @@ fn synthetic_descriptor(id: &str) -> SensorDescriptor {
     let (chip_name, label) = id.split_once(':').unwrap_or((id, id));
     SensorDescriptor {
         id: SensorId(id.to_owned()),
+        qualified_id: SensorId(id.to_owned()),
         label: label.to_owned(),
+        index: 1,
         sysfs_path: PathBuf::from(format!("/synthetic/{id}")),
         chip_name: chip_name.to_owned(),
+        limits: Limits::default(),
     }
 }

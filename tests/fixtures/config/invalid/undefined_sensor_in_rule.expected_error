@@ -1,1 +1,1 @@
-rule references sensor alias 'ghost' not defined in [sensor_aliases]
+rule references sensor alias 'ghost' not defined in [sensors]

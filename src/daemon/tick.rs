@@ -35,7 +35,7 @@ const HISTORY_FRAMES: usize = 300;
 /// Returns [`ControlLoopError`] if the sensors cannot be read, every actuator
 /// write fails, or the telemetry CSV write fails.
 pub async fn control_tick(ctx: &mut LoopCtx, now: Instant) -> Result<(), ControlLoopError> {
-    let readings = ctx.sensor.read()?;
+    let readings = ctx.sensor.read(now)?;
     update_miss_counts(&mut ctx.miss_counts, &ctx.config, &readings);
 
     // Drop overrides whose deadline has passed.
@@ -312,7 +312,7 @@ mod tests {
     use crate::types::{Celsius, SensorReading};
 
     const CONFIG: &str = r#"
-[sensor_aliases]
+[sensors]
 cpu = "k10temp:Tctl"
 [[fan_group]]
 id = "front"

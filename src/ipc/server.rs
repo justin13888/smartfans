@@ -346,7 +346,7 @@ mod tests {
     use crate::types::GroupId;
 
     const VALID_CONFIG: &str = r#"
-[sensor_aliases]
+[sensors]
 cpu = "k10temp:Tctl"
 [[fan_group]]
 id = "front"

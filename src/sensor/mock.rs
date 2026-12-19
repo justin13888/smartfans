@@ -2,6 +2,7 @@
 
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::time::Instant;
 
 use crate::types::{Celsius, SensorId, SensorReading, SensorReadings};
 
@@ -85,7 +86,7 @@ impl SensorSource for MockHwmonSource {
         Ok(self.descriptors.clone())
     }
 
-    fn read(&self) -> Result<SensorReadings, SensorError> {
+    fn read(&self, _now: Instant) -> Result<SensorReadings, SensorError> {
         let mut cursor = self.cursor.lock().unwrap_or_else(PoisonError::into_inner);
         let idx = (*cursor).min(self.snapshots.len().saturating_sub(1));
         *cursor += 1;
@@ -101,7 +102,7 @@ mod tests {
     fn static_source_repeats_forever() {
         let source = MockHwmonSource::from_static(&[("k10temp:Tctl", 65.0)]);
         for _ in 0..5 {
-            let readings = source.read().expect("read");
+            let readings = source.read(Instant::now()).expect("read");
             assert_eq!(
                 readings[&SensorId::from("k10temp:Tctl")].value,
                 Celsius(65.0),
@@ -114,7 +115,7 @@ mod tests {
         let source = MockHwmonSource::from_sequences(&[("k10temp:Tctl", vec![60.0, 70.0, 80.0])]);
         let values: Vec<f32> = (0..6)
             .map(|_| {
-                source.read().expect("read")[&SensorId::from("k10temp:Tctl")]
+                source.read(Instant::now()).expect("read")[&SensorId::from("k10temp:Tctl")]
                     .value
                     .0
             })
@@ -128,9 +129,9 @@ mod tests {
             ("a:x", vec![10.0, 20.0, 30.0]),
             ("b:y", vec![50.0]),
         ]);
-        let _ = source.read().expect("read");
-        let _ = source.read().expect("read");
-        let third = source.read().expect("read");
+        let _ = source.read(Instant::now()).expect("read");
+        let _ = source.read(Instant::now()).expect("read");
+        let third = source.read(Instant::now()).expect("read");
         assert_eq!(third[&SensorId::from("a:x")].value, Celsius(30.0));
         assert_eq!(third[&SensorId::from("b:y")].value, Celsius(50.0));
     }
@@ -155,6 +156,6 @@ mod tests {
     #[test]
     fn empty_source_yields_empty_readings() {
         let source = MockHwmonSource::from_sequences(&[]);
-        assert!(source.read().expect("read").is_empty());
+        assert!(source.read(Instant::now()).expect("read").is_empty());
     }
 }

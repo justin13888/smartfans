@@ -3,6 +3,8 @@
 //! A thin shim over [`smartfans::ipc::IpcClient`]: it sends a single request,
 //! prints the response, and exits.
 
+mod inventory;
+
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -30,10 +32,14 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum CliCommand {
     /// Show the current daemon status.
-    Status {
-        /// Show only sensor IDs and values (useful for config authoring).
-        #[arg(long)]
-        sensors: bool,
+    Status,
+    /// List this machine's temperature sensors and fan channels.
+    ///
+    /// Reads sysfs directly, so it works before the daemon is configured.
+    Sensors {
+        /// hwmon tree to read.
+        #[arg(long, default_value = smartfans::hwmon::SYSFS_ROOT)]
+        hwmon_root: PathBuf,
     },
     /// Configuration-file operations.
     Config {
@@ -123,19 +129,27 @@ async fn main() -> ExitCode {
 /// Execute the parsed command, returning a clean error message on failure.
 async fn run() -> Result<(), String> {
     let cli = Cli::parse();
+    if let CliCommand::Sensors { hwmon_root } = &cli.command {
+        print!(
+            "{}",
+            inventory::render(hwmon_root).map_err(|err| err.to_string())?
+        );
+        return Ok(());
+    }
     let mut client = IpcClient::connect(&cli.socket)
         .await
         .map_err(|err| describe_ipc_error(&err, &cli.socket))?;
     let map_err = |err: IpcError| describe_ipc_error(&err, &cli.socket);
 
     match cli.command {
-        CliCommand::Status { sensors } => {
+        CliCommand::Sensors { .. } => {}
+        CliCommand::Status => {
             let state = client.get_state().await.map_err(map_err)?;
             if cli.json {
                 let json = serde_json::to_string_pretty(&state).map_err(|err| err.to_string())?;
                 println!("{json}");
             } else {
-                print!("{}", render_status(&state, sensors));
+                print!("{}", render_status(&state));
             }
         }
         CliCommand::Config {
@@ -271,19 +285,12 @@ fn describe_ipc_error(err: &IpcError, socket: &Path) -> String {
 }
 
 /// Render the human-readable `status` output.
-fn render_status(state: &DaemonState, sensors_only: bool) -> String {
+fn render_status(state: &DaemonState) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
 
     let mut sensors: Vec<_> = state.sensors.iter().collect();
     sensors.sort_by(|a, b| a.0.cmp(b.0));
-
-    if sensors_only {
-        for (id, snapshot) in sensors {
-            let _ = writeln!(out, "{:<28} {:.1}°C", id.0, snapshot.value);
-        }
-        return out;
-    }
 
     let _ = writeln!(out, "Sensors");
     for (id, snapshot) in sensors {
@@ -327,7 +334,7 @@ mod tests {
     #[test]
     fn status_command_parses() {
         let cli = Cli::try_parse_from(["smartfansctl", "status"]).expect("parse status");
-        assert!(matches!(cli.command, CliCommand::Status { sensors: false },));
+        assert!(matches!(cli.command, CliCommand::Status));
     }
 
     #[test]
@@ -380,27 +387,10 @@ mod tests {
         state.commands.insert(GroupId::from("front"), 0.5);
         state.safety_status = SafetyStatus::Ok;
 
-        let text = render_status(&state, false);
+        let text = render_status(&state);
         assert!(text.contains("k10temp:Tctl"));
         assert!(text.contains("72.5°C"));
         assert!(text.contains("front"));
         assert!(text.contains("Safety: OK"));
-    }
-
-    #[test]
-    fn render_status_sensors_only_omits_groups() {
-        let mut state = DaemonState::default();
-        state.sensors.insert(
-            SensorId::from("k10temp:Tctl"),
-            SensorSnapshot {
-                value: 60.0,
-                timestamp_ms: 0,
-            },
-        );
-        state.commands.insert(GroupId::from("front"), 0.5);
-
-        let text = render_status(&state, true);
-        assert!(text.contains("k10temp:Tctl"));
-        assert!(!text.contains("Fan Groups"));
     }
 }

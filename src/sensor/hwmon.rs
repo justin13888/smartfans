@@ -1,201 +1,181 @@
-//! [`RealHwmonSource`] — reads temperature sensors from the kernel `hwmon`
-//! sysfs tree.
+//! [`RealHwmonSource`] — temperature sensors from the kernel's hwmon tree.
 
-use std::collections::HashMap;
-use std::fs;
-use std::path::Path;
-use std::sync::Mutex;
-use std::sync::PoisonError;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
-use crate::hwmon::{Catalogue, Chip, attr};
+use crate::hwmon::{Catalogue, Chip, HwmonError, attr};
 use crate::types::{Celsius, SensorId, SensorReading, SensorReadings, unix_millis_now};
 
-use super::{SensorDescriptor, SensorError, SensorSource};
+use super::{Limits, SensorDescriptor, SensorError, SensorSource, SensorSpec};
 
-/// Lower plausible temperature bound, in degrees Celsius.
-const MIN_PLAUSIBLE_C: f32 = -40.0;
-/// Upper plausible temperature bound, in degrees Celsius.
-const MAX_PLAUSIBLE_C: f32 = 120.0;
+/// Readings outside this range are sensor faults, not temperatures. The top
+/// sits above every part's shutdown point so a genuine overheat still counts
+/// as a reading.
+const PLAUSIBLE_C: std::ops::RangeInclusive<f32> = -40.0..=150.0;
+/// How often to look again for a watched sensor that is missing.
+const RESCAN_INTERVAL: Duration = Duration::from_secs(2);
+/// `drivetemp` queries the disk itself, which can keep it from spinning down.
+const DRIVETEMP_POLL: Duration = Duration::from_secs(60);
 
-/// Reads temperature sensors from the kernel `hwmon` sysfs tree.
-///
-/// Discovery runs once, in [`RealHwmonSource::new`]; [`SensorSource::read`]
-/// then reads the discovered `tempN_input` files on each call.
+/// Reads the watched temperature inputs of an hwmon tree.
 pub struct RealHwmonSource {
-    /// Number of consecutive identical readings before a sensor is treated as
-    /// stuck and omitted. `0` disables stuck detection.
-    stuck_threshold: u32,
-    /// Sensors discovered at construction time, sorted by identifier.
-    sensors: Vec<SensorDescriptor>,
-    /// Per-sensor stuck-detection state.
-    stuck_state: Mutex<HashMap<SensorId, StuckState>>,
+    /// Normally [`crate::hwmon::SYSFS_ROOT`].
+    root: PathBuf,
+    /// What to read, and what was last read.
+    state: Mutex<State>,
 }
 
-/// Per-sensor state used to detect a stuck (unchanging) sensor.
-#[derive(Debug, Clone, Copy)]
-struct StuckState {
-    /// The most recently observed value.
-    last_value: f32,
-    /// Consecutive polls for which the value has not changed.
-    same_count: u32,
+/// Mutable polling state.
+#[derive(Default)]
+struct State {
+    /// One entry per watched sensor.
+    watched: Vec<Watched>,
+    /// When the tree was last searched for missing sensors.
+    last_scan: Option<Instant>,
+}
+
+/// One watched sensor.
+struct Watched {
+    /// What was asked for.
+    spec: SensorSpec,
+    /// Where it currently lives, or `None` while it is missing.
+    found: Option<SensorDescriptor>,
+    /// The last good reading and when it was taken.
+    latest: Option<(Instant, SensorReading)>,
 }
 
 impl RealHwmonSource {
-    /// Construct the source and immediately run hwmon discovery.
-    ///
-    /// `hwmon_root` is normally `/sys/class/hwmon`; tests pass a fake tree.
-    /// `stuck_threshold` is the number of consecutive identical readings
-    /// after which a sensor is treated as stuck (`0` disables the check).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SensorError::Io`] if the hwmon root cannot be enumerated.
-    pub fn new(hwmon_root: impl AsRef<Path>, stuck_threshold: u32) -> Result<Self, SensorError> {
-        let sensors = discover_sensors(hwmon_root.as_ref())?;
-        Ok(Self {
-            stuck_threshold,
-            sensors,
-            stuck_state: Mutex::new(HashMap::new()),
-        })
+    /// Create a source over an hwmon root. It reads nothing until told what to
+    /// [`watch`](SensorSource::watch).
+    #[must_use]
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            state: Mutex::default(),
+        }
     }
 }
 
 impl SensorSource for RealHwmonSource {
     fn discover(&self) -> Result<Vec<SensorDescriptor>, SensorError> {
-        Ok(self.sensors.clone())
+        Ok(describe(&Catalogue::scan(&self.root)?))
     }
 
-    fn read(&self) -> Result<SensorReadings, SensorError> {
-        let timestamp_ms = unix_millis_now();
-        let mut readings = SensorReadings::new();
-        let mut stuck = self
-            .stuck_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+    fn watch(&self, specs: &[SensorSpec]) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        *state = State {
+            watched: specs
+                .iter()
+                .map(|spec| Watched {
+                    spec: spec.clone(),
+                    found: None,
+                    latest: None,
+                })
+                .collect(),
+            last_scan: None,
+        };
+    }
 
-        for desc in &self.sensors {
-            let content = match fs::read_to_string(&desc.sysfs_path) {
-                Ok(content) => content,
-                Err(err) => {
-                    if err.kind() == std::io::ErrorKind::NotFound {
-                        tracing::warn!(
-                            error = %SensorError::DeviceGone {
-                                path: desc.sysfs_path.clone(),
-                            },
-                            "sensor file disappeared; omitting",
-                        );
-                    } else {
-                        tracing::warn!(
-                            error = %SensorError::Io {
-                                path: desc.sysfs_path.clone(),
-                                source: err,
-                            },
-                            "sensor read failed; omitting",
-                        );
-                    }
-                    continue;
+    fn read(&self, now: Instant) -> Result<SensorReadings, SensorError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let rescan_due = state
+            .last_scan
+            .is_none_or(|last| now.saturating_duration_since(last) >= RESCAN_INTERVAL);
+        if rescan_due && state.watched.iter().any(|watched| watched.found.is_none()) {
+            state.last_scan = Some(now);
+            let available = self.discover()?;
+            for watched in state.watched.iter_mut().filter(|w| w.found.is_none()) {
+                watched.found = super::find(&available, &watched.spec.id).cloned();
+                if let Some(found) = &watched.found {
+                    tracing::info!(sensor = %watched.spec.id, path = %found.sysfs_path.display(), "sensor found");
                 }
-            };
-
-            let Some(millidegrees) = parse_millidegrees(&content) else {
-                tracing::warn!(
-                    sensor = %desc.id,
-                    raw = content.trim(),
-                    "unparseable sensor value; omitting",
-                );
-                continue;
-            };
-
-            let celsius = millidegrees_to_celsius(millidegrees);
-            if !is_plausible(celsius) {
-                tracing::warn!(
-                    error = %SensorError::BogusReading {
-                        id: desc.id.clone(),
-                        value: celsius.0,
-                    },
-                    "rejecting bogus reading; omitting",
-                );
-                continue;
             }
-
-            if self.stuck_threshold > 0
-                && update_stuck(&mut stuck, &desc.id, celsius.0) >= self.stuck_threshold
-            {
-                let polls = stuck.get(&desc.id).map_or(0, |s| s.same_count);
-                if polls == self.stuck_threshold {
-                    tracing::warn!(
-                        error = %SensorError::StuckSensor {
-                            id: desc.id.clone(),
-                            polls,
-                        },
-                        "sensor appears stuck; omitting",
-                    );
-                }
-                continue;
-            }
-
-            readings.insert(
-                desc.id.clone(),
-                SensorReading {
-                    id: desc.id.clone(),
-                    value: celsius,
-                    timestamp_ms,
-                },
-            );
         }
-
-        Ok(readings)
+        Ok(state
+            .watched
+            .iter_mut()
+            .filter_map(|watched| watched.poll(now))
+            .map(|reading| (reading.id.clone(), reading))
+            .collect())
     }
 }
 
-/// Update the stuck-detection state for `id` with a new `value` and return the
-/// resulting consecutive-identical-poll count.
-fn update_stuck(stuck: &mut HashMap<SensorId, StuckState>, id: &SensorId, value: f32) -> u32 {
-    match stuck.get_mut(id) {
-        None => {
-            stuck.insert(
-                id.clone(),
-                StuckState {
-                    last_value: value,
-                    same_count: 0,
-                },
-            );
-            0
+impl Watched {
+    /// Return the current reading, taking a fresh one if it is due.
+    fn poll(&mut self, now: Instant) -> Option<SensorReading> {
+        let found = self.found.as_ref()?;
+        let interval = self
+            .spec
+            .poll_interval
+            .unwrap_or_else(|| default_poll(&found.chip_name));
+        if let Some((at, reading)) = &self.latest
+            && now.saturating_duration_since(*at) < interval
+        {
+            return Some(reading.clone());
         }
-        Some(state) => {
-            if state.last_value.to_bits() == value.to_bits() {
-                state.same_count += 1;
-            } else {
-                state.last_value = value;
-                state.same_count = 0;
+        match sample(found) {
+            Ok(value) => {
+                let reading = SensorReading {
+                    id: self.spec.id.clone(),
+                    value,
+                    timestamp_ms: unix_millis_now(),
+                };
+                self.latest = Some((now, reading.clone()));
+                Some(reading)
             }
-            state.same_count
+            Err(error) => {
+                tracing::warn!(sensor = %self.spec.id, %error, "sensor read failed");
+                // The driver may have been reloaded under another hwmonN.
+                self.found = None;
+                self.latest = None;
+                None
+            }
         }
     }
 }
 
-/// Parse hwmon millidegrees from a `tempN_input` file's contents.
-fn parse_millidegrees(content: &str) -> Option<i64> {
-    content.trim().parse().ok()
+/// How often to poll a chip when the configuration does not say.
+fn default_poll(chip_name: &str) -> Duration {
+    if chip_name == "drivetemp" {
+        DRIVETEMP_POLL
+    } else {
+        Duration::ZERO
+    }
 }
 
-/// Convert hwmon millidegrees to a typed [`Celsius`] value.
-fn millidegrees_to_celsius(millidegrees: i64) -> Celsius {
-    Celsius(millidegrees as f32 / 1000.0)
+/// Take one reading, rejecting faults and impossible values.
+fn sample(sensor: &SensorDescriptor) -> Result<Celsius, SensorError> {
+    let value = read_celsius(&sensor.sysfs_path)?;
+    let fault = sensor
+        .sysfs_path
+        .with_file_name(format!("temp{}_fault", sensor.index));
+    if attr::read::<u8>(&fault).is_ok_and(|flag| flag != 0) {
+        return Err(SensorError::Faulty {
+            id: sensor.id.clone(),
+        });
+    }
+    if PLAUSIBLE_C.contains(&value.0) {
+        Ok(value)
+    } else {
+        Err(SensorError::BogusReading {
+            id: sensor.id.clone(),
+            value: value.0,
+        })
+    }
 }
 
-/// Return `true` if a temperature is within the plausible operating range.
-fn is_plausible(value: Celsius) -> bool {
-    (MIN_PLAUSIBLE_C..=MAX_PLAUSIBLE_C).contains(&value.0)
+/// Read a millidegree attribute.
+fn read_celsius(path: &Path) -> Result<Celsius, HwmonError> {
+    attr::read::<i64>(path).map(|millidegrees| Celsius(millidegrees as f32 / 1000.0))
 }
 
-/// Scan an hwmon root and describe every temperature input.
+/// Describe every temperature input in a catalogue.
 ///
 /// An ID is `"{chip}:{label}"`, where the chip is qualified with its device
 /// identity if its name is not unique. A label repeated within one chip gets
 /// its index appended.
-fn discover_sensors(hwmon_root: &Path) -> Result<Vec<SensorDescriptor>, SensorError> {
-    let catalogue = Catalogue::scan(hwmon_root)?;
+fn describe(catalogue: &Catalogue) -> Vec<SensorDescriptor> {
     let mut descriptors = Vec::new();
     for chip in catalogue.chips() {
         let inputs: Vec<(u8, String)> = chip
@@ -212,14 +192,28 @@ fn discover_sensors(hwmon_root: &Path) -> Result<Vec<SensorDescriptor>, SensorEr
             };
             descriptors.push(SensorDescriptor {
                 id: SensorId(format!("{}:{label}{suffix}", catalogue.reference(chip))),
+                qualified_id: SensorId(format!("{}:{label}{suffix}", chip.qualified)),
                 label: label.clone(),
+                index: *index,
                 sysfs_path: chip.dir.join(format!("temp{index}_input")),
                 chip_name: chip.name.clone(),
+                limits: Limits {
+                    max: limit(chip, *index, "max"),
+                    crit: limit(chip, *index, "crit"),
+                },
             });
         }
     }
     descriptors.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(descriptors)
+    descriptors
+}
+
+/// A driver-reported limit. Unset limits are often absurd (NVMe reports
+/// 65261 °C), so anything that could not be a real threshold is dropped.
+fn limit(chip: &Chip, index: u8, kind: &str) -> Option<Celsius> {
+    read_celsius(&chip.dir.join(format!("temp{index}_{kind}")))
+        .ok()
+        .filter(|limit| limit.0 > 0.0 && PLAUSIBLE_C.contains(&limit.0))
 }
 
 /// A temperature input's label, or `tempN` when the driver gives none.
@@ -233,59 +227,99 @@ fn label(chip: &Chip, index: u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testkit::FakeSysfs;
-    use proptest::prelude::*;
+    use crate::testkit::{FakeChip, FakeSysfs};
 
-    #[test]
-    fn discovers_sensors_from_typical_tree() {
+    const TCTL: &str = "k10temp:Tctl";
+
+    /// A tree with one CPU sensor, and a source watching the given specs.
+    fn cpu(specs: &[SensorSpec]) -> (tempfile::TempDir, FakeChip, RealHwmonSource) {
         let dir = tempfile::tempdir().expect("tempdir");
-        FakeSysfs::typical(dir.path()).expect("tree");
-        let source = RealHwmonSource::new(dir.path(), 0).expect("source");
+        let mut tree = FakeSysfs::create(dir.path()).expect("tree");
+        let chip = tree.add_chip("k10temp").expect("chip");
+        chip.add_temp(1, Some("Tctl"), 72_500).expect("temp");
+        let source = RealHwmonSource::new(dir.path());
+        source.watch(specs);
+        (dir, chip, source)
+    }
 
-        let ids: Vec<String> = source
-            .discover()
-            .expect("discover")
-            .into_iter()
-            .map(|d| d.id.0)
-            .collect();
-        assert!(ids.contains(&"k10temp:Tctl".to_owned()));
-        assert!(ids.contains(&"amdgpu:junction".to_owned()));
-        assert!(ids.contains(&"nvme:Composite".to_owned()));
+    /// The watched CPU temperature, if it is readable.
+    fn value(source: &RealHwmonSource, now: Instant) -> Option<f32> {
+        let readings = source.read(now).expect("read");
+        readings.get(&SensorId::from(TCTL)).map(|r| r.value.0)
     }
 
     #[test]
-    fn reads_and_parses_millidegrees() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut tree = FakeSysfs::create(dir.path()).expect("tree");
-        tree.add_chip("k10temp")
-            .expect("chip")
-            .add_temp(1, Some("Tctl"), 72_500)
-            .expect("temp");
-
-        let source = RealHwmonSource::new(dir.path(), 0).expect("source");
-        let readings = source.read().expect("read");
-        assert_eq!(
-            readings[&SensorId::from("k10temp:Tctl")].value,
-            Celsius(72.5),
-        );
+    fn only_watched_sensors_are_read() {
+        let (_dir, chip, source) = cpu(&[SensorSpec::every_tick(TCTL)]);
+        chip.add_temp(3, Some("Tccd1"), 50_000).expect("temp");
+        let readings = source.read(Instant::now()).expect("read");
+        assert_eq!(readings.len(), 1);
+        assert_eq!(readings[&SensorId::from(TCTL)].value, Celsius(72.5));
     }
 
     #[test]
-    fn unlabeled_sensor_falls_back_to_temp_index() {
+    fn a_qualified_id_is_honoured_and_echoed_back() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut tree = FakeSysfs::create(dir.path()).expect("tree");
-        tree.add_chip("acpitz")
-            .expect("chip")
-            .add_temp(1, None, 40_000)
-            .expect("temp");
+        let chip = tree.add_chip("nvme").expect("chip");
+        chip.add_temp(1, Some("Composite"), 41_000).expect("temp");
+        chip.set_device("nvme0", &[("serial", "S1")])
+            .expect("device");
+        let source = RealHwmonSource::new(dir.path());
+        source.watch(&[SensorSpec::every_tick("nvme@S1:Composite")]);
+        let readings = source.read(Instant::now()).expect("read");
+        assert!(readings.contains_key(&SensorId::from("nvme@S1:Composite")));
+    }
 
-        let source = RealHwmonSource::new(dir.path(), 0).expect("source");
-        assert!(
-            source
-                .read()
-                .expect("read")
-                .contains_key(&SensorId::from("acpitz:temp1"))
-        );
+    #[test]
+    fn a_slow_sensor_is_cached_between_polls() {
+        let mut spec = SensorSpec::every_tick(TCTL);
+        spec.poll_interval = Some(Duration::from_secs(60));
+        let (_dir, chip, source) = cpu(&[spec]);
+        let start = Instant::now();
+        assert_eq!(value(&source, start), Some(72.5));
+
+        chip.add_temp(1, None, 80_000).expect("temp");
+        assert_eq!(value(&source, start + Duration::from_secs(59)), Some(72.5));
+        assert_eq!(value(&source, start + Duration::from_secs(60)), Some(80.0));
+    }
+
+    #[test]
+    fn disks_are_polled_slowly_by_default() {
+        assert_eq!(default_poll("drivetemp"), DRIVETEMP_POLL);
+        assert_eq!(default_poll("k10temp"), Duration::ZERO);
+    }
+
+    #[test]
+    fn faults_and_impossible_values_are_omitted() {
+        let (_dir, chip, source) = cpu(&[SensorSpec::every_tick(TCTL)]);
+        let start = Instant::now();
+        chip.add_temp(1, None, 200_000).expect("temp");
+        assert_eq!(value(&source, start), None);
+
+        chip.add_temp(1, None, 60_000).expect("temp");
+        chip.write_raw("temp1_fault", "1").expect("fault");
+        assert_eq!(value(&source, start + RESCAN_INTERVAL), None);
+
+        chip.write_raw("temp1_fault", "0").expect("fault");
+        assert_eq!(value(&source, start + RESCAN_INTERVAL * 2), Some(60.0));
+    }
+
+    #[test]
+    fn an_overheating_part_is_still_a_reading() {
+        let (_dir, chip, source) = cpu(&[SensorSpec::every_tick(TCTL)]);
+        chip.add_temp(1, None, 125_000).expect("temp");
+        assert_eq!(value(&source, Instant::now()), Some(125.0));
+    }
+
+    #[test]
+    fn limits_come_from_the_driver_unless_they_are_placeholders() {
+        let (_dir, chip, source) = cpu(&[]);
+        chip.write_raw("temp1_crit", "84850").expect("crit");
+        chip.write_raw("temp1_max", "65261850").expect("max");
+        let sensors = source.discover().expect("discover");
+        assert_eq!(sensors[0].limits.crit, Some(Celsius(84.85)));
+        assert_eq!(sensors[0].limits.max, None);
     }
 
     #[test]
@@ -297,87 +331,28 @@ mod tests {
             chip.add_temp(1, None, 31_000).expect("temp");
             chip.set_device(wwid, &[("wwid", wwid)]).expect("device");
         }
-        let ids: Vec<SensorId> = RealHwmonSource::new(dir.path(), 0)
-            .expect("source")
+        let sensors = RealHwmonSource::new(dir.path())
             .discover()
-            .expect("discover")
-            .into_iter()
-            .map(|descriptor| descriptor.id)
-            .collect();
+            .expect("discover");
+        let ids: Vec<&str> = sensors.iter().map(|sensor| sensor.id.as_str()).collect();
         assert_eq!(
             ids,
-            ["naa.5000AA", "naa.5000BB"].map(|wwid| SensorId(format!("drivetemp@{wwid}:temp1"))),
+            ["drivetemp@naa.5000AA:temp1", "drivetemp@naa.5000BB:temp1"]
         );
     }
 
     #[test]
     fn a_label_repeated_within_a_chip_keeps_ids_unique() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut tree = FakeSysfs::create(dir.path()).expect("tree");
-        let chip = tree.add_chip("nct6798").expect("chip");
-        chip.add_temp(1, Some("AUX"), 30_000).expect("temp");
-        chip.add_temp(2, Some("AUX"), 40_000).expect("temp");
-        let source = RealHwmonSource::new(dir.path(), 0).expect("source");
-        let readings = source.read().expect("read");
-        assert_eq!(readings[&SensorId::from("nct6798:AUX#2")].value.0, 40.0);
+        let (_dir, chip, source) = cpu(&[]);
+        chip.add_temp(2, Some("Tctl"), 40_000).expect("temp");
+        let sensors = source.discover().expect("discover");
+        assert_eq!(sensors[0].id, SensorId::from("k10temp:Tctl#1"));
+        assert_eq!(sensors[1].id, SensorId::from("k10temp:Tctl#2"));
     }
 
     #[test]
-    fn bogus_value_is_omitted() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut tree = FakeSysfs::create(dir.path()).expect("tree");
-        tree.add_chip("k10temp")
-            .expect("chip")
-            .add_temp(1, Some("Tctl"), 150_000)
-            .expect("temp");
-
-        let source = RealHwmonSource::new(dir.path(), 0).expect("source");
-        assert!(source.read().expect("read").is_empty());
-    }
-
-    #[test]
-    fn stuck_sensor_is_omitted_after_threshold() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut tree = FakeSysfs::create(dir.path()).expect("tree");
-        tree.add_chip("k10temp")
-            .expect("chip")
-            .add_temp(1, Some("Tctl"), 60_000)
-            .expect("temp");
-
-        let source = RealHwmonSource::new(dir.path(), 3).expect("source");
-        // Reads 1..=3 succeed; the 4th crosses the threshold and is omitted.
-        for _ in 0..3 {
-            assert!(!source.read().expect("read").is_empty());
-        }
-        assert!(source.read().expect("read").is_empty());
-    }
-
-    #[test]
-    fn missing_hwmon_root_is_an_error() {
-        let err = RealHwmonSource::new("/nonexistent/hwmon/root", 0);
-        assert!(matches!(err, Err(SensorError::Hwmon(_))));
-    }
-
-    #[test]
-    fn parse_helpers_behave() {
-        assert_eq!(parse_millidegrees(" 72500\n"), Some(72_500));
-        assert_eq!(parse_millidegrees("garbage"), None);
-        assert_eq!(millidegrees_to_celsius(72_500), Celsius(72.5));
-        assert!(is_plausible(Celsius(60.0)));
-        assert!(!is_plausible(Celsius(200.0)));
-    }
-
-    proptest! {
-        #[test]
-        fn millidegrees_in_range_are_plausible(md in -40_000_i64..=120_000) {
-            prop_assert!(is_plausible(millidegrees_to_celsius(md)));
-        }
-
-        #[test]
-        fn extreme_millidegrees_are_implausible(
-            md in prop_oneof![200_001_i64..=10_000_000, -10_000_000_i64..=-200_001],
-        ) {
-            prop_assert!(!is_plausible(millidegrees_to_celsius(md)));
-        }
+    fn a_missing_hwmon_root_is_an_error() {
+        let source = RealHwmonSource::new("/nonexistent/hwmon/root");
+        assert!(matches!(source.discover(), Err(SensorError::Hwmon(_))));
     }
 }

@@ -4,9 +4,9 @@
 //! [`RawConfig`] into a validated [`super::Config`]. They derive `Serialize`
 //! so a config can be round-tripped back to TOML text.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use crate::control::ResponseCurve;
@@ -18,15 +18,52 @@ pub(crate) struct RawConfig {
     /// The `[daemon]` table.
     #[serde(default)]
     pub daemon: RawDaemon,
-    /// The `[sensor_aliases]` table: alias → sensor-id string.
+    /// The `[sensors]` table: alias → sensor.
     #[serde(default)]
-    pub sensor_aliases: HashMap<String, String>,
+    pub sensors: IndexMap<String, RawSensor>,
     /// The `[[fan_group]]` array.
     #[serde(default)]
     pub fan_group: Vec<RawFanGroup>,
     /// The `[[rule]]` array.
     #[serde(default)]
     pub rule: Vec<RawRule>,
+}
+
+/// A `[sensors]` entry: a bare ID, or a table with options.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(
+    untagged,
+    expecting = "expected a sensor ID or a table with `id` and optional `poll_secs`"
+)]
+pub(crate) enum RawSensor {
+    /// `cpu = "k10temp:Tctl"`
+    Id(String),
+    /// `disk = { id = "drivetemp:temp1", poll_secs = 60 }`
+    Detailed(RawSensorDetail),
+}
+
+/// The table form of a `[sensors]` entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawSensorDetail {
+    /// Sensor ID.
+    pub id: String,
+    /// Seconds between hardware reads.
+    #[serde(default)]
+    pub poll_secs: Option<u32>,
+}
+
+impl RawSensor {
+    /// The entry with every option spelled out.
+    pub fn detail(&self) -> RawSensorDetail {
+        match self {
+            Self::Id(id) => RawSensorDetail {
+                id: id.clone(),
+                poll_secs: None,
+            },
+            Self::Detailed(detail) => detail.clone(),
+        }
+    }
 }
 
 /// The `[daemon]` table.
@@ -104,7 +141,7 @@ pub(crate) struct RawTachChannel {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawRule {
-    /// Sensor alias from `[sensor_aliases]`.
+    /// Sensor alias from `[sensors]`.
     pub sensor: String,
     /// Temperature below which the fan group stays at its floor.
     pub target_c: f32,

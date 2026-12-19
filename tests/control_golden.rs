@@ -22,7 +22,7 @@ use smartfans::sensor::{ReplayHwmonSource, SensorSource};
 
 /// The controller configuration the golden file was recorded against.
 const CONFIG: &str = r#"
-[sensor_aliases]
+[sensors]
 cpu = "k10temp:Tctl"
 gpu = "amdgpu:junction"
 
@@ -80,7 +80,7 @@ fn render_command_trace() -> String {
     let mut output = String::from("tick,group,duty\n");
     for tick in 0..source.frame_count() {
         now += Duration::from_secs(1);
-        let readings = source.read().expect("replay read");
+        let readings = source.read(Instant::now()).expect("replay read");
         let (commands, next_state) = controller.step(&readings, state, now);
         state = next_state;
 

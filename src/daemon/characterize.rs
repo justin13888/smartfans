@@ -477,7 +477,7 @@ mod tests {
     use crate::types::{Celsius, SensorReading};
 
     const CONFIG: &str = r#"
-[sensor_aliases]
+[sensors]
 cpu = "k10temp:Tctl"
 
 [[fan_group]]

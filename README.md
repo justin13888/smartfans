@@ -53,14 +53,14 @@ driver will bind.
 
 Edit `/etc/smartfans/config.toml` — see [`dist/config.example.toml`](dist/config.example.toml)
 for a fully-commented reference. Discover your hardware's sensor IDs and fan
-channels with `smartfansctl status --sensors`. Apply changes with
+channels with `smartfansctl sensors`. Apply changes with
 `smartfansctl reload` (or `kill -HUP`); the daemon also watches the file.
 
 ## Usage
 
 ```bash
 smartfansctl status                 # sensors, fan groups, safety state
-smartfansctl status --sensors       # raw sensor IDs (for config authoring)
+smartfansctl sensors       # raw sensor IDs (for config authoring)
 smartfansctl override front 60      # pin a group to 60% duty
 smartfans-tui                       # interactive monitor
 ```

@@ -15,7 +15,7 @@ use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
 const CONFIG_ONE_GROUP: &str = r#"
-[sensor_aliases]
+[sensors]
 cpu = "k10temp:Tctl"
 [[fan_group]]
 id = "front"
@@ -34,7 +34,7 @@ primary = "front"
 "#;
 
 const CONFIG_TWO_GROUPS: &str = r#"
-[sensor_aliases]
+[sensors]
 cpu = "k10temp:Tctl"
 [[fan_group]]
 id = "front"

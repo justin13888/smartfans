@@ -275,7 +275,7 @@ mod tests {
 
     /// Two groups, three rules, with realistic (fast-emergency) slew rates.
     const CONFIG: &str = r#"
-[sensor_aliases]
+[sensors]
 cpu = "k10temp:Tctl"
 gpu = "amdgpu:junction"
 

@@ -114,7 +114,7 @@ mod tests {
     use crate::testkit::FakeSysfs;
 
     const CONFIG: &str = r#"
-[sensor_aliases]
+[sensors]
 cpu = "k10temp:Tctl"
 
 [[fan_group]]

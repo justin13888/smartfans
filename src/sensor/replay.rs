@@ -5,6 +5,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::time::Instant;
 
 use crate::types::{Celsius, SensorId, SensorReading, SensorReadings};
 
@@ -94,7 +95,7 @@ impl SensorSource for ReplayHwmonSource {
         Ok(self.descriptors.clone())
     }
 
-    fn read(&self) -> Result<SensorReadings, SensorError> {
+    fn read(&self, _now: Instant) -> Result<SensorReadings, SensorError> {
         let mut cursor = self.cursor.lock().unwrap_or_else(PoisonError::into_inner);
         let idx = (*cursor).min(self.frames.len().saturating_sub(1));
         *cursor += 1;
@@ -145,9 +146,9 @@ mod tests {
         let source = ReplayHwmonSource::from_csv(file.path()).expect("parse");
         assert_eq!(source.frame_count(), 2);
 
-        let first = source.read().expect("read");
-        let second = source.read().expect("read");
-        let repeated = source.read().expect("read");
+        let first = source.read(Instant::now()).expect("read");
+        let second = source.read(Instant::now()).expect("read");
+        let repeated = source.read(Instant::now()).expect("read");
         assert_eq!(first[&SensorId::from("k10temp:Tctl")].value, Celsius(60.0));
         assert_eq!(second[&SensorId::from("k10temp:Tctl")].value, Celsius(70.0));
         assert_eq!(
@@ -165,7 +166,7 @@ mod tests {
         );
         let source = ReplayHwmonSource::from_csv(file.path()).expect("parse");
         assert_eq!(source.frame_count(), 0);
-        assert!(source.read().expect("read").is_empty());
+        assert!(source.read(Instant::now()).expect("read").is_empty());
     }
 
     #[test]

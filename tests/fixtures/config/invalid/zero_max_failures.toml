@@ -1,7 +1,7 @@
 [daemon]
 max_consecutive_failures = 0
 
-[sensor_aliases]
+[sensors]
 cpu = "k10temp:Tctl"
 
 [[fan_group]]

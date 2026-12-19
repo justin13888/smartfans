@@ -1,7 +1,7 @@
 [daemon]
 poll_interval_ms = 0
 
-[sensor_aliases]
+[sensors]
 cpu = "k10temp:Tctl"
 
 [[fan_group]]

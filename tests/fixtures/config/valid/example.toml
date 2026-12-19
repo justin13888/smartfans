@@ -1,6 +1,6 @@
 # smartfans reference configuration.
 #
-# Sensor IDs follow "{chip}:{label}" — run `smartfansctl status --sensors`
+# Sensor IDs follow "{chip}:{label}" — run `smartfansctl sensors`
 # on the target machine to discover the real IDs for your hardware.
 
 [daemon]
@@ -9,7 +9,7 @@ max_consecutive_failures = 5
 min_stable_secs = 60
 ipc_socket_path = "/run/smartfans/sock"
 
-[sensor_aliases]
+[sensors]
 cpu_tctl = "k10temp:Tctl"
 gpu_junction = "amdgpu:junction"
 nvme_composite = "nvme:Composite"

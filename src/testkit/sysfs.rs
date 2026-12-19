@@ -98,6 +98,16 @@ impl FakeChip {
         &self.dir
     }
 
+    /// Write any attribute file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the file cannot be written.
+    pub fn write_raw(&self, file: &str, contents: &str) -> io::Result<&Self> {
+        fs::write(self.dir.join(file), format!("{contents}\n"))?;
+        Ok(self)
+    }
+
     /// Link the chip to a backing device at `path` below a fake
     /// `/sys/devices`, holding the given attribute files.
     ///

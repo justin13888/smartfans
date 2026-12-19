@@ -8,7 +8,7 @@ use proptest::prelude::*;
 use smartfans::config::{self, ConfigError};
 
 const VALID_BASE: &str = r#"
-[sensor_aliases]
+[sensors]
 cpu = "k10temp:Tctl"
 
 [[fan_group]]

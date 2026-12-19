@@ -8,7 +8,6 @@
 mod schema;
 mod validate;
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,6 +16,7 @@ use notify::Watcher as _;
 use tokio::sync::watch;
 
 use crate::control::ResponseCurve;
+use crate::sensor::{self, SensorDescriptor, SensorSpec};
 use crate::types::{Celsius, DutyCycle, GroupId, SensorId};
 
 use validate::validate;
@@ -35,17 +35,17 @@ pub enum ConfigError {
     /// An alias maps to a sensor ID that no hardware sensor provides.
     #[error(
         "sensor alias '{alias}' maps to unknown sensor ID '{id}' \
-         (run `smartfansctl status --sensors` to see available IDs)"
+         (run `smartfansctl sensors` to list the IDs on this machine)"
     )]
     UnknownSensorAlias {
-        /// The alias as written in `[sensor_aliases]`.
+        /// The alias as written in `[sensors]`.
         alias: String,
         /// The sensor ID it maps to.
         id: String,
     },
 
     /// A rule references a sensor alias that is not defined.
-    #[error("rule references sensor alias '{alias}' not defined in [sensor_aliases]")]
+    #[error("rule references sensor alias '{alias}' not defined in [sensors]")]
     UndefinedSensorInRule {
         /// The undefined alias.
         alias: String,
@@ -160,8 +160,8 @@ pub enum ConfigError {
 pub struct Config {
     /// Daemon-wide settings.
     pub daemon: DaemonConfig,
-    /// Alias → resolved sensor ID.
-    pub sensor_aliases: HashMap<String, SensorId>,
+    /// Sensors by alias, in declaration order.
+    pub sensors: IndexMap<String, SensorSpec>,
     /// Fan groups, keyed by ID, in declaration order.
     pub fan_groups: IndexMap<GroupId, FanGroupConfig>,
     /// Rules in declaration order.
@@ -265,9 +265,9 @@ impl Config {
     ///
     /// Returns [`ConfigError::UnknownSensorAlias`] for the first alias whose
     /// sensor ID is not available.
-    pub fn validate_sensor_ids(&self, available: &[SensorId]) -> Result<(), ConfigError> {
-        for (alias, id) in &self.sensor_aliases {
-            if !available.contains(id) {
+    pub fn validate_sensor_ids(&self, available: &[SensorDescriptor]) -> Result<(), ConfigError> {
+        for (alias, SensorSpec { id, .. }) in &self.sensors {
+            if sensor::find(available, id).is_none() {
                 return Err(ConfigError::UnknownSensorAlias {
                     alias: alias.clone(),
                     id: id.0.clone(),
@@ -362,12 +362,13 @@ fn watch_error(err: notify::Error) -> ConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sensor::{MockHwmonSource, SensorSource as _};
     use std::io::Write;
     use std::time::Duration;
 
     const MINIMAL: &str = r#"
 [daemon]
-[sensor_aliases]
+[sensors]
 cpu = "k10temp:Tctl"
 [[fan_group]]
 id = "front"
@@ -391,7 +392,7 @@ primary = "front"
         assert_eq!(config.daemon.poll_interval_ms, 1000);
         assert_eq!(config.fan_groups.len(), 1);
         assert_eq!(config.rules.len(), 1);
-        assert_eq!(config.sensor_aliases["cpu"], SensorId::from("k10temp:Tctl"),);
+        assert_eq!(config.sensors["cpu"].id, SensorId::from("k10temp:Tctl"),);
     }
 
     #[test]
@@ -420,11 +421,16 @@ primary = "front"
     #[test]
     fn validate_sensor_ids_detects_missing_hardware() {
         let config = parse(MINIMAL).expect("parse");
+        let available = |id| {
+            MockHwmonSource::from_static(&[(id, 40.0)])
+                .discover()
+                .expect("discover")
+        };
         config
-            .validate_sensor_ids(&[SensorId::from("k10temp:Tctl")])
+            .validate_sensor_ids(&available("k10temp:Tctl"))
             .expect("all present");
         assert!(matches!(
-            config.validate_sensor_ids(&[SensorId::from("other:sensor")]),
+            config.validate_sensor_ids(&available("other:sensor")),
             Err(ConfigError::UnknownSensorAlias { .. }),
         ));
     }

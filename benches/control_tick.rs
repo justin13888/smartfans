@@ -17,7 +17,7 @@ use smartfans::control::{Controller, ControllerState};
 use smartfans::types::{Celsius, SensorId, SensorReading, SensorReadings};
 
 const CONFIG: &str = r#"
-[sensor_aliases]
+[sensors]
 cpu = "k10temp:Tctl"
 gpu = "amdgpu:junction"
 nvme = "nvme:Composite"

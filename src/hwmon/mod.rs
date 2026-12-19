@@ -8,6 +8,7 @@ mod identity;
 
 use std::collections::HashMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 /// Where the kernel exposes hwmon devices.
@@ -78,6 +79,14 @@ impl Chip {
             qualified,
             dir: dir.to_path_buf(),
         })
+    }
+
+    /// Whether the driver lets root write an attribute. Judged by the file mode,
+    /// so any user can ask.
+    #[must_use]
+    pub fn is_writable(&self, attribute: &str) -> bool {
+        fs::metadata(self.dir.join(attribute))
+            .is_ok_and(|metadata| metadata.permissions().mode() & 0o200 != 0)
     }
 
     /// Indices `N` for which the attribute `{prefix}N{suffix}` exists, sorted.

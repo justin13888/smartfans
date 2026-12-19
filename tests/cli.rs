@@ -8,7 +8,7 @@ use smartfans::testkit::FakeSysfs;
 
 /// A configuration matching the chips that [`FakeSysfs::typical`] creates.
 const CONFIG: &str = r#"
-[sensor_aliases]
+[sensors]
 cpu = "k10temp:Tctl"
 
 [[fan_group]]

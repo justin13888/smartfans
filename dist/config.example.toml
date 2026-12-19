@@ -5,7 +5,7 @@
 # `slew_normal` slow, and let the hard limits be the backstop.
 #
 # Discover the sensor IDs and fan-group channels for your hardware with:
-#   smartfansctl status --sensors
+#   smartfansctl sensors
 
 [daemon]
 # Control-loop interval, milliseconds.
@@ -20,7 +20,7 @@ ipc_socket_path = "/run/smartfans/sock"
 # telemetry_csv_path = "/var/log/smartfans/telemetry.csv"
 
 # Short aliases for the stable "{chip}:{label}" sensor IDs.
-[sensor_aliases]
+[sensors]
 cpu_tctl = "k10temp:Tctl"
 gpu_junction = "amdgpu:junction"
 nvme_composite = "nvme:Composite"
