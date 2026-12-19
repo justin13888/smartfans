@@ -53,7 +53,8 @@ dwell_secs = 30
 
 # A rule maps a sensor to fan groups. Below `target_c` the group sits at its
 # floor; between target and ceiling it follows `curve`; above `ceiling_c` it
-# goes to full speed. `hard_limit_c` (optional) triggers an immediate release.
+# goes to full speed. Reaching `hard_limit_c` forces every fan to full speed until
+# a restart; it defaults to the critical temperature the sensor reports.
 [[rule]]
 sensor = "cpu_tctl"
 target_c = 75.0
