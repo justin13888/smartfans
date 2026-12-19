@@ -56,9 +56,9 @@ enum CliCommand {
         /// Duty cycle as a percentage (0-100); omit with `--cancel`.
         #[arg(conflicts_with = "cancel")]
         duty_percent: Option<f32>,
-        /// Seconds to hold the override; omit for indefinite.
-        #[arg(long)]
-        timeout: Option<u64>,
+        /// Seconds to hold the override, at most a day.
+        #[arg(long, default_value_t = 3600)]
+        timeout: u64,
         /// Cancel an active override instead of setting one.
         #[arg(long)]
         cancel: bool,
@@ -102,9 +102,6 @@ enum CharacterizeAction {
         /// Seconds to hold each step.
         #[arg(long, default_value_t = 180)]
         hold_secs: u32,
-        /// Custom CSV output path (default: timestamped file under `/var/lib/smartfans`).
-        #[arg(long)]
-        csv: Option<PathBuf>,
         /// Per-job sensor panic temperature, °C.
         #[arg(long)]
         abort_on_sensor_c: Option<f32>,
@@ -168,7 +165,7 @@ async fn run() -> Result<(), String> {
         }
         CliCommand::Reload => {
             client.reload().await.map_err(map_err)?;
-            eprintln!("Reload triggered.");
+            eprintln!("Configuration reloaded.");
         }
         CliCommand::Override {
             group,
@@ -188,17 +185,10 @@ async fn run() -> Result<(), String> {
                 })?;
                 let fraction = (percent / 100.0).clamp(0.0, 1.0);
                 client
-                    .set_override(GroupId::from(group.clone()), Some(fraction), timeout)
+                    .set_override(GroupId::from(group.clone()), Some(fraction), Some(timeout))
                     .await
                     .map_err(map_err)?;
-                match timeout {
-                    Some(secs) => {
-                        eprintln!("Override set: {group} -> {percent}% for {secs}s");
-                    }
-                    None => {
-                        eprintln!("Override set: {group} -> {percent}% (indefinite)");
-                    }
-                }
+                eprintln!("Override set: {group} -> {percent}% for {timeout}s");
             }
         }
         CliCommand::Characterize { action } => match action {
@@ -206,18 +196,11 @@ async fn run() -> Result<(), String> {
                 groups,
                 duty_steps,
                 hold_secs,
-                csv,
                 abort_on_sensor_c,
             } => {
                 let group_ids = groups.into_iter().map(GroupId::from).collect();
                 let (csv_path, total_secs) = client
-                    .start_characterization(
-                        group_ids,
-                        duty_steps,
-                        hold_secs,
-                        csv,
-                        abort_on_sensor_c,
-                    )
+                    .start_characterization(group_ids, duty_steps, hold_secs, abort_on_sensor_c)
                     .await
                     .map_err(map_err)?;
                 eprintln!(
@@ -357,7 +340,7 @@ mod tests {
             } => {
                 assert_eq!(group, "front_intake");
                 assert_eq!(duty_percent, Some(60.0));
-                assert_eq!(timeout, Some(120));
+                assert_eq!(timeout, 120);
                 assert!(!cancel);
             }
             other => panic!("expected Override, got {other:?}"),

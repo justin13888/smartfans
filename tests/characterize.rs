@@ -25,13 +25,7 @@ async fn start_characterization_round_trips_the_response() {
 
     let mut client = IpcClient::new(client_side);
     let (path, total_secs) = client
-        .start_characterization(
-            vec![GroupId::from("front")],
-            vec![0.3, 0.5, 0.7],
-            120,
-            None,
-            None,
-        )
+        .start_characterization(vec![GroupId::from("front")], vec![0.3, 0.5, 0.7], 120, None)
         .await
         .expect("start_characterization");
     assert_eq!(path, PathBuf::from("/tmp/characterize.csv"));
@@ -47,13 +41,7 @@ async fn daemon_error_response_is_surfaced_as_a_typed_error() {
 
     let mut client = IpcClient::new(client_side);
     let err = client
-        .start_characterization(
-            vec![GroupId::from("front")],
-            vec![0.05, 0.30],
-            120,
-            None,
-            None,
-        )
+        .start_characterization(vec![GroupId::from("front")], vec![0.05, 0.30], 120, None)
         .await
         .expect_err("should reject");
     assert!(err.to_string().contains("below floor"));

@@ -90,6 +90,17 @@ pub enum ControlLoopError {
     ActuatorFailure,
 }
 
+/// Where the daemon finds and puts things.
+#[derive(Debug, Clone)]
+pub struct Paths {
+    /// The configuration file.
+    pub config: PathBuf,
+    /// Root of the hwmon tree.
+    pub hwmon: PathBuf,
+    /// Directory for characterization results.
+    pub state: PathBuf,
+}
+
 /// Run the daemon: wire every subsystem together and supervise the control
 /// loop until a shutdown is requested.
 ///
@@ -101,8 +112,7 @@ pub enum ControlLoopError {
 pub async fn run(
     config: Config,
     config_toml: String,
-    config_path: PathBuf,
-    hwmon_root: PathBuf,
+    paths: Paths,
     sensor: Arc<dyn SensorSource>,
     actuator: Arc<dyn Actuator>,
     state: Arc<RwLock<DaemonState>>,
@@ -134,7 +144,7 @@ pub async fn run(
     });
 
     tokio::spawn(watch::watch(
-        config_path.clone(),
+        paths.config.clone(),
         Arc::clone(&shared_toml),
         commands.clone(),
     ));
@@ -142,7 +152,7 @@ pub async fn run(
 
     let mut ctx = LoopCtx::build(
         Arc::clone(&config),
-        &hwmon_root,
+        &paths.hwmon,
         sensor,
         Arc::clone(&actuator),
         Arc::clone(&state),
@@ -151,8 +161,9 @@ pub async fn run(
     )?;
 
     let source = ConfigSource {
-        path: config_path,
-        hwmon_root,
+        path: paths.config,
+        hwmon_root: paths.hwmon,
+        state_dir: paths.state,
         active: shared_toml,
     };
     let mut failures = 0_u32;

@@ -91,6 +91,9 @@ impl Termination {
     }
 }
 
+/// The longest a sweep can last.
+const MAX_TOTAL_SECS: u64 = 24 * 60 * 60;
+
 /// One characterization sweep, in progress.
 #[derive(Debug)]
 pub(crate) struct CharacterizationJob {
@@ -143,6 +146,7 @@ impl CharacterizationJob {
         params: CharacterizationStartParams,
         config: &Config,
         current_commands: &FanCommands,
+        dir: &Path,
         now: Instant,
     ) -> Result<(Self, CharacterizationStartResult), String> {
         if params.groups.is_empty() {
@@ -153,6 +157,10 @@ impl CharacterizationJob {
         }
         if params.hold_secs == 0 {
             return Err("hold_secs must be > 0".to_owned());
+        }
+        let total_secs = u64::from(params.hold_secs) * params.duty_steps.len() as u64;
+        if total_secs > MAX_TOTAL_SECS {
+            return Err("a sweep can last at most 24 hours".to_owned());
         }
         for fraction in &params.duty_steps {
             if !(0.0..=1.0).contains(fraction) {
@@ -192,7 +200,7 @@ impl CharacterizationJob {
             step_duties.push(per_step);
         }
 
-        let csv_path = resolve_csv_path(params.csv_path.as_deref());
+        let csv_path = dir.join(format!("characterize-{}.csv", unix_millis_now()));
         let csv_file = open_csv_file(&csv_path, &params.groups, config)
             .map_err(|err| format!("opening CSV {}: {err}", csv_path.display()))?;
 
@@ -214,7 +222,6 @@ impl CharacterizationJob {
             .map(|rule| rule.sensor_id.clone())
             .collect::<Vec<_>>();
 
-        let total_secs = u64::from(params.hold_secs) * params.duty_steps.len() as u64;
         let job = Self {
             groups: params.groups,
             duty_steps: params.duty_steps,
@@ -420,18 +427,6 @@ impl CharacterizationJob {
     }
 }
 
-/// Resolve the user-supplied CSV path, falling back to a timestamped name
-/// under `/var/lib/smartfans` (created by systemd via `StateDirectory=`).
-fn resolve_csv_path(custom: Option<&Path>) -> PathBuf {
-    if let Some(path) = custom {
-        return path.to_path_buf();
-    }
-    PathBuf::from(format!(
-        "/var/lib/smartfans/characterize-{}.csv",
-        unix_millis_now(),
-    ))
-}
-
 /// Open the CSV file for the job, writing a header row if the file is new.
 fn open_csv_file(path: &Path, groups: &[GroupId], config: &Config) -> std::io::Result<File> {
     if let Some(parent) = path.parent()
@@ -498,12 +493,11 @@ hard_limit_c = 95.0
         config::parse(CONFIG).expect("config")
     }
 
-    fn params(csv_path: PathBuf, steps: Vec<f32>, hold_secs: u32) -> CharacterizationStartParams {
+    fn params(steps: Vec<f32>, hold_secs: u32) -> CharacterizationStartParams {
         CharacterizationStartParams {
             groups: vec![GroupId::from("front")],
             duty_steps: steps,
             hold_secs,
-            csv_path: Some(csv_path),
             abort_on_sensor_c: None,
         }
     }
@@ -528,9 +522,10 @@ hard_limit_c = 95.0
         let cfg = cfg();
         // Floor is 60 → DutyCycle(60)/255 ≈ 0.235. Step 0.1 maps to DutyCycle(25), below floor.
         let err = CharacterizationJob::start(
-            params(dir.path().join("c.csv"), vec![0.1, 0.5], 2),
+            params(vec![0.1, 0.5], 2),
             &cfg,
             &FanCommands::new(),
+            dir.path(),
             Instant::now(),
         )
         .expect_err("should reject");
@@ -541,9 +536,10 @@ hard_limit_c = 95.0
     fn start_rejects_empty_steps() {
         let dir = temp_dir();
         let err = CharacterizationJob::start(
-            params(dir.path().join("c.csv"), vec![], 2),
+            params(vec![], 2),
             &cfg(),
             &FanCommands::new(),
+            dir.path(),
             Instant::now(),
         )
         .expect_err("should reject");
@@ -553,16 +549,17 @@ hard_limit_c = 95.0
     #[test]
     fn job_progresses_through_steps_and_completes() {
         let dir = temp_dir();
-        let csv = dir.path().join("c.csv");
         let cfg = cfg();
         let (mut job, result) = CharacterizationJob::start(
-            params(csv.clone(), vec![0.3, 0.5, 0.7], 2),
+            params(vec![0.3, 0.5, 0.7], 2),
             &cfg,
             &FanCommands::new(),
+            dir.path(),
             Instant::now(),
         )
         .expect("start");
-        assert_eq!(result.csv_path, csv);
+        let csv = result.csv_path;
+        assert!(csv.starts_with(dir.path()));
         assert_eq!(result.total_secs, 6);
 
         let mut now = Instant::now();
@@ -595,12 +592,12 @@ hard_limit_c = 95.0
     #[test]
     fn sensor_panic_aborts_immediately() {
         let dir = temp_dir();
-        let csv = dir.path().join("c.csv");
         let cfg = cfg();
         let (mut job, _) = CharacterizationJob::start(
-            params(csv.clone(), vec![0.3, 0.5], 5),
+            params(vec![0.3, 0.5], 5),
             &cfg,
             &FanCommands::new(),
+            dir.path(),
             Instant::now(),
         )
         .expect("start");
@@ -617,12 +614,12 @@ hard_limit_c = 95.0
     #[test]
     fn cancel_aborts_on_next_advance() {
         let dir = temp_dir();
-        let csv = dir.path().join("c.csv");
         let cfg = cfg();
         let (mut job, _) = CharacterizationJob::start(
-            params(csv, vec![0.3, 0.5], 5),
+            params(vec![0.3, 0.5], 5),
             &cfg,
             &FanCommands::new(),
+            dir.path(),
             Instant::now(),
         )
         .expect("start");

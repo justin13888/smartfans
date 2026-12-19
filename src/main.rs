@@ -39,6 +39,9 @@ struct Args {
     /// Runtime directory for the lock and PWM-originals files.
     #[arg(long, global = true, default_value = "/run/smartfans")]
     run_dir: PathBuf,
+    /// Directory for characterization results.
+    #[arg(long, env = "STATE_DIRECTORY", default_value = "/var/lib/smartfans")]
+    state_dir: PathBuf,
     /// Override the IPC socket path from the configuration.
     #[arg(long)]
     socket: Option<PathBuf>,
@@ -135,8 +138,11 @@ async fn serve(args: Args, actuator: Arc<dyn Actuator>) -> eyre::Result<()> {
     daemon::run(
         config,
         config_toml,
-        args.config,
-        args.hwmon_root,
+        daemon::Paths {
+            config: args.config,
+            hwmon: args.hwmon_root,
+            state: args.state_dir,
+        },
         sensor,
         actuator,
         Arc::new(RwLock::new(DaemonState::default())),

@@ -126,7 +126,6 @@ impl<T: Transport> IpcClient<T> {
         groups: Vec<GroupId>,
         duty_steps: Vec<f32>,
         hold_secs: u32,
-        csv_path: Option<PathBuf>,
         abort_on_sensor_c: Option<f32>,
     ) -> Result<(PathBuf, u64), IpcError> {
         match self
@@ -134,7 +133,6 @@ impl<T: Transport> IpcClient<T> {
                 groups,
                 duty_steps,
                 hold_secs,
-                csv_path,
                 abort_on_sensor_c,
             })
             .await?

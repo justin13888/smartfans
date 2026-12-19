@@ -39,14 +39,13 @@ pub async fn control_tick(ctx: &mut LoopCtx, now: Instant) -> Result<(), Control
     update_miss_counts(&mut ctx.miss_counts, &ctx.config, &readings);
 
     // Drop overrides whose deadline has passed.
-    ctx.overrides
-        .retain(|_, over| over.expires_at.is_none_or(|deadline| now < deadline));
+    ctx.overrides.retain(|_, over| now < over.expires_at);
 
     // The controller always runs — even under an override — so the snapshot
     // shows the computed duty and the binding rule stays live.
     let (mut commands, next_state) = ctx.controller.step(&readings, ctx.ctrl_state.clone(), now);
     ctx.ctrl_state = next_state;
-    apply_overrides(&mut commands, &ctx.overrides, &ctx.config);
+    apply_overrides(&mut commands, &ctx.overrides, &ctx.config, &readings);
 
     // Characterization preempts the controller for its target groups (other
     // groups continue normal closed-loop control). The job tick may decide to
@@ -151,13 +150,27 @@ fn update_miss_counts(
     }
 }
 
-/// Replace commanded duties for any group with an active override.
+/// Replace commanded duties for any group with an active override, unless a
+/// sensor it cools is past its ceiling or unreadable. The override resumes once
+/// that passes.
 fn apply_overrides(
     commands: &mut FanCommands,
     overrides: &HashMap<GroupId, ActiveOverride>,
     config: &Config,
+    readings: &SensorReadings,
 ) {
     for (group, over) in overrides {
+        let too_hot = config.rules.iter().any(|rule| {
+            let cooled_by_group = rule.primary == *group
+                || rule.secondary.as_ref().is_some_and(|s| s.group == *group);
+            cooled_by_group
+                && readings
+                    .get(&rule.sensor_id)
+                    .is_none_or(|reading| reading.value.0 >= rule.ceiling_c.0)
+        });
+        if too_hot {
+            continue;
+        }
         if let Some(group_config) = config.fan_groups.get(group) {
             let duty = DutyCycle::from_fraction(over.fraction)
                 .clamp(group_config.floor, group_config.ceiling);
@@ -302,11 +315,8 @@ fn build_daemon_state(
             .overrides
             .iter()
             .map(|(group, over)| {
-                (
-                    group.clone(),
-                    over.expires_at
-                        .map(|deadline| deadline.saturating_duration_since(now).as_secs()),
-                )
+                let left = over.expires_at.saturating_duration_since(now);
+                (group.clone(), left.as_secs())
             })
             .collect(),
         history: ctx.ring.recent(HISTORY_FRAMES).cloned().collect(),
@@ -375,18 +385,33 @@ primary = "front"
     fn overrides_replace_commands_clamped_to_the_band() {
         let cfg = config::parse(CONFIG).expect("config");
         let mut commands = FanCommands::new();
-        commands.insert(GroupId::from("front"), DutyCycle(100));
         let mut overrides = HashMap::new();
         overrides.insert(
             GroupId::from("front"),
             ActiveOverride {
                 fraction: 0.0,
-                expires_at: None,
+                expires_at: Instant::now(),
             },
         );
-        apply_overrides(&mut commands, &overrides, &cfg);
+        let at = |temp: f32| {
+            let id = SensorId::from("k10temp:Tctl");
+            let reading = SensorReading {
+                id: id.clone(),
+                value: Celsius(temp),
+                timestamp_ms: 0,
+            };
+            SensorReadings::from([(id, reading)])
+        };
+        let mut pinned = |readings: &SensorReadings| {
+            commands.insert(GroupId::from("front"), DutyCycle(100));
+            apply_overrides(&mut commands, &overrides, &cfg, readings);
+            commands[&GroupId::from("front")]
+        };
         // 0.0 maps below the floor (60) and is clamped up to it.
-        assert_eq!(commands[&GroupId::from("front")], DutyCycle(60));
+        assert_eq!(pinned(&at(60.0)), DutyCycle(60));
+        // Heat, or not knowing, outranks the override.
+        assert_eq!(pinned(&at(90.0)), DutyCycle(100));
+        assert_eq!(pinned(&SensorReadings::new()), DutyCycle(100));
     }
 
     #[test]
@@ -480,7 +505,7 @@ primary = "front"
                 GroupId::from("front"),
                 ActiveOverride {
                     fraction: 0.8,
-                    expires_at: None,
+                    expires_at: Instant::now() + Duration::from_secs(60),
                 },
             );
 
@@ -499,7 +524,7 @@ primary = "front"
                 GroupId::from("front"),
                 ActiveOverride {
                     fraction: 0.8,
-                    expires_at: Some(Instant::now() - Duration::from_secs(5)),
+                    expires_at: Instant::now() - Duration::from_secs(5),
                 },
             );
 

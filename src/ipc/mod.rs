@@ -68,8 +68,9 @@ pub enum Request {
     GetState,
     /// Return the active configuration as TOML text.
     GetConfig,
-    /// Replace the active configuration with the provided TOML (validated
-    /// before being applied; the on-disk file is not changed).
+    /// Replace the active configuration with the provided TOML, without changing
+    /// the file. Rejected if it touches `[daemon]` or `[safety]`, or loosens a
+    /// hard limit: those take access to the file.
     SetConfig {
         /// The new configuration as TOML text.
         toml: String,
@@ -83,7 +84,7 @@ pub enum Request {
         group: GroupId,
         /// Duty as a fraction `[0, 1]`, or `None` to cancel.
         duty_fraction: Option<f32>,
-        /// Override lifetime in seconds, or `None` for indefinite.
+        /// Override lifetime in seconds. `None` means an hour; a day is the most.
         timeout_secs: Option<u64>,
     },
     /// Start a characterization sweep on the listed fan groups. Other groups
@@ -97,9 +98,6 @@ pub enum Request {
         duty_steps: Vec<f32>,
         /// Seconds to hold each step before advancing.
         hold_secs: u32,
-        /// Optional CSV output path. `None` defaults to a timestamped file
-        /// under `/var/lib/smartfans`.
-        csv_path: Option<PathBuf>,
         /// Optional per-job sensor panic temperature, °C. `None` defaults to
         /// the minimum of each rule's `hard_limit_c` (or `ceiling_c + 10`
         /// when no hard limit is configured).
@@ -172,8 +170,8 @@ pub struct DaemonState {
     pub binding_rules: HashMap<GroupId, String>,
     /// Current safety-subsystem status.
     pub safety_status: SafetyStatus,
-    /// Active overrides: group → remaining seconds (`None` = indefinite).
-    pub overrides: HashMap<GroupId, Option<u64>>,
+    /// Active overrides: group → remaining seconds.
+    pub overrides: HashMap<GroupId, u64>,
     /// Recent telemetry frames, oldest first.
     pub history: Vec<TelemetryFrame>,
     /// Current characterization job (when one is running).
@@ -254,8 +252,6 @@ pub struct CharacterizationStartParams {
     pub duty_steps: Vec<f32>,
     /// Seconds to hold each step.
     pub hold_secs: u32,
-    /// CSV output path (`None` → default).
-    pub csv_path: Option<PathBuf>,
     /// Per-job sensor panic temperature (`None` → derive from safety config).
     pub abort_on_sensor_c: Option<f32>,
 }
@@ -289,7 +285,7 @@ pub enum Command {
         group: GroupId,
         /// Duty as a fraction `[0, 1]`, or `None` to cancel.
         duty_fraction: Option<f32>,
-        /// Lifetime in seconds, or `None` for indefinite.
+        /// Lifetime in seconds. `None` means an hour; a day is the most.
         timeout_secs: Option<u64>,
         /// Told the outcome.
         reply: Reply<()>,

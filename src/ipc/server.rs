@@ -4,9 +4,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::sync::{RwLock, Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::transport::{Transport, UnixTransport};
@@ -14,6 +15,13 @@ use super::{
     CharacterizationStartParams, Command, DaemonState, IpcError, ReloadSource, Reply, Request,
     Response,
 };
+
+/// Clients served at once. A daemon has one or two.
+const MAX_CONNECTIONS: usize = 16;
+/// Largest request accepted, which leaves ample room for a configuration.
+const MAX_REQUEST_SIZE: usize = 256 * 1024;
+/// How long a client may stay silent, or leave a response unread.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Listens on a Unix-domain socket and dispatches requests to [`handle_request`].
 pub struct IpcServer {
@@ -64,15 +72,22 @@ impl IpcServer {
             "ipc server listening",
         );
 
+        let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         loop {
             tokio::select! {
                 () = cancellation_token.cancelled() => break,
                 accepted = listener.accept() => match accepted {
                     Ok((stream, _addr)) => {
+                        // Over the limit, hang up at once.
+                        let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+                            tracing::warn!("too many ipc connections");
+                            continue;
+                        };
                         let state = Arc::clone(&self.state);
                         let config_toml = Arc::clone(&self.config_toml);
                         let commands = self.commands.clone();
                         tokio::spawn(async move {
+                            let _slot = slot;
                             if let Err(err) =
                                 serve_connection(stream, state, config_toml, commands).await
                             {
@@ -82,6 +97,8 @@ impl IpcServer {
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "ipc accept failed");
+                        // Out of descriptors, most likely; do not spin on it.
+                        tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 },
             }
@@ -137,14 +154,12 @@ pub async fn handle_request(
             groups,
             duty_steps,
             hold_secs,
-            csv_path,
             abort_on_sensor_c,
         } => {
             let params = CharacterizationStartParams {
                 groups,
                 duty_steps,
                 hold_secs,
-                csv_path,
                 abort_on_sensor_c,
             };
             let started = ask(commands, |reply| Command::StartCharacterization {
@@ -207,9 +222,13 @@ async fn serve_connection(
     config_toml: Arc<RwLock<String>>,
     commands: mpsc::Sender<Command>,
 ) -> Result<(), IpcError> {
-    let mut transport = UnixTransport::new(stream);
+    let mut transport = UnixTransport::with_limit(stream, MAX_REQUEST_SIZE);
     loop {
-        let frame = match transport.recv_frame().await {
+        let received = tokio::time::timeout(IDLE_TIMEOUT, transport.recv_frame());
+        let Ok(received) = received.await else {
+            return Ok(());
+        };
+        let frame = match received {
             Ok(frame) => frame,
             Err(IpcError::ConnectionClosed) => return Ok(()),
             Err(err) => return Err(err),
@@ -221,9 +240,12 @@ async fn serve_connection(
                 message: format!("malformed request: {err}"),
             },
         };
-        transport
-            .send_frame(&serde_json::to_vec(&response)?)
-            .await?;
+        let response = serde_json::to_vec(&response)?;
+        let sent = tokio::time::timeout(IDLE_TIMEOUT, transport.send_frame(&response));
+        match sent.await {
+            Ok(sent) => sent?,
+            Err(_) => return Ok(()),
+        }
     }
 }
 

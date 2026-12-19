@@ -37,13 +37,21 @@ pub trait Transport: Send {
 pub struct UnixTransport {
     /// The underlying connected socket.
     stream: UnixStream,
+    /// Largest frame accepted from the peer.
+    limit: usize,
 }
 
 impl UnixTransport {
     /// Wrap a connected Unix stream.
     #[must_use]
     pub fn new(stream: UnixStream) -> Self {
-        Self { stream }
+        Self::with_limit(stream, MAX_FRAME_SIZE)
+    }
+
+    /// Wrap a connected Unix stream, accepting frames of at most `limit` bytes.
+    #[must_use]
+    pub fn with_limit(stream: UnixStream, limit: usize) -> Self {
+        Self { stream, limit }
     }
 }
 
@@ -66,7 +74,7 @@ impl Transport for UnixTransport {
     async fn recv_frame(&mut self) -> Result<Vec<u8>, IpcError> {
         let mut len_buf = [0_u8; 4];
         read_exact_or_closed(&mut self.stream, &mut len_buf).await?;
-        let len = decode_frame_len(len_buf)?;
+        let len = decode_frame_len(len_buf, self.limit)?;
         let mut payload = vec![0_u8; len];
         read_exact_or_closed(&mut self.stream, &mut payload).await?;
         Ok(payload)
@@ -121,12 +129,12 @@ impl Transport for InMemoryTransport {
 }
 
 /// Decode a 4-byte big-endian frame length, rejecting oversized frames.
-fn decode_frame_len(bytes: [u8; 4]) -> Result<usize, IpcError> {
+fn decode_frame_len(bytes: [u8; 4], limit: usize) -> Result<usize, IpcError> {
     let len = u32::from_be_bytes(bytes) as usize;
-    if len > MAX_FRAME_SIZE {
+    if len > limit {
         Err(IpcError::FrameTooLarge {
             size: len,
-            max: MAX_FRAME_SIZE,
+            max: limit,
         })
     } else {
         Ok(len)
@@ -151,13 +159,13 @@ mod tests {
 
     #[test]
     fn frame_length_within_limit_decodes() {
-        assert_eq!(decode_frame_len([0, 0, 1, 0]).expect("ok"), 256);
-        assert_eq!(decode_frame_len([0, 0, 0, 0]).expect("ok"), 0);
+        assert_eq!(decode_frame_len([0, 0, 1, 0], 256).expect("ok"), 256);
+        assert_eq!(decode_frame_len([0, 0, 0, 0], 256).expect("ok"), 0);
     }
 
     #[test]
     fn oversized_frame_length_is_rejected() {
-        let err = decode_frame_len([0xFF, 0xFF, 0xFF, 0xFF]);
+        let err = decode_frame_len([0, 0, 1, 1], 256);
         assert!(matches!(err, Err(IpcError::FrameTooLarge { .. })));
     }
 

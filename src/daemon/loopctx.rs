@@ -30,8 +30,8 @@ const CSV_ROTATION_BYTES: u64 = 64 * 1024 * 1024;
 pub struct ActiveOverride {
     /// Duty as a fraction in `[0, 1]`.
     pub fraction: f32,
-    /// When the override lapses; `None` means indefinite.
-    pub expires_at: Option<Instant>,
+    /// When the override lapses.
+    pub expires_at: Instant,
 }
 
 /// All state the control loop owns and threads through every tick.
