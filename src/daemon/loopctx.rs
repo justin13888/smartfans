@@ -66,6 +66,8 @@ pub struct LoopCtx {
     pub(crate) miss_counts: HashMap<SensorId, u32>,
     /// The previous tick's tachometer readings (for the heartbeat).
     pub(crate) last_tachs: HashMap<GroupId, Option<Rpm>>,
+    /// Channels whose write failed or was undone on the previous tick.
+    pub(crate) bad_writes: Vec<PwmChannel>,
     /// In-progress characterization job, if any.
     pub(crate) characterization: Option<CharacterizationJob>,
 }
@@ -119,6 +121,7 @@ impl LoopCtx {
             overrides: HashMap::new(),
             miss_counts: HashMap::new(),
             last_tachs: HashMap::new(),
+            bad_writes: Vec::new(),
             characterization: None,
         })
     }
@@ -203,10 +206,14 @@ fn take_channels(
     for (id, group) in &resolved.groups {
         for channel in &group.channels {
             let running = actuator.take_control(channel)?;
-            if let Some(duty) = ctrl_state.current_duty.get_mut(id)
-                && let Some(limits) = config.fan_groups.get(id)
-            {
-                *duty = running.max(*duty).clamp(limits.floor, limits.ceiling);
+            let Some(group) = config.fan_groups.get(id) else {
+                continue;
+            };
+            if let Some(mode) = group.pwm_mode {
+                actuator.set_mode(channel, mode)?;
+            }
+            if let Some(duty) = ctrl_state.current_duty.get_mut(id) {
+                *duty = running.max(*duty).clamp(group.floor, group.ceiling);
             }
         }
     }

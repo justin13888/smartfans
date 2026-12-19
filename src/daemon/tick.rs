@@ -54,8 +54,8 @@ pub async fn control_tick(ctx: &mut LoopCtx, now: Instant) -> Result<(), Control
     // post-actuator-write tach readings.
     let job_outcome = advance_characterization(ctx, now, &readings, &mut commands);
 
-    // Heartbeat before the writes: it reflects this tick's intent. The tach
-    // readings are the previous tick's (this tick's are read after the writes).
+    // Heartbeat before the writes: it reflects this tick's intent. The tachs
+    // and bad writes are the previous tick's.
     let heartbeat = build_heartbeat(ctx, &readings, &commands, now);
     ctx.watchdog.ping(heartbeat)?;
 
@@ -166,26 +166,32 @@ fn apply_overrides(
     }
 }
 
-/// Write every group's duty to every one of its channels.
-fn write_duties(ctx: &LoopCtx, commands: &FanCommands) -> Result<(), ControlLoopError> {
+/// Write every group's duty to every one of its channels, noting which writes
+/// failed or had been undone. The safety monitor decides when that is too many.
+fn write_duties(ctx: &mut LoopCtx, commands: &FanCommands) -> Result<(), ControlLoopError> {
+    ctx.bad_writes.clear();
     let mut attempted = 0_usize;
     let mut failed = 0_usize;
     for (group, duty) in commands {
-        if let Some(resolved) = ctx.resolved.groups.get(group) {
-            for channel in &resolved.channels {
-                attempted += 1;
-                if let Err(err) = ctx.actuator.set_duty(channel, *duty) {
+        let Some(resolved) = ctx.resolved.groups.get(group) else {
+            continue;
+        };
+        for channel in &resolved.channels {
+            attempted += 1;
+            match ctx.actuator.set_duty(channel, *duty) {
+                Ok(None) => continue,
+                Ok(Some(found)) => tracing::warn!(
+                    %channel, enable = found.enable, duty = %found.duty,
+                    "something else changed this fan; control taken back",
+                ),
+                Err(error) => {
                     failed += 1;
-                    tracing::warn!(
-                        channel = %channel,
-                        error = %err,
-                        "set_duty failed",
-                    );
+                    tracing::warn!(%channel, %error, "could not set a fan's duty");
                 }
             }
+            ctx.bad_writes.push(channel.clone());
         }
     }
-    // A single bad channel is tolerated; a total failure is not.
     if attempted > 0 && failed == attempted {
         Err(ControlLoopError::ActuatorFailure)
     } else {
@@ -220,6 +226,7 @@ fn build_heartbeat(
         sensor_misses: ctx.miss_counts.clone(),
         tachs: ctx.last_tachs.clone(),
         duties: commands.clone(),
+        bad_writes: ctx.bad_writes.clone(),
         sensor_values: readings
             .iter()
             .map(|(id, reading)| (id.clone(), reading.value))

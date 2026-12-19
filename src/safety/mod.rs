@@ -13,7 +13,7 @@ pub use monitor::{MonitorGone, WatchdogHandle, spawn};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use crate::types::{Celsius, DutyCycle, GroupId, Rpm, SensorId};
+use crate::types::{Celsius, DutyCycle, GroupId, PwmChannel, Rpm, SensorId};
 
 /// What the monitor found wrong.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -42,6 +42,26 @@ pub enum Fault {
     #[error("the control loop has been silent for {}ms", .0.as_millis())]
     LoopSilent(Duration),
 
+    /// Writes to a channel keep failing or being undone.
+    #[error("lost control of {channel}: {faults} failed or reverted writes within a minute")]
+    ControlLost {
+        /// The channel.
+        channel: PwmChannel,
+        /// Bad writes in the last minute.
+        faults: usize,
+    },
+
+    /// A fan does not speed up when told to, so its header may ignore us.
+    #[error("fan group {group} did not speed up when its duty rose from {from} to {to}")]
+    Unresponsive {
+        /// The fan group.
+        group: GroupId,
+        /// Duty when the fan last changed speed.
+        from: DutyCycle,
+        /// Duty now.
+        to: DutyCycle,
+    },
+
     /// A fan is not turning although it is being driven.
     #[error("fan group {group} reads 0 RPM at duty {duty}")]
     Stalled {
@@ -58,10 +78,11 @@ impl Fault {
     pub fn severity(&self) -> Severity {
         match self {
             // The other groups and the hard limits still cover the heat.
-            Self::Stalled { .. } => Severity::Warning,
-            Self::HardLimit { .. } | Self::SensorLost { .. } | Self::LoopSilent(_) => {
-                Severity::Critical
-            }
+            Self::Stalled { .. } | Self::Unresponsive { .. } => Severity::Warning,
+            Self::HardLimit { .. }
+            | Self::SensorLost { .. }
+            | Self::LoopSilent(_)
+            | Self::ControlLost { .. } => Severity::Critical,
         }
     }
 }
@@ -88,6 +109,8 @@ pub struct Heartbeat {
     pub tachs: HashMap<GroupId, Option<Rpm>>,
     /// Commanded duties.
     pub duties: HashMap<GroupId, DutyCycle>,
+    /// Channels whose last write failed, or had been undone since.
+    pub bad_writes: Vec<PwmChannel>,
 }
 
 impl Heartbeat {
@@ -100,6 +123,7 @@ impl Heartbeat {
             sensor_values: HashMap::new(),
             tachs: HashMap::new(),
             duties: HashMap::new(),
+            bad_writes: Vec::new(),
         }
     }
 }

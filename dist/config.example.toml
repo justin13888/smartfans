@@ -24,7 +24,8 @@ gpu_junction = "amdgpu:junction"
 nvme_composite = "nvme:Composite"
 
 # A fan group is one or more PWM channels driven together. `floor` must sit
-# above the fans' stall threshold; `ceiling` is normally 255.
+# above the fans' stall threshold; `ceiling` is normally 255. If a fan ignores
+# its duty, set `pwm_mode` to "dc" (3-pin) or "pwm" (4-pin).
 [[fan_group]]
 id = "front_intake"
 channels = [{ hwmon = "nct6798", pwm = 1 }]

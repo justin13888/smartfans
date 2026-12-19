@@ -19,6 +19,8 @@ pub(super) struct Original {
     pub enable: u8,
     /// `pwmN`, which only matters if the channel was already in manual mode.
     pub duty: u8,
+    /// `pwmN_mode`, on chips that have it.
+    pub mode: Option<u8>,
 }
 
 /// One channel's entry in the file.
@@ -143,6 +145,7 @@ mod tests {
         let original = Original {
             enable: 5,
             duty: 90,
+            mode: Some(1),
         };
         Originals::load(file.clone())
             .expect("load")

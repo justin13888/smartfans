@@ -1,15 +1,16 @@
 //! [`RealHwmonActuator`] — the only code that writes PWM attributes.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use crate::hwmon::{HwmonError, attr};
-use crate::types::{DutyCycle, PwmChannel, Rpm};
+use crate::types::{DutyCycle, PwmChannel, PwmMode, Rpm};
 
 use super::originals::{Original, Originals};
-use super::{Actuator, ActuatorError};
+use super::{Actuator, ActuatorError, Interference};
 
 /// `pwmN_enable` value for software control.
 const MANUAL: u8 = 1;
@@ -18,6 +19,18 @@ const UNCONTROLLED: u8 = 0;
 /// How long to wait for another thread's hardware write before giving up.
 const LOCK_PATIENCE: Duration = Duration::from_secs(1);
 
+/// Duties may read back this far from what was written, as some chips have
+/// fewer than 256 steps.
+const QUANTISATION: u8 = 8;
+
+/// The channels under control.
+struct Owned {
+    /// What to restore.
+    originals: Originals,
+    /// The duty each channel should still have.
+    written: HashMap<PwmChannel, DutyCycle>,
+}
+
 /// Drives PWM channels through sysfs.
 ///
 /// A channel is owned from the moment its original state is safely on disk
@@ -25,7 +38,7 @@ const LOCK_PATIENCE: Duration = Duration::from_secs(1);
 pub struct RealHwmonActuator {
     /// Owned channels and what to restore. The lock is held across hardware
     /// writes, so writes from different threads cannot interleave.
-    originals: Mutex<Originals>,
+    owned: Mutex<Owned>,
     /// Once set, the only duty this actuator writes is full speed.
     latched: AtomicBool,
 }
@@ -41,29 +54,49 @@ impl RealHwmonActuator {
     pub fn new(originals_path: impl Into<PathBuf>) -> Result<Self, ActuatorError> {
         let originals = Originals::load(originals_path.into()).map_err(ActuatorError::Record)?;
         Ok(Self {
-            originals: Mutex::new(originals),
+            owned: Mutex::new(Owned {
+                originals,
+                written: HashMap::new(),
+            }),
             latched: AtomicBool::new(false),
         })
     }
 
     /// Lock the owned channels. The map is valid even if a holder panicked.
-    fn lock(&self) -> MutexGuard<'_, Originals> {
-        self.originals
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, Owned> {
+        self.owned.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Owned {
+    /// Check that a channel may be written to.
+    fn require(&self, channel: &PwmChannel) -> Result<(), ActuatorError> {
+        if self.originals.get(channel).is_some() {
+            Ok(())
+        } else {
+            Err(ActuatorError::NotOwned {
+                channel: channel.clone(),
+            })
+        }
     }
 }
 
 impl Actuator for RealHwmonActuator {
     fn take_control(&self, channel: &PwmChannel) -> Result<DutyCycle, ActuatorError> {
-        let mut originals = self.lock();
+        let mut owned = self.lock();
+        owned.written.remove(channel);
         let duty = attr::read(&channel.pwm_path())?;
         // A channel still owned from before a crash is in manual mode now;
         // recording that would lose what the firmware was doing.
-        if originals.get(channel).is_none() {
-            let enable = attr::read(&channel.enable_path())?;
-            originals
-                .insert(channel, Original { enable, duty })
+        if owned.originals.get(channel).is_none() {
+            let original = Original {
+                enable: attr::read(&channel.enable_path())?,
+                duty,
+                mode: attr::read(&channel.mode_path()).ok(),
+            };
+            owned
+                .originals
+                .insert(channel, original)
                 .map_err(ActuatorError::Record)?;
         }
         attr::write(&channel.enable_path(), MANUAL)?;
@@ -78,25 +111,56 @@ impl Actuator for RealHwmonActuator {
         }
     }
 
-    fn set_duty(&self, channel: &PwmChannel, duty: DutyCycle) -> Result<(), ActuatorError> {
-        let originals = self.lock();
-        if originals.get(channel).is_none() {
-            return Err(ActuatorError::NotOwned {
+    fn set_mode(&self, channel: &PwmChannel, mode: PwmMode) -> Result<(), ActuatorError> {
+        let owned = self.lock();
+        owned.require(channel)?;
+        let path = channel.mode_path();
+        if attr::read::<u8>(&path)? != mode as u8 {
+            attr::write(&path, mode as u8)?;
+        }
+        if attr::read::<u8>(&path)? == mode as u8 {
+            Ok(())
+        } else {
+            Err(ActuatorError::ModeRefused {
                 channel: channel.clone(),
-            });
+                mode,
+            })
         }
+    }
+
+    fn set_duty(
+        &self,
+        channel: &PwmChannel,
+        duty: DutyCycle,
+    ) -> Result<Option<Interference>, ActuatorError> {
+        let mut owned = self.lock();
+        owned.require(channel)?;
         if self.latched.load(Ordering::SeqCst) {
-            return drive_full_speed(channel);
+            return drive_full_speed(channel).map(|()| None);
         }
-        Ok(attr::write(&channel.pwm_path(), duty.0)?)
+        let found = Interference {
+            enable: attr::read(&channel.enable_path())?,
+            duty: DutyCycle(attr::read(&channel.pwm_path())?),
+        };
+        let disturbed = found.enable != MANUAL
+            || owned
+                .written
+                .get(channel)
+                .is_some_and(|expected| expected.0.abs_diff(found.duty.0) > QUANTISATION);
+        if found.enable != MANUAL {
+            attr::write(&channel.enable_path(), MANUAL)?;
+        }
+        attr::write(&channel.pwm_path(), duty.0)?;
+        owned.written.insert(channel.clone(), duty);
+        Ok(disturbed.then_some(found))
     }
 
     fn full_speed(&self) {
         // A panic hook may run while this very thread holds the lock, so give
         // up rather than deadlock. The fail-safe unit hook covers that case.
         let deadline = Instant::now() + LOCK_PATIENCE;
-        let originals = loop {
-            match self.originals.try_lock() {
+        let mut owned = loop {
+            match self.owned.try_lock() {
                 Ok(guard) => break guard,
                 Err(TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
                 Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
@@ -108,7 +172,8 @@ impl Actuator for RealHwmonActuator {
                 }
             }
         };
-        for channel in originals.channels() {
+        owned.written.clear();
+        for channel in owned.originals.channels() {
             if let Err(error) = drive_full_speed(&channel) {
                 tracing::error!(%channel, %error, "could not force full speed");
             }
@@ -123,8 +188,8 @@ impl Actuator for RealHwmonActuator {
     }
 
     fn release(&self, channel: &PwmChannel) -> Result<(), ActuatorError> {
-        let mut originals = self.lock();
-        let Some(original) = originals.get(channel) else {
+        let mut owned = self.lock();
+        let Some(original) = owned.originals.get(channel) else {
             return Ok(());
         };
         if let Err(error) = restore(channel, original) {
@@ -133,7 +198,11 @@ impl Actuator for RealHwmonActuator {
             return Err(error);
         }
         // Only now is it safe to forget how the firmware had it.
-        originals.remove(channel).map_err(ActuatorError::Record)
+        owned.written.remove(channel);
+        owned
+            .originals
+            .remove(channel)
+            .map_err(ActuatorError::Record)
     }
 
     fn tach(&self, channel: &PwmChannel) -> Option<Rpm> {
@@ -141,7 +210,7 @@ impl Actuator for RealHwmonActuator {
     }
 
     fn owned_channels(&self) -> Vec<PwmChannel> {
-        self.lock().channels()
+        self.lock().originals.channels()
     }
 }
 
@@ -174,6 +243,11 @@ pub(crate) fn drive_full_speed(channel: &PwmChannel) -> Result<(), ActuatorError
 
 /// Put a channel back as it was and confirm the chip agrees.
 fn restore(channel: &PwmChannel, original: Original) -> Result<(), ActuatorError> {
+    if let Some(mode) = original.mode
+        && attr::read::<u8>(&channel.mode_path())? != mode
+    {
+        attr::write(&channel.mode_path(), mode)?;
+    }
     if original.enable == MANUAL {
         attr::write(&channel.pwm_path(), original.duty)?;
     }
@@ -303,6 +377,54 @@ mod tests {
             actuator.owned_channels(),
             std::slice::from_ref(&bench.channel)
         );
+    }
+
+    #[test]
+    fn interference_is_undone_and_reported() {
+        let bench = Bench::new();
+        let actuator = bench.actuator();
+        let set = |duty| {
+            actuator
+                .set_duty(&bench.channel, DutyCycle(duty))
+                .expect("set")
+        };
+        actuator.take_control(&bench.channel).expect("take");
+        assert_eq!(set(100), None);
+        bench.chip.add_pwm(1, 98, 1).expect("a coarse chip");
+        assert_eq!(set(100), None);
+
+        bench.chip.add_pwm(1, 40, 5).expect("firmware takes over");
+        let found = set(100).expect("noticed");
+        assert_eq!((found.enable, found.duty), (5, DutyCycle(40)));
+        assert_eq!(bench.hardware(), (1, 100));
+
+        bench.chip.add_pwm(1, 40, 1).expect("another tool writes");
+        assert!(set(100).is_some());
+        assert_eq!(bench.hardware(), (1, 100));
+        assert_eq!(set(120), None);
+    }
+
+    #[test]
+    fn the_output_mode_is_set_and_restored() {
+        let bench = Bench::new();
+        bench.chip.write_raw("pwm1_mode", "1").expect("mode");
+        let mode = || attr::read::<u8>(&bench.channel.mode_path()).expect("read");
+        let actuator = bench.actuator();
+        actuator.take_control(&bench.channel).expect("take");
+        actuator
+            .set_mode(&bench.channel, PwmMode::Dc)
+            .expect("set mode");
+        assert_eq!(mode(), 0);
+        actuator.release(&bench.channel).expect("release");
+        assert_eq!(mode(), 1);
+    }
+
+    #[test]
+    fn a_header_without_output_modes_refuses_one() {
+        let bench = Bench::new();
+        let actuator = bench.actuator();
+        actuator.take_control(&bench.channel).expect("take");
+        assert!(actuator.set_mode(&bench.channel, PwmMode::Dc).is_err());
     }
 
     #[test]

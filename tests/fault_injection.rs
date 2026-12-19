@@ -54,6 +54,9 @@ impl Rig {
     fn start() -> Self {
         let rig = Self::start_with(CONFIG, |_| ());
         rig.wait_for("control to start", |enable, _| enable == 1);
+        while !rig.dir.path().join("sock").exists() {
+            thread::sleep(Duration::from_millis(10));
+        }
         rig
     }
 
@@ -64,9 +67,7 @@ impl Rig {
         let mut tree = FakeSysfs::create(dir.path().join("hwmon")).expect("tree");
         let cpu = tree.add_chip("k10temp").expect("chip");
         cpu.add_temp(1, Some("Tctl"), 50_000).expect("temp");
-        let board = tree.add_chip("nct6798").expect("chip");
-        board.add_pwm(1, 100, 5).expect("pwm");
-        board.add_fan(1, 900).expect("fan");
+        let board = tree.add_nct6798().expect("chip");
         fs::write(dir.path().join("config.toml"), config).expect("config");
         prepare(&board);
         let daemon = spawn(dir.path());
@@ -232,7 +233,6 @@ fn failing_halfway_through_start_up_leaves_full_speed() {
         r#"pwm = 1 }, { hwmon = "nct6798", pwm = 2 }]"#,
     );
     let mut rig = Rig::start_with(&config, |board| {
-        board.add_pwm(2, 100, 5).expect("pwm");
         board.write_raw("pwm2_enable", "?").expect("break pwm2");
     });
     assert!(!rig.wait_for_exit().success());
@@ -339,6 +339,30 @@ fn a_reload_the_hardware_cannot_satisfy_is_rejected() {
     rig.wait_for("the fan to follow", |enable, duty| {
         enable == 1 && duty > 150 && duty <= 200
     });
+}
+
+#[test]
+fn control_is_taken_back_from_the_firmware() {
+    let rig = Rig::start();
+    rig.board.add_pwm(1, 10, 5).expect("firmware takes over");
+    rig.wait_for("control to return", |enable, duty| {
+        enable == 1 && (60..=200).contains(&duty)
+    });
+}
+
+#[test]
+fn a_fan_the_firmware_will_not_give_up_ends_at_full_speed() {
+    let rig = Rig::start();
+    let deadline = Instant::now() + PATIENCE;
+    while rig.fan() != (1, 255) {
+        assert!(Instant::now() < deadline, "never gave up");
+        if rig.fan().0 == 1 {
+            rig.board.add_pwm(1, 10, 5).expect("firmware takes over");
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(rig.fan(), (1, 255));
 }
 
 #[test]

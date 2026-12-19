@@ -10,6 +10,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use crate::control::ResponseCurve;
+use crate::types::PwmMode;
 
 /// Top-level raw configuration, deserialized straight from the TOML file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,6 +135,9 @@ pub(crate) struct RawFanGroup {
     /// Optional tachometer channel for health monitoring.
     #[serde(default)]
     pub tach_channel: Option<RawTachChannel>,
+    /// How the headers drive their fans, if not as the firmware set them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pwm_mode: Option<PwmMode>,
     /// Minimum duty cycle (PWM 0-255).
     pub floor: u8,
     /// Maximum duty cycle (PWM 0-255).

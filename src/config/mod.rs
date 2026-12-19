@@ -15,7 +15,7 @@ use indexmap::IndexMap;
 
 use crate::control::ResponseCurve;
 use crate::sensor::{self, SensorDescriptor, SensorSpec};
-use crate::types::{Celsius, DutyCycle, GroupId, SensorId};
+use crate::types::{Celsius, DutyCycle, GroupId, PwmMode, SensorId};
 
 use validate::validate;
 
@@ -232,6 +232,8 @@ pub struct FanGroupConfig {
     pub channels: Vec<ChannelSpec>,
     /// Optional tachometer channel for health monitoring.
     pub tach_channel: Option<TachChannel>,
+    /// How the headers drive their fans, if not as the firmware set them.
+    pub pwm_mode: Option<PwmMode>,
     /// Minimum duty cycle.
     pub floor: DutyCycle,
     /// Maximum duty cycle.

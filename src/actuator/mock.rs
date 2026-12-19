@@ -4,9 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use crate::types::{DutyCycle, PwmChannel, Rpm};
+use crate::types::{DutyCycle, PwmChannel, PwmMode, Rpm};
 
-use super::{Actuator, ActuatorError};
+use super::{Actuator, ActuatorError, Interference};
 
 /// In-memory actuator that records duty writes and never touches the
 /// filesystem.
@@ -74,7 +74,15 @@ impl Actuator for MockActuator {
             .unwrap_or(DutyCycle::MIN))
     }
 
-    fn set_duty(&self, channel: &PwmChannel, duty: DutyCycle) -> Result<(), ActuatorError> {
+    fn set_mode(&self, _channel: &PwmChannel, _mode: PwmMode) -> Result<(), ActuatorError> {
+        Ok(())
+    }
+
+    fn set_duty(
+        &self,
+        channel: &PwmChannel,
+        duty: DutyCycle,
+    ) -> Result<Option<Interference>, ActuatorError> {
         if !self
             .owned
             .lock()
@@ -96,7 +104,7 @@ impl Actuator for MockActuator {
                     duty
                 },
             );
-        Ok(())
+        Ok(None)
     }
 
     fn full_speed(&self) {

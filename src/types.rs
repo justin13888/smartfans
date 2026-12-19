@@ -168,11 +168,27 @@ impl PwmChannel {
         self.hwmon_path.join(format!("pwm{}_enable", self.index))
     }
 
+    /// Path to the output-type file (`hwmon_path/pwmN_mode`).
+    #[must_use]
+    pub fn mode_path(&self) -> PathBuf {
+        self.hwmon_path.join(format!("pwm{}_mode", self.index))
+    }
+
     /// Path to the co-located tachometer file (`hwmon_path/fanN_input`).
     #[must_use]
     pub fn tach_path(&self) -> PathBuf {
         self.hwmon_path.join(format!("fan{}_input", self.index))
     }
+}
+
+/// How a header drives its fan (`pwmN_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PwmMode {
+    /// By voltage, for 3-pin fans.
+    Dc = 0,
+    /// By a PWM signal, for 4-pin fans.
+    Pwm = 1,
 }
 
 impl fmt::Display for PwmChannel {

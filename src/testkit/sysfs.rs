@@ -86,6 +86,25 @@ impl FakeSysfs {
     }
 }
 
+impl FakeSysfs {
+    /// Add an NCT6798D as the `nct6775` driver presents it, with seven headers
+    /// under firmware control.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any file in the tree cannot be written.
+    pub fn add_nct6798(&mut self) -> io::Result<FakeChip> {
+        let chip = self.add_chip("nct6798")?;
+        chip.set_device("platform/nct6775.656", &[])?;
+        for index in 1..=7 {
+            chip.add_pwm(index, 100, 5)?
+                .write_raw(&format!("pwm{index}_mode"), "1")?
+                .add_fan(index, 900)?;
+        }
+        Ok(chip)
+    }
+}
+
 /// Handle to one chip directory inside a [`FakeSysfs`] tree.
 pub struct FakeChip {
     dir: PathBuf,

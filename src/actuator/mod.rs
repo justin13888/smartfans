@@ -11,7 +11,7 @@ pub use mock::MockActuator;
 use std::path::Path;
 
 use crate::hwmon::HwmonError;
-use crate::types::{DutyCycle, PwmChannel, Rpm};
+use crate::types::{DutyCycle, PwmChannel, PwmMode, Rpm};
 
 /// Errors produced by the actuator subsystem.
 #[derive(Debug, thiserror::Error)]
@@ -40,6 +40,15 @@ pub enum ActuatorError {
         enable: u8,
     },
 
+    /// A header does not support the requested output type.
+    #[error("channel {channel} cannot be switched to {mode:?} mode")]
+    ModeRefused {
+        /// The channel.
+        channel: PwmChannel,
+        /// The mode asked for.
+        mode: PwmMode,
+    },
+
     /// The chip would not go back to its original mode.
     #[error("channel {channel} was not restored: wanted pwm enable {expected}, found {enable}")]
     NotRestored {
@@ -50,6 +59,15 @@ pub enum ActuatorError {
         /// The value read back.
         enable: u8,
     },
+}
+
+/// Evidence that something else is driving a channel too, usually the firmware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Interference {
+    /// The `pwmN_enable` value found.
+    pub enable: u8,
+    /// The `pwmN` value found.
+    pub duty: DutyCycle,
 }
 
 /// The channels a record says are under manual control.
@@ -77,13 +95,27 @@ pub trait Actuator: Send + Sync {
     /// safe.
     fn take_control(&self, channel: &PwmChannel) -> Result<DutyCycle, ActuatorError>;
 
-    /// Set an owned channel's duty.
+    /// Choose how an owned channel drives its fan, until it is released.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ActuatorError`] if the channel is not owned, or the header
+    /// does not support the mode.
+    fn set_mode(&self, channel: &PwmChannel, mode: PwmMode) -> Result<(), ActuatorError>;
+
+    /// Set an owned channel's duty, first checking that the previous one is
+    /// still in force. If something else has changed the channel, control is
+    /// taken back and the interference reported.
     ///
     /// # Errors
     ///
     /// Returns [`ActuatorError`] if the channel is not owned or the write
     /// fails.
-    fn set_duty(&self, channel: &PwmChannel, duty: DutyCycle) -> Result<(), ActuatorError>;
+    fn set_duty(
+        &self,
+        channel: &PwmChannel,
+        duty: DutyCycle,
+    ) -> Result<Option<Interference>, ActuatorError>;
 
     /// Drive every owned channel at full speed, best effort, without waiting on
     /// anything that could hang for long. Safe to call from a panic hook.

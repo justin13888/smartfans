@@ -206,6 +206,7 @@ fn validate_fan_groups(raw: &RawConfig) -> Result<IndexMap<GroupId, FanGroupConf
                         pwm_index: channel.pwm,
                     })
                     .collect(),
+                pwm_mode: group.pwm_mode,
                 tach_channel: group.tach_channel.as_ref().map(|tach| TachChannel {
                     hwmon_chip: tach.hwmon.clone(),
                     fan_index: tach.fan,

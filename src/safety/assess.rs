@@ -1,14 +1,22 @@
 //! [`Assessor`] — decides what is wrong, given what the control loop reports.
 
-use std::collections::HashMap;
-use std::time::Instant;
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
-use crate::types::{DutyCycle, GroupId, Rpm};
+use crate::types::{DutyCycle, GroupId, PwmChannel, Rpm};
 
 use super::{Fault, Heartbeat, SafetyConfig};
 
 /// Duty above which a fan is expected to turn.
 const SPINNING_DUTY: DutyCycle = DutyCycle(40);
+
+/// A rise in duty, of 255, that any working fan answers with more speed.
+const NOTICEABLE_RISE: u8 = 64;
+/// Bad writes to one channel within [`BAD_WRITE_WINDOW`] that mean we have
+/// lost it.
+const MAX_BAD_WRITES: usize = 5;
+/// How long a bad write is held against a channel.
+const BAD_WRITE_WINDOW: Duration = Duration::from_secs(60);
 
 /// Judges heartbeats. Does no I/O and reads no clock.
 #[derive(Debug)]
@@ -17,6 +25,21 @@ pub struct Assessor {
     config: SafetyConfig,
     /// When each currently motionless fan stopped.
     stalled_since: HashMap<GroupId, Instant>,
+    /// Where each fan last responded to its duty.
+    responses: HashMap<GroupId, Response>,
+    /// When each channel's recent bad writes happened.
+    bad_writes: HashMap<PwmChannel, VecDeque<Instant>>,
+}
+
+/// A fan's speed at some duty, for comparison with later ones.
+#[derive(Debug, Clone, Copy)]
+struct Response {
+    /// The duty.
+    duty: DutyCycle,
+    /// The speed it gave.
+    rpm: Rpm,
+    /// When the duty had risen enough that the fan should have followed.
+    raised_at: Option<Instant>,
 }
 
 impl Assessor {
@@ -26,6 +49,8 @@ impl Assessor {
         Self {
             config,
             stalled_since: HashMap::new(),
+            responses: HashMap::new(),
+            bad_writes: HashMap::new(),
         }
     }
 
@@ -43,8 +68,12 @@ impl Assessor {
     /// Return the most serious fault in a heartbeat.
     pub fn assess(&mut self, heartbeat: &Heartbeat) -> Option<Fault> {
         let stalls = self.stalls(heartbeat);
+        let unresponsive = self.unresponsive(heartbeat);
+        let lost_control = self.lost_control(heartbeat);
         self.hard_limits(heartbeat)
             .chain(self.lost_sensors(heartbeat))
+            .chain(lost_control)
+            .chain(unresponsive)
             .chain(stalls)
             .max_by_key(Fault::severity)
     }
@@ -71,6 +100,60 @@ impl Assessor {
                 id: id.clone(),
                 misses: *misses,
             })
+    }
+
+    /// Channels that something else keeps taking back, or that reject writes.
+    fn lost_control(&mut self, heartbeat: &Heartbeat) -> Vec<Fault> {
+        for channel in &heartbeat.bad_writes {
+            self.bad_writes
+                .entry(channel.clone())
+                .or_default()
+                .push_back(heartbeat.at);
+        }
+        self.bad_writes.retain(|_, times| {
+            times.retain(|at| heartbeat.at.saturating_duration_since(*at) < BAD_WRITE_WINDOW);
+            !times.is_empty()
+        });
+        self.bad_writes
+            .iter()
+            .filter(|(_, times)| times.len() >= MAX_BAD_WRITES)
+            .map(|(channel, times)| Fault::ControlLost {
+                channel: channel.clone(),
+                faults: times.len(),
+            })
+            .collect()
+    }
+
+    /// Fans whose speed ignores a substantial rise in duty.
+    fn unresponsive(&mut self, heartbeat: &Heartbeat) -> Vec<Fault> {
+        let mut faults = Vec::new();
+        for (group, duty) in &heartbeat.duties {
+            // A motionless fan is a stall, not this.
+            let Some(Some(rpm)) = heartbeat.tachs.get(group).filter(|t| **t != Some(Rpm(0))) else {
+                self.responses.remove(group);
+                continue;
+            };
+            let now = Response {
+                duty: *duty,
+                rpm: *rpm,
+                raised_at: None,
+            };
+            let last = self.responses.entry(group.clone()).or_insert(now);
+            let sped_up = u64::from(rpm.0) * 100 > u64::from(last.rpm.0) * 105;
+            if sped_up || *duty <= last.duty {
+                *last = now;
+            } else if duty.0 - last.duty.0 >= NOTICEABLE_RISE {
+                let since = *last.raised_at.get_or_insert(heartbeat.at);
+                if heartbeat.at.saturating_duration_since(since) >= self.config.stall_tolerance {
+                    faults.push(Fault::Unresponsive {
+                        group: group.clone(),
+                        from: last.duty,
+                        to: *duty,
+                    });
+                }
+            }
+        }
+        faults
     }
 
     /// Fans that have been motionless for longer than tolerated.
@@ -102,7 +185,6 @@ mod tests {
     use super::*;
     use crate::safety::Severity;
     use crate::types::{Celsius, SensorId};
-    use std::time::Duration;
 
     /// An assessor with a 95 °C limit on `cpu`.
     fn assessor() -> Assessor {
@@ -169,6 +251,37 @@ mod tests {
         assessor.assess(&with_fan(start, 0, 30));
         let later = start + Duration::from_secs(60);
         assert_eq!(assessor.assess(&with_fan(later, 0, 30)), None);
+    }
+
+    #[test]
+    fn a_fan_that_ignores_its_duty_is_a_warning() {
+        let mut assessor = assessor();
+        let start = Instant::now();
+        let after = |secs| start + Duration::from_secs(secs);
+        assert_eq!(assessor.assess(&with_fan(after(0), 900, 80)), None);
+        assert_eq!(assessor.assess(&with_fan(after(1), 910, 160)), None);
+        assert!(matches!(
+            assessor.assess(&with_fan(after(11), 905, 160)),
+            Some(Fault::Unresponsive { .. })
+        ));
+        assert_eq!(assessor.assess(&with_fan(after(12), 1_500, 160)), None);
+    }
+
+    #[test]
+    fn repeated_bad_writes_are_critical_but_old_ones_are_forgiven() {
+        let mut assessor = assessor();
+        let start = Instant::now();
+        let mut bad_write = |secs| {
+            let mut heartbeat = Heartbeat::empty(start + Duration::from_secs(secs));
+            heartbeat.bad_writes = vec![PwmChannel::new("/fake/hwmon0", 1)];
+            assessor.assess(&heartbeat)
+        };
+        for secs in [0, 30, 60, 90, 120, 121, 122] {
+            assert_eq!(bad_write(secs), None);
+        }
+        let fault = bad_write(123).expect("too many");
+        assert!(matches!(fault, Fault::ControlLost { faults: 5, .. }));
+        assert_eq!(fault.severity(), Severity::Critical);
     }
 
     #[test]
