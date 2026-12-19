@@ -58,12 +58,16 @@ impl MockActuator {
 }
 
 impl Actuator for MockActuator {
-    fn take_control(&self, channel: &PwmChannel) -> Result<(), ActuatorError> {
+    fn take_control(&self, channel: &PwmChannel) -> Result<DutyCycle, ActuatorError> {
         self.owned
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(channel.clone());
-        Ok(())
+        Ok(self
+            .duty_log()
+            .get(channel)
+            .copied()
+            .unwrap_or(DutyCycle::MIN))
     }
 
     fn set_duty(&self, channel: &PwmChannel, duty: DutyCycle) -> Result<(), ActuatorError> {
@@ -92,7 +96,7 @@ impl Actuator for MockActuator {
         Ok(())
     }
 
-    fn release_all(&self) {
+    fn release_all(&self) -> Result<(), ActuatorError> {
         self.owned
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -101,10 +105,11 @@ impl Actuator for MockActuator {
             .released_all
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = true;
+        Ok(())
     }
 
-    fn tach(&self, channel: &PwmChannel) -> Result<Option<Rpm>, ActuatorError> {
-        Ok(self.tach_values.get(channel).copied().flatten())
+    fn tach(&self, channel: &PwmChannel) -> Option<Rpm> {
+        self.tach_values.get(channel).copied().flatten()
     }
 
     fn owned_channels(&self) -> Vec<PwmChannel> {
@@ -144,7 +149,7 @@ mod tests {
     fn release_all_sets_released_flag() {
         let actuator = MockActuator::empty();
         assert!(!actuator.was_released());
-        actuator.release_all();
+        actuator.release_all().expect("release");
         assert!(actuator.was_released());
     }
 
@@ -153,9 +158,9 @@ mod tests {
         let mut tachs = HashMap::new();
         tachs.insert(channel(), Some(Rpm(900)));
         let actuator = MockActuator::new(tachs);
-        assert_eq!(actuator.tach(&channel()).expect("tach"), Some(Rpm(900)));
+        assert_eq!(actuator.tach(&channel()), Some(Rpm(900)));
         let other = PwmChannel::new("/sys/class/hwmon/hwmon3", 9);
-        assert_eq!(actuator.tach(&other).expect("tach"), None);
+        assert_eq!(actuator.tach(&other), None);
     }
 
     #[test]

@@ -1,120 +1,105 @@
-//! Actuator subsystem: own PWM channels, set duty cycles, read tachometers.
-//!
-//! This is the only subsystem that writes to `/sys/class/hwmon/*/pwmN`. It
-//! must leave every channel it touched in a safe state no matter how the
-//! process exits, which is why [`RealHwmonActuator`] persists the original
-//! `pwmN_enable` values to disk *before* it writes anything.
-//!
-//! Three implementations are provided:
-//!
-//! - [`RealHwmonActuator`] — writes the kernel `hwmon` sysfs tree.
-//! - [`MockActuator`] — in-memory, for unit tests.
-//! - [`RecordingActuator`] — wraps any actuator and logs every call.
+//! Actuator subsystem: own PWM channels, set duties, read tachometers.
 
 mod hwmon;
 mod mock;
-mod recording;
+mod originals;
 
 pub use hwmon::RealHwmonActuator;
 pub use mock::MockActuator;
-pub use recording::{ActuatorEvent, RecordingActuator};
 
+use crate::hwmon::HwmonError;
 use crate::types::{DutyCycle, PwmChannel, Rpm};
 
 /// Errors produced by the actuator subsystem.
 #[derive(Debug, thiserror::Error)]
 pub enum ActuatorError {
-    /// An I/O error occurred while reading or writing a sysfs file.
-    #[error("I/O error on channel {channel}: {source}")]
-    Io {
-        /// The channel involved.
-        channel: PwmChannel,
-        /// The underlying I/O error.
-        source: std::io::Error,
-    },
+    /// A sysfs attribute could not be read or written.
+    #[error(transparent)]
+    Hwmon(HwmonError),
 
-    /// An operation referenced a channel that was never acquired with
-    /// [`Actuator::take_control`].
+    /// The record of firmware settings could not be read or written.
+    #[error("the record of firmware fan settings is unusable: {0}")]
+    Record(std::io::Error),
+
+    /// A channel was used without [`Actuator::take_control`].
     #[error("channel {channel} is not under our control")]
     NotOwned {
-        /// The channel that is not owned.
+        /// The channel.
         channel: PwmChannel,
     },
 
-    /// Manual control was requested but the chip did not accept it: after
-    /// writing `1` to `pwmN_enable`, the value read back was different.
-    #[error("channel {channel}: cannot take control — unexpected enable value {current}")]
-    TakeControlFailed {
-        /// The channel that refused manual control.
+    /// The chip would not switch a channel to manual control.
+    #[error("channel {channel} refused manual control (pwm enable stayed {enable})")]
+    ControlRefused {
+        /// The channel.
         channel: PwmChannel,
-        /// The `pwmN_enable` value observed after the write attempt.
-        current: u8,
+        /// The `pwmN_enable` value read back.
+        enable: u8,
     },
 
-    /// A channel's original control mode could not be restored on release.
-    #[error("failed to release channel {channel}: {source}")]
-    ReleaseFailed {
-        /// The channel that could not be released.
+    /// The chip would not go back to its original mode.
+    #[error("channel {channel} was not restored: wanted pwm enable {expected}, found {enable}")]
+    NotRestored {
+        /// The channel.
         channel: PwmChannel,
-        /// The underlying I/O error.
-        source: std::io::Error,
+        /// The original `pwmN_enable` value.
+        expected: u8,
+        /// The value read back.
+        enable: u8,
     },
 }
 
 /// Controls a set of PWM fan channels.
 ///
-/// Implementations are `Send + Sync`: the control loop and the safety monitor
-/// both hold an `Arc<dyn Actuator>` and may call [`Actuator::release_all`]
-/// concurrently with [`Actuator::set_duty`].
+/// Shared between the control loop and the safety monitor, which may call it
+/// at the same time.
 pub trait Actuator: Send + Sync {
-    /// Assert exclusive control over a PWM channel.
-    ///
-    /// Records the original `pwmN_enable` value, persists it durably, then
-    /// switches the channel to manual control. Must be called before
-    /// [`Actuator::set_duty`] for that channel.
+    /// Take a channel over from the firmware, returning the duty it is running
+    /// at. Its original state is made durable first.
     ///
     /// # Errors
     ///
-    /// Returns [`ActuatorError`] if the channel cannot be read, persisted, or
-    /// switched to manual control.
-    fn take_control(&self, channel: &PwmChannel) -> Result<(), ActuatorError>;
+    /// Returns [`ActuatorError`] if the channel cannot be read, recorded or
+    /// switched. It may still be owned, so the caller must release it or fail
+    /// safe.
+    fn take_control(&self, channel: &PwmChannel) -> Result<DutyCycle, ActuatorError>;
 
-    /// Set the PWM duty cycle for an owned channel.
+    /// Set an owned channel's duty.
     ///
     /// # Errors
     ///
-    /// Returns [`ActuatorError::NotOwned`] if the channel was not acquired
-    /// with [`Actuator::take_control`], or [`ActuatorError::Io`] on a write
-    /// failure.
+    /// Returns [`ActuatorError`] if the channel is not owned or the write
+    /// fails.
     fn set_duty(&self, channel: &PwmChannel, duty: DutyCycle) -> Result<(), ActuatorError>;
 
-    /// Release control of a channel, restoring its original `pwmN_enable`.
-    ///
-    /// Releasing a channel that is not owned is a no-op and succeeds.
+    /// Hand a channel back to the firmware. Does nothing if it is not owned.
     ///
     /// # Errors
     ///
-    /// Returns [`ActuatorError::ReleaseFailed`] if the original control mode
-    /// cannot be written back.
+    /// Returns [`ActuatorError`] if the original state could not be confirmed;
+    /// the channel then stays owned.
     fn release(&self, channel: &PwmChannel) -> Result<(), ActuatorError>;
 
-    /// Release every currently-owned channel, best-effort.
-    ///
-    /// Called from the shutdown path, the panic hook, and the supervisor's
-    /// restart loop. Logs each error but never stops on the first failure and
-    /// never panics.
-    fn release_all(&self);
-
-    /// Read the tachometer (fan RPM) for a channel.
-    ///
-    /// Returns `Ok(None)` when the channel has no `fanN_input` file or the
-    /// read fails transiently — a missing tach is normal for fan splitters.
+    /// Hand every channel back, attempting all of them.
     ///
     /// # Errors
     ///
-    /// Returns [`ActuatorError`] only for non-transient failures.
-    fn tach(&self, channel: &PwmChannel) -> Result<Option<Rpm>, ActuatorError>;
+    /// Returns the last failure.
+    fn release_all(&self) -> Result<(), ActuatorError> {
+        let mut outcome = Ok(());
+        for channel in self.owned_channels() {
+            if let Err(error) = self.release(&channel) {
+                tracing::error!(%channel, %error, "could not hand a channel back to the firmware");
+                outcome = Err(error);
+            }
+        }
+        outcome
+    }
 
-    /// Return the set of channels currently under our control.
+    /// A channel's fan speed, or `None` if it has no readable tachometer, as
+    /// is normal behind a splitter.
+    fn tach(&self, channel: &PwmChannel) -> Option<Rpm>;
+
+    /// Every channel currently owned.
     fn owned_channels(&self) -> Vec<PwmChannel>;
 }

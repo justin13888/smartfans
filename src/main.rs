@@ -61,7 +61,7 @@ fn init_tracing(level: &str) {
 fn install_release_panic_hook(actuator: Arc<dyn Actuator>) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        actuator.release_all();
+        let _ = actuator.release_all();
         previous(info);
     }));
 }

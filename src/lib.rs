@@ -36,9 +36,7 @@ pub mod testkit;
 pub mod tui;
 pub mod types;
 
-pub use actuator::{
-    Actuator, ActuatorError, ActuatorEvent, MockActuator, RealHwmonActuator, RecordingActuator,
-};
+pub use actuator::{Actuator, ActuatorError, MockActuator, RealHwmonActuator};
 pub use config::{
     ChannelSpec, Config, ConfigError, DaemonConfig, FanGroupConfig, RuleConfig, SecondaryGroup,
     TachChannel,

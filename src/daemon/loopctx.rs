@@ -88,9 +88,16 @@ impl LoopCtx {
         safety_status: watch::Receiver<SafetyStatus>,
     ) -> Result<Self, DaemonError> {
         let resolved = resolve_channels(&config, hwmon_root)?;
-        for channel in resolved.all_channels() {
-            actuator.take_control(&channel)?;
+        // Channels a killed predecessor was driving but this configuration
+        // does not mention would otherwise stay where it left them.
+        let wanted = resolved.all_channels();
+        for channel in actuator.owned_channels() {
+            if !wanted.contains(&channel) {
+                actuator.release(&channel)?;
+            }
         }
+        let mut ctrl_state = ControllerState::initial(&config);
+        take_channels(&resolved, &config, actuator.as_ref(), &mut ctrl_state)?;
 
         sensor.watch(&watched(&config));
         let capacity =
@@ -102,7 +109,7 @@ impl LoopCtx {
 
         Ok(Self {
             controller: Controller::new(Arc::clone(&config)),
-            ctrl_state: ControllerState::initial(&config),
+            ctrl_state,
             config,
             sensor,
             actuator,
@@ -146,10 +153,6 @@ impl LoopCtx {
                 );
             }
         }
-        for channel in new.difference(&old) {
-            self.actuator.take_control(channel)?;
-        }
-
         self.sensor.watch(&watched(&config));
         let mut ctrl_state = ControllerState::initial(&config);
         for (group, duty) in &self.ctrl_state.current_duty {
@@ -157,6 +160,7 @@ impl LoopCtx {
                 ctrl_state.current_duty.insert(group.clone(), *duty);
             }
         }
+        take_channels(&resolved, &config, self.actuator.as_ref(), &mut ctrl_state)?;
 
         self.controller = Controller::new(Arc::clone(&config));
         self.ctrl_state = ctrl_state;
@@ -165,6 +169,27 @@ impl LoopCtx {
         self.overrides.clear();
         Ok(())
     }
+}
+
+/// Take every channel and start each group no lower than its fastest channel is
+/// already running, so a hot machine does not lose airflow at the handover.
+fn take_channels(
+    resolved: &ResolvedChannels,
+    config: &Config,
+    actuator: &dyn Actuator,
+    ctrl_state: &mut ControllerState,
+) -> Result<(), DaemonError> {
+    for (id, group) in &resolved.groups {
+        for channel in &group.channels {
+            let running = actuator.take_control(channel)?;
+            if let Some(duty) = ctrl_state.current_duty.get_mut(id)
+                && let Some(limits) = config.fan_groups.get(id)
+            {
+                *duty = running.max(*duty).clamp(limits.floor, limits.ceiling);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The sensors some rule depends on. Aliases nothing uses are never read, so

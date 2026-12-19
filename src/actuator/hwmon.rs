@@ -1,418 +1,260 @@
-//! [`RealHwmonActuator`] — writes PWM channels in the kernel `hwmon` sysfs
-//! tree.
+//! [`RealHwmonActuator`] — the only code that writes PWM attributes.
 
-use std::collections::HashMap;
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use serde::{Deserialize, Serialize};
-
+use crate::hwmon::{HwmonError, attr};
 use crate::types::{DutyCycle, PwmChannel, Rpm};
 
+use super::originals::{Original, Originals};
 use super::{Actuator, ActuatorError};
 
-/// `pwmN_enable` value for software manual control.
-const MANUAL_ENABLE: u8 = 1;
+/// `pwmN_enable` value for software control.
+const MANUAL: u8 = 1;
 
-/// Actuator that writes `/sys/class/hwmon/hwmonX/pwmN`.
+/// Drives PWM channels through sysfs.
 ///
-/// The original `pwmN_enable` value of every owned channel is mirrored to a
-/// JSON file (`originals_path`) so that a supervisor or a fresh process can
-/// restore the motherboard's automatic control after an unclean exit.
+/// A channel is owned from the moment its original state is safely on disk
+/// until that state is confirmed restored, across restarts of the daemon.
 pub struct RealHwmonActuator {
-    /// Path of the JSON file mirroring original `pwmN_enable` values.
-    originals_path: PathBuf,
-    /// Owned channels mapped to the `pwmN_enable` value to restore on release.
-    owned: Mutex<HashMap<PwmChannel, u8>>,
-}
-
-/// One persisted `(channel, original enable value)` record.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct OriginalEntry {
-    /// hwmon directory of the channel.
-    hwmon_path: PathBuf,
-    /// PWM index of the channel.
-    index: u8,
-    /// The `pwmN_enable` value to restore.
-    original_enable: u8,
+    /// Owned channels and what to restore. The lock is held across hardware
+    /// writes, so writes from different threads cannot interleave.
+    originals: Mutex<Originals>,
 }
 
 impl RealHwmonActuator {
-    /// Construct the actuator, loading any persisted originals for crash
-    /// recovery.
-    ///
-    /// If `originals_path` already exists (a previous run crashed), its
-    /// contents are loaded into the owned set so that [`Actuator::release_all`]
-    /// can restore them even though [`Actuator::take_control`] was never called
-    /// this session.
+    /// Construct the actuator, taking over any channels a killed predecessor
+    /// left behind in the record at `originals_path`.
     ///
     /// # Errors
     ///
-    /// Currently infallible, but returns [`Result`] so future path validation
-    /// can be added without a breaking change.
+    /// Returns [`ActuatorError::Record`] if such a record exists but is
+    /// unusable.
     pub fn new(originals_path: impl Into<PathBuf>) -> Result<Self, ActuatorError> {
-        let originals_path = originals_path.into();
-        let mut owned = HashMap::new();
-        for entry in load_originals(&originals_path) {
-            owned.insert(
-                PwmChannel::new(entry.hwmon_path, entry.index),
-                entry.original_enable,
-            );
-        }
+        let originals = Originals::load(originals_path.into()).map_err(ActuatorError::Record)?;
         Ok(Self {
-            originals_path,
-            owned: Mutex::new(owned),
+            originals: Mutex::new(originals),
         })
     }
 
-    /// Lock the owned-channel map, recovering from a poisoned mutex.
-    fn lock_owned(&self) -> MutexGuard<'_, HashMap<PwmChannel, u8>> {
-        self.owned.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Remove a channel from the owned set and re-persist (best-effort).
-    fn forget(&self, channel: &PwmChannel) {
-        let mut owned = self.lock_owned();
-        owned.remove(channel);
-        let _ = write_originals(&self.originals_path, &owned);
+    /// Lock the owned channels. The map is valid even if a holder panicked.
+    fn lock(&self) -> MutexGuard<'_, Originals> {
+        self.originals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Actuator for RealHwmonActuator {
-    fn take_control(&self, channel: &PwmChannel) -> Result<(), ActuatorError> {
-        let original = read_enable(channel)?;
-
-        // Persist BEFORE touching hardware: if the process dies between the
-        // persist and the write, a supervisor can still restore the channel.
-        {
-            let mut owned = self.lock_owned();
-            owned.insert(channel.clone(), original);
-            write_originals(&self.originals_path, &owned).map_err(|source| ActuatorError::Io {
-                channel: channel.clone(),
-                source,
-            })?;
+    fn take_control(&self, channel: &PwmChannel) -> Result<DutyCycle, ActuatorError> {
+        let mut originals = self.lock();
+        let duty = attr::read(&channel.pwm_path())?;
+        // A channel still owned from before a crash is in manual mode now;
+        // recording that would lose what the firmware was doing.
+        if originals.get(channel).is_none() {
+            let enable = attr::read(&channel.enable_path())?;
+            originals
+                .insert(channel, Original { enable, duty })
+                .map_err(ActuatorError::Record)?;
         }
-
-        if let Err(source) = write_value(&channel.enable_path(), MANUAL_ENABLE) {
-            self.forget(channel);
-            return Err(ActuatorError::Io {
+        attr::write(&channel.enable_path(), MANUAL)?;
+        let enable: u8 = attr::read(&channel.enable_path())?;
+        if enable == MANUAL {
+            Ok(DutyCycle(duty))
+        } else {
+            Err(ActuatorError::ControlRefused {
                 channel: channel.clone(),
-                source,
-            });
+                enable,
+            })
         }
-
-        // Verify the chip accepted manual control; some fan headers revert.
-        if let Ok(readback) = read_enable(channel)
-            && readback != MANUAL_ENABLE
-        {
-            self.forget(channel);
-            return Err(ActuatorError::TakeControlFailed {
-                channel: channel.clone(),
-                current: readback,
-            });
-        }
-
-        Ok(())
     }
 
     fn set_duty(&self, channel: &PwmChannel, duty: DutyCycle) -> Result<(), ActuatorError> {
-        if !self.lock_owned().contains_key(channel) {
+        let originals = self.lock();
+        if originals.get(channel).is_none() {
             return Err(ActuatorError::NotOwned {
                 channel: channel.clone(),
             });
         }
-        write_value(&channel.pwm_path(), duty.0).map_err(|source| ActuatorError::Io {
-            channel: channel.clone(),
-            source,
-        })
+        Ok(attr::write(&channel.pwm_path(), duty.0)?)
     }
 
     fn release(&self, channel: &PwmChannel) -> Result<(), ActuatorError> {
-        let original = {
-            let mut owned = self.lock_owned();
-            match owned.remove(channel) {
-                Some(original) => {
-                    let _ = write_originals(&self.originals_path, &owned);
-                    original
-                }
-                // Idempotent: nothing to restore for an unowned channel.
-                None => return Ok(()),
-            }
+        let mut originals = self.lock();
+        let Some(original) = originals.get(channel) else {
+            return Ok(());
         };
-        write_value(&channel.enable_path(), original).map_err(|source| {
-            ActuatorError::ReleaseFailed {
-                channel: channel.clone(),
-                source,
-            }
-        })
+        restore(channel, original)?;
+        // Only now is it safe to forget how the firmware had it.
+        originals.remove(channel).map_err(ActuatorError::Record)
     }
 
-    fn release_all(&self) {
-        let mut owned = self.lock_owned();
-        for (channel, &original) in owned.iter() {
-            if let Err(err) = write_value(&channel.enable_path(), original) {
-                tracing::error!(
-                    channel = %channel,
-                    error = %err,
-                    "failed to restore pwm enable during release_all",
-                );
-            }
-        }
-        owned.clear();
-        drop(owned);
-
-        match fs::remove_file(&self.originals_path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => tracing::warn!(
-                error = %err,
-                path = %self.originals_path.display(),
-                "failed to remove pwm-originals file",
-            ),
-        }
-    }
-
-    fn tach(&self, channel: &PwmChannel) -> Result<Option<Rpm>, ActuatorError> {
-        match fs::read_to_string(channel.tach_path()) {
-            Ok(content) => Ok(content.trim().parse::<u32>().ok().map(Rpm)),
-            // A missing or unreadable tach is normal (e.g. fan splitters).
-            Err(_) => Ok(None),
-        }
+    fn tach(&self, channel: &PwmChannel) -> Option<Rpm> {
+        attr::read(&channel.tach_path()).ok().map(Rpm)
     }
 
     fn owned_channels(&self) -> Vec<PwmChannel> {
-        self.lock_owned().keys().cloned().collect()
+        self.lock().channels()
     }
 }
 
-/// Read and parse a channel's `pwmN_enable` value.
-fn read_enable(channel: &PwmChannel) -> Result<u8, ActuatorError> {
-    let content =
-        fs::read_to_string(channel.enable_path()).map_err(|source| ActuatorError::Io {
+/// Put a channel back as it was and confirm the chip agrees.
+fn restore(channel: &PwmChannel, original: Original) -> Result<(), ActuatorError> {
+    if original.enable == MANUAL {
+        attr::write(&channel.pwm_path(), original.duty)?;
+    }
+    attr::write(&channel.enable_path(), original.enable)?;
+    let enable: u8 = attr::read(&channel.enable_path())?;
+    if enable == original.enable {
+        Ok(())
+    } else {
+        Err(ActuatorError::NotRestored {
             channel: channel.clone(),
-            source,
-        })?;
-    content.trim().parse().map_err(|_| ActuatorError::Io {
-        channel: channel.clone(),
-        source: io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unparseable pwm enable value: {:?}", content.trim()),
-        ),
-    })
-}
-
-/// Write a `u8` value to a sysfs file, terminated with a newline.
-fn write_value(path: &Path, value: u8) -> io::Result<()> {
-    fs::write(path, format!("{value}\n"))
-}
-
-/// Atomically persist the owned-channel map to `path`.
-fn write_originals(path: &Path, owned: &HashMap<PwmChannel, u8>) -> io::Result<()> {
-    let entries: Vec<OriginalEntry> = owned
-        .iter()
-        .map(|(channel, &original_enable)| OriginalEntry {
-            hwmon_path: channel.hwmon_path.clone(),
-            index: channel.index,
-            original_enable,
+            expected: original.enable,
+            enable,
         })
-        .collect();
-    let json = serde_json::to_vec_pretty(&entries)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
     }
-    // Write to a sibling temp file then rename, so a crash mid-write cannot
-    // corrupt the file a supervisor relies on.
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, &json)?;
-    fs::rename(&tmp, path)
 }
 
-/// Load persisted originals, tolerating an absent or corrupt file.
-fn load_originals(path: &Path) -> Vec<OriginalEntry> {
-    let Ok(bytes) = fs::read(path) else {
-        return Vec::new();
-    };
-    match serde_json::from_slice(&bytes) {
-        Ok(entries) => entries,
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                path = %path.display(),
-                "ignoring corrupt pwm-originals file",
-            );
-            Vec::new()
-        }
+impl From<HwmonError> for ActuatorError {
+    fn from(error: HwmonError) -> Self {
+        Self::Hwmon(error)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testkit::FakeSysfs;
+    use crate::testkit::{FakeChip, FakeSysfs};
 
-    /// Build a fake tree with one `nct6798` chip and return `(dir, channel)`.
-    fn one_channel() -> (tempfile::TempDir, PwmChannel) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut tree = FakeSysfs::create(dir.path()).expect("tree");
-        let chip = tree.add_chip("nct6798").expect("chip");
-        chip.add_pwm(1, 128, 5).expect("pwm");
-        chip.add_fan(1, 1_200).expect("fan");
-        let channel = PwmChannel::new(chip.dir(), 1);
-        (dir, channel)
+    /// One nct6798 channel at duty 128 under firmware control, and the path
+    /// for its record.
+    struct Bench {
+        dir: tempfile::TempDir,
+        chip: FakeChip,
+        channel: PwmChannel,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut tree = FakeSysfs::create(dir.path()).expect("tree");
+            let chip = tree.add_chip("nct6798").expect("chip");
+            chip.add_pwm(1, 128, 5).expect("pwm");
+            chip.add_fan(1, 1_200).expect("fan");
+            let channel = PwmChannel::new(chip.dir(), 1);
+            Self { dir, chip, channel }
+        }
+
+        /// A daemon process's view of the hardware.
+        fn actuator(&self) -> RealHwmonActuator {
+            RealHwmonActuator::new(self.record()).expect("actuator")
+        }
+
+        fn record(&self) -> PathBuf {
+            self.dir.path().join("run/originals.json")
+        }
+
+        /// `(pwm1_enable, pwm1)` as the chip has them.
+        fn hardware(&self) -> (u8, u8) {
+            let read = |file| attr::read(&self.chip.dir().join(file)).expect("read");
+            (read("pwm1_enable"), read("pwm1"))
+        }
     }
 
     #[test]
-    fn take_control_records_and_switches_to_manual() {
-        let (dir, channel) = one_channel();
-        let originals = dir.path().join("run/originals.json");
-        let actuator = RealHwmonActuator::new(&originals).expect("actuator");
-
-        actuator.take_control(&channel).expect("take control");
-        assert_eq!(
-            fs::read_to_string(channel.enable_path())
-                .expect("read")
-                .trim(),
-            "1",
-        );
-        assert!(originals.exists());
-        assert_eq!(actuator.owned_channels(), vec![channel]);
-    }
-
-    #[test]
-    fn set_duty_writes_pwm_value() {
-        let (dir, channel) = one_channel();
-        let actuator = RealHwmonActuator::new(dir.path().join("o.json")).expect("actuator");
-        actuator.take_control(&channel).expect("take control");
+    fn control_is_taken_at_the_current_duty_and_handed_back() {
+        let bench = Bench::new();
+        let actuator = bench.actuator();
+        let duty = actuator.take_control(&bench.channel).expect("take");
+        assert_eq!(duty, DutyCycle(128));
+        assert_eq!(bench.hardware(), (1, 128));
+        assert!(bench.record().exists());
 
         actuator
-            .set_duty(&channel, DutyCycle(200))
-            .expect("set duty");
+            .set_duty(&bench.channel, DutyCycle(200))
+            .expect("set");
+        assert_eq!(bench.hardware(), (1, 200));
+
+        actuator.release(&bench.channel).expect("release");
+        assert_eq!(bench.hardware().0, 5);
+        assert!(!bench.record().exists());
+        assert!(actuator.owned_channels().is_empty());
+    }
+
+    #[test]
+    fn a_restart_after_a_kill_still_restores_the_firmware_mode() {
+        let bench = Bench::new();
+        let killed = bench.actuator();
+        killed.take_control(&bench.channel).expect("take");
+        drop(killed);
+        assert_eq!(bench.hardware().0, 1);
+
+        let restarted = bench.actuator();
         assert_eq!(
-            fs::read_to_string(channel.pwm_path()).expect("read").trim(),
-            "200",
+            restarted.owned_channels(),
+            std::slice::from_ref(&bench.channel)
+        );
+        restarted.take_control(&bench.channel).expect("retake");
+        restarted.release(&bench.channel).expect("release");
+        assert_eq!(bench.hardware().0, 5);
+    }
+
+    #[test]
+    fn a_channel_that_was_already_manual_gets_its_duty_back() {
+        let bench = Bench::new();
+        bench.chip.add_pwm(1, 90, 1).expect("pwm");
+        let actuator = bench.actuator();
+        actuator.take_control(&bench.channel).expect("take");
+        actuator
+            .set_duty(&bench.channel, DutyCycle(255))
+            .expect("set");
+        actuator.release(&bench.channel).expect("release");
+        assert_eq!(bench.hardware(), (1, 90));
+    }
+
+    #[test]
+    fn a_failed_restore_keeps_the_record() {
+        let bench = Bench::new();
+        let actuator = bench.actuator();
+        actuator.take_control(&bench.channel).expect("take");
+        std::fs::remove_file(bench.channel.enable_path()).expect("break the chip");
+        assert!(actuator.release(&bench.channel).is_err());
+        assert!(bench.record().exists());
+        assert_eq!(
+            actuator.owned_channels(),
+            std::slice::from_ref(&bench.channel)
         );
     }
 
     #[test]
-    fn set_duty_without_control_is_not_owned() {
-        let (dir, channel) = one_channel();
-        let actuator = RealHwmonActuator::new(dir.path().join("o.json")).expect("actuator");
+    fn a_channel_must_be_taken_before_it_is_driven() {
+        let bench = Bench::new();
+        let actuator = bench.actuator();
         assert!(matches!(
-            actuator.set_duty(&channel, DutyCycle(100)),
+            actuator.set_duty(&bench.channel, DutyCycle(100)),
             Err(ActuatorError::NotOwned { .. }),
         ));
+        assert_eq!(bench.hardware(), (5, 128));
+        actuator
+            .release(&bench.channel)
+            .expect("nothing to release");
     }
 
     #[test]
-    fn release_restores_original_enable() {
-        let (dir, channel) = one_channel();
-        let originals = dir.path().join("o.json");
-        let actuator = RealHwmonActuator::new(&originals).expect("actuator");
-
-        actuator.take_control(&channel).expect("take control");
-        actuator.release(&channel).expect("release");
-        assert_eq!(
-            fs::read_to_string(channel.enable_path())
-                .expect("read")
-                .trim(),
-            "5",
-        );
+    fn a_missing_channel_is_an_error_and_is_not_recorded() {
+        let bench = Bench::new();
+        let actuator = bench.actuator();
+        let absent = PwmChannel::new(bench.chip.dir(), 7);
+        assert!(actuator.take_control(&absent).is_err());
         assert!(actuator.owned_channels().is_empty());
     }
 
     #[test]
-    fn release_all_restores_and_removes_originals() {
-        let (dir, channel) = one_channel();
-        let originals = dir.path().join("o.json");
-        let actuator = RealHwmonActuator::new(&originals).expect("actuator");
-
-        actuator.take_control(&channel).expect("take control");
-        actuator.release_all();
-        assert_eq!(
-            fs::read_to_string(channel.enable_path())
-                .expect("read")
-                .trim(),
-            "5",
-        );
-        assert!(!originals.exists());
-    }
-
-    #[test]
-    fn crash_recovery_restores_from_persisted_originals() {
-        let (dir, channel) = one_channel();
-        let originals = dir.path().join("o.json");
-
-        // First "process": takes control, then "crashes" (drops without
-        // releasing) leaving the channel in manual mode and the file on disk.
-        {
-            let actuator = RealHwmonActuator::new(&originals).expect("actuator");
-            actuator.take_control(&channel).expect("take control");
-        }
-        assert_eq!(
-            fs::read_to_string(channel.enable_path())
-                .expect("read")
-                .trim(),
-            "1",
-        );
-
-        // Second "process": loads the persisted originals and restores.
-        let recovered = RealHwmonActuator::new(&originals).expect("actuator");
-        assert_eq!(recovered.owned_channels(), vec![channel.clone()]);
-        recovered.release_all();
-        assert_eq!(
-            fs::read_to_string(channel.enable_path())
-                .expect("read")
-                .trim(),
-            "5",
-        );
-    }
-
-    #[test]
-    fn release_of_unowned_channel_is_ok() {
-        let (dir, channel) = one_channel();
-        let actuator = RealHwmonActuator::new(dir.path().join("o.json")).expect("actuator");
-        actuator.release(&channel).expect("release is idempotent");
-    }
-
-    #[test]
-    fn tach_reads_fan_rpm() {
-        let (dir, channel) = one_channel();
-        let actuator = RealHwmonActuator::new(dir.path().join("o.json")).expect("actuator");
-        assert_eq!(actuator.tach(&channel).expect("tach"), Some(Rpm(1_200)));
-    }
-
-    #[test]
-    fn tach_of_missing_fan_is_none() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut tree = FakeSysfs::create(dir.path()).expect("tree");
-        let chip = tree.add_chip("nct6798").expect("chip");
-        chip.add_pwm(2, 0, 5).expect("pwm");
-        let channel = PwmChannel::new(chip.dir(), 2);
-        let actuator = RealHwmonActuator::new(dir.path().join("o.json")).expect("actuator");
-        assert_eq!(actuator.tach(&channel).expect("tach"), None);
-    }
-
-    #[test]
-    fn take_control_of_missing_channel_is_an_error() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let actuator = RealHwmonActuator::new(dir.path().join("o.json")).expect("actuator");
-        let channel = PwmChannel::new(dir.path().join("hwmon9"), 1);
-        assert!(matches!(
-            actuator.take_control(&channel),
-            Err(ActuatorError::Io { .. }),
-        ));
-    }
-
-    #[test]
-    fn corrupt_originals_file_is_ignored() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let originals = dir.path().join("o.json");
-        fs::write(&originals, "not json").expect("write");
-        let actuator = RealHwmonActuator::new(&originals).expect("actuator");
-        assert!(actuator.owned_channels().is_empty());
+    fn a_fan_without_a_tachometer_has_no_speed() {
+        let bench = Bench::new();
+        let actuator = bench.actuator();
+        assert_eq!(actuator.tach(&bench.channel), Some(Rpm(1_200)));
+        assert_eq!(actuator.tach(&PwmChannel::new(bench.chip.dir(), 2)), None);
     }
 }

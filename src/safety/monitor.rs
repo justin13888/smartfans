@@ -149,7 +149,7 @@ impl<A: Actuator + ?Sized + 'static, C: Clock> SafetyMonitor<A, C> {
                 // issuing its own duties, so the monitor must override them.
                 Some(Escalation::SafeHigh) => self.apply_safe_high(),
                 Some(Escalation::ReleaseAll) => {
-                    self.actuator.release_all();
+                    let _ = self.actuator.release_all();
                     self.shutdown.cancel();
                     break;
                 }

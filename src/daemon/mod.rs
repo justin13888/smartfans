@@ -217,7 +217,7 @@ pub async fn run(
                     attempt = consecutive_failures,
                     "control loop failed",
                 );
-                actuator.release_all();
+                let _ = actuator.release_all();
                 if consecutive_failures >= max_failures {
                     break Err(DaemonError::from(err));
                 }
@@ -240,8 +240,8 @@ pub async fn run(
     };
 
     sysnotify::stopping();
-    actuator.release_all();
-    outcome
+    let released = actuator.release_all();
+    outcome.and(released.map_err(DaemonError::from))
 }
 
 /// One run of the control loop, ending on shutdown, a safety escalation, or a

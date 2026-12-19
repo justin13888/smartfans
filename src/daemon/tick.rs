@@ -190,7 +190,7 @@ fn read_tachs(ctx: &LoopCtx) -> HashMap<GroupId, Option<Rpm>> {
             let tach = resolved
                 .tach
                 .as_ref()
-                .and_then(|channel| ctx.actuator.tach(channel).ok().flatten());
+                .and_then(|channel| ctx.actuator.tach(channel));
             (group.clone(), tach)
         })
         .collect()
