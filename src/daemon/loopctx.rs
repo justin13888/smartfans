@@ -52,6 +52,8 @@ pub struct LoopCtx {
     pub(crate) ring: RingBuffer,
     /// Optional telemetry CSV log.
     pub(crate) csv: Option<CsvWriter>,
+    /// Whether the last CSV write failed.
+    pub(crate) csv_failing: bool,
     /// Shared snapshot read by the IPC server.
     pub(crate) state: Arc<RwLock<DaemonState>>,
     /// Heartbeat sender to the safety monitor.
@@ -74,8 +76,8 @@ impl LoopCtx {
     ///
     /// # Errors
     ///
-    /// Returns [`DaemonError`] if channels cannot be resolved or acquired, or
-    /// the telemetry CSV cannot be opened.
+    /// Returns [`DaemonError`] if channels cannot be resolved or acquired. Some
+    /// may already be owned by then, so the caller must fail safe.
     pub fn build(
         config: Arc<Config>,
         hwmon_root: &Path,
@@ -100,10 +102,11 @@ impl LoopCtx {
         sensor.watch(&watched(&config));
         let capacity =
             RingBuffer::capacity_for_window(config.daemon.poll_interval_ms, HISTORY_WINDOW_SECS);
-        let csv = match &config.daemon.telemetry_csv_path {
-            Some(path) => Some(CsvWriter::open(path.clone(), CSV_ROTATION_BYTES)?),
-            None => None,
-        };
+        let csv = config.daemon.telemetry_csv_path.as_ref().and_then(|path| {
+            CsvWriter::open(path.clone(), CSV_ROTATION_BYTES)
+                .inspect_err(|error| tracing::warn!(%error, "telemetry is not being recorded"))
+                .ok()
+        });
 
         Ok(Self {
             controller: Controller::new(Arc::clone(&config)),
@@ -114,6 +117,7 @@ impl LoopCtx {
             resolved,
             ring: RingBuffer::new(capacity.max(1)),
             csv,
+            csv_failing: false,
             state,
             watchdog,
             safety_status,

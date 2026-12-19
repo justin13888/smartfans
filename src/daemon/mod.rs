@@ -56,10 +56,6 @@ pub enum DaemonError {
     #[error("actuator error: {0}")]
     Actuator(#[from] crate::actuator::ActuatorError),
 
-    /// A telemetry-subsystem error.
-    #[error("telemetry error: {0}")]
-    Telemetry(#[from] crate::telemetry::TelemetryError),
-
     /// An I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -87,10 +83,6 @@ pub enum ControlLoopError {
     /// Every actuator write attempted this tick failed.
     #[error("every actuator write failed this tick")]
     ActuatorFailure,
-
-    /// Writing the telemetry CSV failed.
-    #[error("telemetry write failed: {0}")]
-    Telemetry(#[from] crate::telemetry::TelemetryError),
 }
 
 /// Run the daemon: wire every subsystem together and supervise the control

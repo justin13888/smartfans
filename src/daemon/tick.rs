@@ -33,7 +33,7 @@ const HISTORY_FRAMES: usize = 300;
 /// # Errors
 ///
 /// Returns [`ControlLoopError`] if the sensors cannot be read, the safety
-/// monitor is gone, every actuator write fails, or the telemetry CSV write fails.
+/// monitor is gone, or every actuator write fails.
 pub async fn control_tick(ctx: &mut LoopCtx, now: Instant) -> Result<(), ControlLoopError> {
     let readings = ctx.sensor.read(now)?;
     update_miss_counts(&mut ctx.miss_counts, &ctx.config, &readings);
@@ -68,13 +68,26 @@ pub async fn control_tick(ctx: &mut LoopCtx, now: Instant) -> Result<(), Control
 
     let frame = build_frame(&readings, &commands, &tachs);
     ctx.ring.push(frame.clone());
-    if let Some(csv) = ctx.csv.as_mut() {
-        csv.write(&frame)?;
-    }
+    log_frame(ctx, &frame);
 
     let snapshot = build_daemon_state(ctx, &readings, &commands, &tachs, now);
     *ctx.state.write().await = snapshot;
     Ok(())
+}
+
+/// Append a frame to the telemetry CSV. A full disk must not cost us the fans,
+/// so a failure is only logged, once, until writing works again.
+fn log_frame(ctx: &mut LoopCtx, frame: &TelemetryFrame) {
+    let Some(csv) = ctx.csv.as_mut() else { return };
+    match csv.write(frame) {
+        Ok(()) => ctx.csv_failing = false,
+        Err(error) => {
+            if !ctx.csv_failing {
+                tracing::warn!(%error, "telemetry is not being recorded");
+            }
+            ctx.csv_failing = true;
+        }
+    }
 }
 
 /// If a characterization job is active, advance it and apply its per-group

@@ -52,6 +52,14 @@ struct Rig {
 impl Rig {
     /// Start the daemon at 50 °C and wait until it drives the fan.
     fn start() -> Self {
+        let rig = Self::start_with(CONFIG, |_| ());
+        rig.wait_for("control to start", |enable, _| enable == 1);
+        rig
+    }
+
+    /// Start the daemon with a given configuration on hardware altered by
+    /// `prepare`, without waiting for anything.
+    fn start_with(config: &str, prepare: impl FnOnce(&FakeChip)) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut tree = FakeSysfs::create(dir.path().join("hwmon")).expect("tree");
         let cpu = tree.add_chip("k10temp").expect("chip");
@@ -59,16 +67,26 @@ impl Rig {
         let board = tree.add_chip("nct6798").expect("chip");
         board.add_pwm(1, 100, 5).expect("pwm");
         board.add_fan(1, 900).expect("fan");
-        fs::write(dir.path().join("config.toml"), CONFIG).expect("config");
+        fs::write(dir.path().join("config.toml"), config).expect("config");
+        prepare(&board);
         let daemon = spawn(dir.path());
-        let rig = Self {
+        Self {
             dir,
             cpu,
             board,
             daemon,
-        };
-        rig.wait_for("control to start", |enable, _| enable == 1);
-        rig
+        }
+    }
+
+    /// Kill the daemon outright, as the OOM killer would.
+    fn kill(&mut self) {
+        self.daemon.kill().expect("kill");
+        self.daemon.wait().expect("reap");
+    }
+
+    /// Start another daemon on the same hardware.
+    fn restart(&mut self) {
+        self.daemon = spawn(self.dir.path());
     }
 
     /// `(pwm1_enable, pwm1)`, or zeros where unreadable mid-write.
@@ -154,6 +172,57 @@ fn a_clean_stop_hands_the_fans_back_to_the_firmware() {
     assert!(rig.wait_for_exit().success());
     assert_eq!(rig.fan().0, 5);
     assert!(!rig.record().exists());
+}
+
+#[test]
+fn a_kill_and_restart_still_ends_with_the_firmware_in_control() {
+    let mut rig = Rig::start();
+    rig.kill();
+    rig.board.add_pwm(1, 61, 1).expect("a recognisable duty");
+    rig.restart();
+    // Control resumes from full speed, not from wherever the fan was left.
+    rig.wait_for("control to resume", |enable, duty| {
+        enable == 1 && (150..=200).contains(&duty)
+    });
+    rig.signal("TERM");
+    assert!(rig.wait_for_exit().success());
+    assert_eq!(rig.fan().0, 5);
+}
+
+#[test]
+fn a_restart_that_cannot_start_leaves_full_speed() {
+    let mut rig = Rig::start();
+    rig.kill();
+    fs::write(rig.dir.path().join("config.toml"), "broken").expect("break the config");
+    rig.restart();
+    assert!(!rig.wait_for_exit().success());
+    assert_eq!(rig.fan(), (1, 255));
+}
+
+#[test]
+fn failing_halfway_through_start_up_leaves_full_speed() {
+    let config = CONFIG.replace(
+        r#"pwm = 1 }]"#,
+        r#"pwm = 1 }, { hwmon = "nct6798", pwm = 2 }]"#,
+    );
+    let mut rig = Rig::start_with(&config, |board| {
+        board.add_pwm(2, 100, 5).expect("pwm");
+        board.write_raw("pwm2_enable", "?").expect("break pwm2");
+    });
+    assert!(!rig.wait_for_exit().success());
+    assert_eq!(rig.fan(), (1, 255));
+}
+
+#[test]
+fn a_full_disk_does_not_cost_fan_control() {
+    let config = CONFIG.replace("[daemon]", "[daemon]\ntelemetry_csv_path = \"/dev/full\"");
+    let rig = Rig::start_with(&config, |_| ());
+    rig.wait_for("control to start", |enable, _| enable == 1);
+    thread::sleep(Duration::from_secs(1));
+    rig.cpu.add_temp(1, Some("Tctl"), 84_000).expect("warm up");
+    rig.wait_for("the fan to follow", |enable, duty| {
+        enable == 1 && duty > 150 && duty <= 200
+    });
 }
 
 #[test]

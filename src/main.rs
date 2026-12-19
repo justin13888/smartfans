@@ -74,28 +74,38 @@ async fn main() -> eyre::Result<()> {
     let _lock = daemon::singleton::acquire(&args.run_dir.join("lock"))
         .wrap_err("acquiring the smartfansd singleton lock")?;
 
+    let actuator = RealHwmonActuator::new(args.run_dir.join("pwm_originals.json"))
+        .wrap_err("initialising the hwmon actuator")?;
+    let actuator: Arc<dyn Actuator> = Arc::new(actuator);
+    install_panic_hook(Arc::clone(&actuator));
+    if !actuator.owned_channels().is_empty() {
+        tracing::warn!("the previous run did not stop cleanly; fans at full speed until ready");
+        actuator.full_speed();
+    }
+
+    let outcome = serve(args, Arc::clone(&actuator)).await;
+    if outcome.is_err() {
+        actuator.latch_full_speed();
+    }
+    outcome
+}
+
+/// Load the configuration, wait for the hardware and run until told to stop.
+///
+/// On an error, some channels may already have been taken from the firmware.
+async fn serve(args: Args, actuator: Arc<dyn Actuator>) -> eyre::Result<()> {
     let config_toml = std::fs::read_to_string(&args.config)
         .wrap_err_with(|| format!("reading {}", args.config.display()))?;
     let mut config = config::parse(&config_toml)
         .wrap_err_with(|| format!("parsing {}", args.config.display()))?;
-    if let Some(socket) = args.socket.clone() {
+    if let Some(socket) = args.socket {
         config.daemon.ipc_socket_path = socket;
     }
 
-    let sensor = RealHwmonSource::new(&args.hwmon_root);
-    let actuator = RealHwmonActuator::new(args.run_dir.join("pwm_originals.json"))
-        .wrap_err("initialising the hwmon actuator")?;
-    let sensor: Arc<dyn SensorSource> = Arc::new(sensor);
-    let actuator: Arc<dyn Actuator> = Arc::new(actuator);
-
+    let sensor: Arc<dyn SensorSource> = Arc::new(RealHwmonSource::new(&args.hwmon_root));
     daemon::wait_for_hardware(&config, &args.hwmon_root, sensor.as_ref())
         .await
         .wrap_err("looking for the configured hardware")?;
-
-    install_panic_hook(Arc::clone(&actuator));
-
-    let state = Arc::new(RwLock::new(DaemonState::default()));
-    let shutdown = CancellationToken::new();
 
     tracing::info!(
         config = %args.config.display(),
@@ -109,11 +119,11 @@ async fn main() -> eyre::Result<()> {
         args.hwmon_root,
         sensor,
         actuator,
-        state,
-        shutdown,
+        Arc::new(RwLock::new(DaemonState::default())),
+        CancellationToken::new(),
     )
     .await
-    .wrap_err("the daemon control loop failed")?;
+    .wrap_err("the daemon failed")?;
 
     tracing::info!("smartfansd stopped");
     Ok(())
