@@ -16,6 +16,7 @@ local linters = new Mapping<String, Step> {
     ["typos"] { check = "typos --force-exclude {{files}}" }
     ["actionlint"] = Builtins.actionlint
     ["shellcheck"] = Builtins.shellcheck
+    ["zizmor"] = Builtins.zizmor
 }
 
 hooks {
