@@ -123,7 +123,10 @@ impl FakeChip {
     ///
     /// Returns an I/O error if the file cannot be written.
     pub fn write_raw(&self, file: &str, contents: &str) -> io::Result<&Self> {
-        fs::write(self.dir.join(file), format!("{contents}\n"))?;
+        // sysfs never shows a reader half a value, so replace the file whole.
+        let partial = self.dir.join(format!(".{file}"));
+        fs::write(&partial, format!("{contents}\n"))?;
+        fs::rename(partial, self.dir.join(file))?;
         Ok(self)
     }
 
@@ -154,15 +157,9 @@ impl FakeChip {
     ///
     /// Returns an error if a file cannot be written.
     pub fn add_temp(&self, index: u8, label: Option<&str>, millidegrees: i64) -> io::Result<&Self> {
-        fs::write(
-            self.dir.join(format!("temp{index}_input")),
-            format!("{millidegrees}\n"),
-        )?;
+        self.write_raw(&format!("temp{index}_input"), &millidegrees.to_string())?;
         if let Some(label) = label {
-            fs::write(
-                self.dir.join(format!("temp{index}_label")),
-                format!("{label}\n"),
-            )?;
+            self.write_raw(&format!("temp{index}_label"), label)?;
         }
         Ok(self)
     }
@@ -173,11 +170,8 @@ impl FakeChip {
     ///
     /// Returns an error if a file cannot be written.
     pub fn add_pwm(&self, index: u8, duty: u8, enable: u8) -> io::Result<&Self> {
-        fs::write(self.dir.join(format!("pwm{index}")), format!("{duty}\n"))?;
-        fs::write(
-            self.dir.join(format!("pwm{index}_enable")),
-            format!("{enable}\n"),
-        )?;
+        self.write_raw(&format!("pwm{index}"), &duty.to_string())?;
+        self.write_raw(&format!("pwm{index}_enable"), &enable.to_string())?;
         Ok(self)
     }
 
@@ -187,10 +181,7 @@ impl FakeChip {
     ///
     /// Returns an error if the file cannot be written.
     pub fn add_fan(&self, index: u8, rpm: u32) -> io::Result<&Self> {
-        fs::write(
-            self.dir.join(format!("fan{index}_input")),
-            format!("{rpm}\n"),
-        )?;
+        self.write_raw(&format!("fan{index}_input"), &rpm.to_string())?;
         Ok(self)
     }
 

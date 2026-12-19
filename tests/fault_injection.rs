@@ -53,10 +53,7 @@ impl Rig {
     /// Start the daemon at 50 °C and wait until it drives the fan.
     fn start() -> Self {
         let rig = Self::start_with(CONFIG, |_| ());
-        rig.wait_for("control to start", |enable, _| enable == 1);
-        while !rig.dir.path().join("sock").exists() {
-            thread::sleep(Duration::from_millis(10));
-        }
+        rig.wait_for_control();
         rig
     }
 
@@ -114,6 +111,20 @@ impl Rig {
             );
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Wait for the first control tick, after which start-up is over.
+    fn wait_for_control(&self) {
+        let deadline = Instant::now() + PATIENCE;
+        while !self.status().contains("k10temp:Tctl") {
+            assert!(Instant::now() < deadline, "the daemon never started");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// What `smartfansctl status` prints.
+    fn status(&self) -> String {
+        status(self.dir.path())
     }
 
     fn wait_for_full_speed(&self) {
@@ -176,6 +187,17 @@ fn spawn(dir: &Path) -> Child {
         .arg(dir.join("sock"))
         .spawn()
         .expect("spawn smartfansd")
+}
+
+/// What `smartfansctl status` prints for the daemon in a directory.
+fn status(dir: &Path) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_smartfansctl"))
+        .arg("--socket")
+        .arg(dir.join("sock"))
+        .arg("status")
+        .output()
+        .expect("run smartfansctl");
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 /// The daemon's command line for a rig's directory.
@@ -243,7 +265,7 @@ fn failing_halfway_through_start_up_leaves_full_speed() {
 fn a_full_disk_does_not_cost_fan_control() {
     let config = CONFIG.replace("[daemon]", "[daemon]\ntelemetry_csv_path = \"/dev/full\"");
     let rig = Rig::start_with(&config, |_| ());
-    rig.wait_for("control to start", |enable, _| enable == 1);
+    rig.wait_for_control();
     thread::sleep(Duration::from_secs(1));
     rig.cpu.add_temp(1, Some("Tctl"), 84_000).expect("warm up");
     rig.wait_for("the fan to follow", |enable, duty| {
@@ -413,19 +435,14 @@ fn observe_mode_never_writes_to_the_hardware() {
         .arg(dir.path().join("sock"))
         .spawn()
         .expect("spawn smartfansd");
-    let status = || {
-        let output = Command::new(env!("CARGO_BIN_EXE_smartfansctl"))
-            .arg("--socket")
-            .arg(dir.path().join("sock"))
-            .arg("status")
-            .output()
-            .expect("run smartfansctl");
-        String::from_utf8_lossy(&output.stdout).into_owned()
-    };
     let wait_for_status = |wanted: &str| {
         let deadline = Instant::now() + PATIENCE;
-        while !status().contains(wanted) {
-            assert!(Instant::now() < deadline, "no {wanted:?} in {}", status());
+        while !status(dir.path()).contains(wanted) {
+            assert!(
+                Instant::now() < deadline,
+                "no {wanted:?} in {}",
+                status(dir.path())
+            );
             thread::sleep(Duration::from_millis(50));
         }
     };
