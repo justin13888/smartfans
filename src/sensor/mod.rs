@@ -55,6 +55,17 @@ pub enum SensorError {
         value: f32,
     },
 
+    /// The value has not changed for longer than the sensor's `stuck_after`.
+    #[error("sensor {id:?} has read exactly {value}°C for {secs}s; treating it as stuck")]
+    Stuck {
+        /// Identifier of the stuck sensor.
+        id: SensorId,
+        /// The frozen value.
+        value: f32,
+        /// How long it has been frozen, seconds.
+        secs: u64,
+    },
+
     /// The driver reports the sensor itself as broken.
     #[error("sensor {id:?} reports a hardware fault")]
     Faulty {
@@ -99,6 +110,9 @@ pub struct SensorSpec {
     /// Minimum time between hardware reads; `None` picks a default for the
     /// kind of chip.
     pub poll_interval: Option<Duration>,
+    /// Treat the sensor as failed once its value has not changed for this
+    /// long; `None` trusts a constant value forever.
+    pub stuck_after: Option<Duration>,
 }
 
 impl SensorSpec {
@@ -108,6 +122,7 @@ impl SensorSpec {
         Self {
             id: SensorId::from(id),
             poll_interval: Some(Duration::ZERO),
+            stuck_after: None,
         }
     }
 }

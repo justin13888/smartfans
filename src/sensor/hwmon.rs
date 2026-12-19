@@ -43,6 +43,8 @@ struct Watched {
     found: Option<SensorDescriptor>,
     /// The last good reading and when it was taken.
     latest: Option<(Instant, SensorReading)>,
+    /// The value last seen, and since when it has been the same.
+    unchanged: Option<(Celsius, Instant)>,
 }
 
 impl RealHwmonSource {
@@ -71,6 +73,7 @@ impl SensorSource for RealHwmonSource {
                     spec: spec.clone(),
                     found: None,
                     latest: None,
+                    unchanged: None,
                 })
                 .collect(),
             last_scan: None,
@@ -114,7 +117,7 @@ impl Watched {
         {
             return Some(reading.clone());
         }
-        match sample(found) {
+        match sample(found).and_then(|value| self.reject_if_stuck(value, now)) {
             Ok(value) => {
                 let reading = SensorReading {
                     id: self.spec.id.clone(),
@@ -131,6 +134,26 @@ impl Watched {
                 self.latest = None;
                 None
             }
+        }
+    }
+}
+
+impl Watched {
+    /// Fail a value that has been frozen for longer than the sensor allows.
+    fn reject_if_stuck(&mut self, value: Celsius, now: Instant) -> Result<Celsius, SensorError> {
+        let since = match self.unchanged {
+            Some((previous, since)) if previous == value => since,
+            _ => now,
+        };
+        self.unchanged = Some((value, since));
+        let frozen = now.saturating_duration_since(since);
+        match self.spec.stuck_after {
+            Some(limit) if frozen >= limit => Err(SensorError::Stuck {
+                id: self.spec.id.clone(),
+                value: value.0,
+                secs: frozen.as_secs(),
+            }),
+            _ => Ok(value),
         }
     }
 }
@@ -282,6 +305,23 @@ mod tests {
         chip.add_temp(1, None, 80_000).expect("temp");
         assert_eq!(value(&source, start + Duration::from_secs(59)), Some(72.5));
         assert_eq!(value(&source, start + Duration::from_secs(60)), Some(80.0));
+    }
+
+    #[test]
+    fn a_frozen_sensor_fails_until_it_moves_again() {
+        let mut spec = SensorSpec::every_tick(TCTL);
+        spec.stuck_after = Some(Duration::from_secs(30));
+        let (_dir, chip, source) = cpu(&[spec]);
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+
+        assert_eq!(value(&source, at(0)), Some(72.5));
+        assert_eq!(value(&source, at(29)), Some(72.5));
+        assert_eq!(value(&source, at(30)), None);
+        assert_eq!(value(&source, at(40)), None);
+
+        chip.add_temp(1, None, 72_600).expect("temp");
+        assert_eq!(value(&source, at(50)), Some(72.6));
     }
 
     #[test]

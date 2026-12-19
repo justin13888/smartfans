@@ -44,6 +44,13 @@ pub enum ConfigError {
         id: String,
     },
 
+    /// A sensor's `stuck_after_secs` is zero.
+    #[error("sensor '{alias}': stuck_after_secs must be > 0 (omit it to disable the check)")]
+    InvalidStuckAfter {
+        /// The sensor's alias.
+        alias: String,
+    },
+
     /// A rule references a sensor alias that is not defined.
     #[error("rule references sensor alias '{alias}' not defined in [sensors]")]
     UndefinedSensorInRule {

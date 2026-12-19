@@ -26,7 +26,7 @@ use super::{
 pub(super) fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
     let daemon = validate_daemon(&raw)?;
     let fan_groups = validate_fan_groups(&raw)?;
-    let sensors = sensors(&raw);
+    let sensors = validate_sensors(&raw)?;
     let rules = validate_rules(&raw, &fan_groups, &sensors)?;
     check_all_groups_referenced(&fan_groups, &rules)?;
 
@@ -38,19 +38,27 @@ pub(super) fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
     })
 }
 
-/// Convert the `[sensors]` table.
-fn sensors(raw: &RawConfig) -> IndexMap<String, SensorSpec> {
+/// Validate and convert the `[sensors]` table.
+fn validate_sensors(raw: &RawConfig) -> Result<IndexMap<String, SensorSpec>, ConfigError> {
     raw.sensors
         .iter()
         .map(|(alias, sensor)| {
             let detail = sensor.detail();
+            if detail.stuck_after_secs == Some(0) {
+                return Err(ConfigError::InvalidStuckAfter {
+                    alias: alias.clone(),
+                });
+            }
             let spec = SensorSpec {
                 id: SensorId::from(detail.id),
                 poll_interval: detail
                     .poll_secs
                     .map(|secs| Duration::from_secs(secs.into())),
+                stuck_after: detail
+                    .stuck_after_secs
+                    .map(|secs| Duration::from_secs(secs.into())),
             };
-            (alias.clone(), spec)
+            Ok((alias.clone(), spec))
         })
         .collect()
 }
