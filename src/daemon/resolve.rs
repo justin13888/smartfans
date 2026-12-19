@@ -9,8 +9,9 @@ use std::path::Path;
 
 use indexmap::IndexMap;
 
+use crate::actuator::Actuator;
 use crate::config::{Config, ConfigError};
-use crate::hwmon::Catalogue;
+use crate::hwmon::{Catalogue, HwmonError};
 use crate::safety::SafetyConfig;
 use crate::sensor::{self, SensorDescriptor};
 use crate::types::{Celsius, GroupId, PwmChannel, SensorId};
@@ -47,6 +48,27 @@ impl ResolvedChannels {
     }
 }
 
+/// What to do about a chip that is not there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Absent {
+    /// Fail: a fan that should be cooled would not be.
+    Reject,
+    /// Leave its channels out, when only observing.
+    Skip,
+}
+
+impl Absent {
+    /// The right choice for an actuator.
+    #[must_use]
+    pub fn for_actuator(actuator: &dyn Actuator) -> Self {
+        if actuator.observes_only() {
+            Self::Skip
+        } else {
+            Self::Reject
+        }
+    }
+}
+
 /// Resolve every fan group's name-based channels into hwmon paths.
 ///
 /// # Errors
@@ -57,16 +79,23 @@ impl ResolvedChannels {
 pub fn resolve_channels(
     config: &Config,
     hwmon_root: &Path,
+    absent: Absent,
 ) -> Result<ResolvedChannels, DaemonError> {
     let catalogue = Catalogue::scan(hwmon_root)?;
-    let resolve_dir = |chip: &str| catalogue.find(chip).map(|chip| chip.dir.clone());
+    let resolve_dir = |chip: &str| match catalogue.find(chip) {
+        Err(HwmonError::ChipNotFound { .. }) if absent == Absent::Skip => Ok(None),
+        found => found.map(|chip| Some(chip.dir.clone())),
+    };
 
     let mut claimed = HashSet::new();
     let mut groups = IndexMap::new();
     for (id, group) in &config.fan_groups {
         let mut channels = Vec::with_capacity(group.channels.len());
         for spec in &group.channels {
-            let channel = PwmChannel::new(resolve_dir(&spec.hwmon_chip)?, spec.pwm_index);
+            let Some(dir) = resolve_dir(&spec.hwmon_chip)? else {
+                continue;
+            };
+            let channel = PwmChannel::new(dir, spec.pwm_index);
             // One chip can be named in several ways, which parsing cannot see.
             if !claimed.insert(channel.clone()) {
                 return Err(ConfigError::Duplicate(format!("channel {channel}")).into());
@@ -75,10 +104,9 @@ pub fn resolve_channels(
         }
         let tach = match &group.tach_channel {
             None => None,
-            Some(tach) => Some(PwmChannel::new(
-                resolve_dir(&tach.hwmon_chip)?,
-                tach.fan_index,
-            )),
+            Some(tach) => {
+                resolve_dir(&tach.hwmon_chip)?.map(|dir| PwmChannel::new(dir, tach.fan_index))
+            }
         };
         groups.insert(id.clone(), ResolvedGroup { channels, tach });
     }
@@ -119,7 +147,6 @@ pub fn safety_config_from(config: &Config, available: &[SensorDescriptor]) -> Sa
 mod tests {
     use super::*;
     use crate::config;
-    use crate::hwmon::HwmonError;
     use crate::sensor::{RealHwmonSource, SensorSource as _};
     use crate::testkit::FakeSysfs;
 
@@ -152,7 +179,7 @@ primary = "front"
         FakeSysfs::typical(dir.path()).expect("tree");
         let cfg = config::parse(CONFIG).expect("config");
 
-        let resolved = resolve_channels(&cfg, dir.path()).expect("resolve");
+        let resolved = resolve_channels(&cfg, dir.path(), Absent::Reject).expect("resolve");
         let front = &resolved.groups[&GroupId::from("front")];
         assert_eq!(front.channels.len(), 1);
         assert_eq!(front.channels[0].index, 1);
@@ -167,7 +194,7 @@ primary = "front"
         FakeSysfs::create(dir.path()).expect("empty tree");
         let cfg = config::parse(CONFIG).expect("config");
         assert!(matches!(
-            resolve_channels(&cfg, dir.path()),
+            resolve_channels(&cfg, dir.path(), Absent::Reject),
             Err(DaemonError::Hwmon(HwmonError::ChipNotFound { .. })),
         ));
     }

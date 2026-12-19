@@ -9,7 +9,7 @@ use crate::config::{Config, ConfigError};
 use crate::hwmon::HwmonError;
 use crate::sensor::SensorSource;
 
-use super::{DaemonError, resolve_channels};
+use super::{Absent, DaemonError, resolve_channels};
 
 /// How often to look again.
 const RETRY: Duration = Duration::from_secs(1);
@@ -29,11 +29,12 @@ pub async fn wait(
     config: &Config,
     hwmon_root: &Path,
     sensor: &dyn SensorSource,
+    absent: Absent,
 ) -> Result<(), DaemonError> {
     let deadline = Instant::now() + Duration::from_secs(config.daemon.hardware_wait_secs.into());
     let mut reported = None;
     loop {
-        let missing = match missing(config, hwmon_root, sensor) {
+        let missing = match missing(config, hwmon_root, sensor, absent) {
             Ok(None) => return Ok(()),
             Ok(Some(error)) => DaemonError::from(error),
             Err(error @ DaemonError::Hwmon(HwmonError::ChipAmbiguous { .. })) => return Err(error),
@@ -61,8 +62,9 @@ fn missing(
     config: &Config,
     hwmon_root: &Path,
     sensor: &dyn SensorSource,
+    absent: Absent,
 ) -> Result<Option<ConfigError>, DaemonError> {
-    resolve_channels(config, hwmon_root)?;
+    resolve_channels(config, hwmon_root, absent)?;
     Ok(config.validate_sensor_ids(&sensor.discover()?).err())
 }
 
@@ -99,7 +101,8 @@ mod tests {
         };
         let source = RealHwmonSource::new(dir.path());
         let (config, started) = (minimal(60), Instant::now());
-        let (outcome, ()) = tokio::join!(wait(&config, dir.path(), &source), arrive);
+        let (outcome, ()) =
+            tokio::join!(wait(&config, dir.path(), &source, Absent::Reject), arrive);
         outcome.expect("found");
         assert_eq!(started.elapsed().as_secs(), 3);
     }
@@ -108,7 +111,7 @@ mod tests {
     async fn a_chip_that_never_arrives_is_an_error_naming_it() {
         let dir = tempfile::tempdir().expect("tempdir");
         let source = RealHwmonSource::new(dir.path());
-        let error = wait(&minimal(5), dir.path(), &source)
+        let error = wait(&minimal(5), dir.path(), &source, Absent::Reject)
             .await
             .expect_err("must fail");
         assert!(error.to_string().contains("nct6799"), "{error}");
@@ -123,7 +126,7 @@ mod tests {
             .add_pwm(3, 100, 5)
             .expect("pwm");
         let source = RealHwmonSource::new(dir.path());
-        wait(&minimal(5), dir.path(), &source)
+        wait(&minimal(5), dir.path(), &source, Absent::Reject)
             .await
             .expect("starts anyway");
     }

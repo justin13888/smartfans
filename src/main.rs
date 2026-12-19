@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use eyre::WrapErr as _;
-use smartfans::actuator::{Actuator, RealHwmonActuator};
+use smartfans::actuator::{Actuator, ObservingActuator, RealHwmonActuator};
 use smartfans::config;
 use smartfans::daemon;
 use smartfans::ipc::DaemonState;
@@ -42,6 +42,9 @@ struct Args {
     /// Directory for characterization results.
     #[arg(long, env = "STATE_DIRECTORY", default_value = "/var/lib/smartfans")]
     state_dir: PathBuf,
+    /// Watch the sensors and show what would be done, without touching a fan.
+    #[arg(long)]
+    observe: bool,
     /// Override the IPC socket path from the configuration.
     #[arg(long)]
     socket: Option<PathBuf>,
@@ -93,11 +96,15 @@ async fn main() -> eyre::Result<()> {
     let _lock = daemon::singleton::acquire(&args.run_dir.join("lock"))
         .wrap_err("acquiring the smartfansd singleton lock")?;
 
-    let actuator: Arc<dyn Actuator> = match RealHwmonActuator::new(&record) {
-        Ok(actuator) => Arc::new(actuator),
-        Err(error) => {
-            daemon::failsafe(&record, &args.config, &args.hwmon_root)?;
-            return Err(error).wrap_err("initialising the hwmon actuator");
+    let actuator: Arc<dyn Actuator> = if args.observe {
+        Arc::new(ObservingActuator::default())
+    } else {
+        match RealHwmonActuator::new(&record) {
+            Ok(actuator) => Arc::new(actuator),
+            Err(error) => {
+                daemon::failsafe(&record, &args.config, &args.hwmon_root)?;
+                return Err(error).wrap_err("initialising the hwmon actuator");
+            }
         }
     };
     install_panic_hook(Arc::clone(&actuator));
@@ -126,13 +133,15 @@ async fn serve(args: Args, actuator: Arc<dyn Actuator>) -> eyre::Result<()> {
     }
 
     let sensor: Arc<dyn SensorSource> = Arc::new(RealHwmonSource::new(&args.hwmon_root));
-    daemon::wait_for_hardware(&config, &args.hwmon_root, sensor.as_ref())
+    let absent = daemon::Absent::for_actuator(actuator.as_ref());
+    daemon::wait_for_hardware(&config, &args.hwmon_root, sensor.as_ref(), absent)
         .await
         .wrap_err("looking for the configured hardware")?;
 
     tracing::info!(
         config = %args.config.display(),
         hwmon_root = %args.hwmon_root.display(),
+        observe = args.observe,
         "starting smartfansd",
     );
     daemon::run(

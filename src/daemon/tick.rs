@@ -280,6 +280,7 @@ fn build_daemon_state(
 ) -> DaemonState {
     let binding = ctx.controller.binding_rules(readings, &ctx.ctrl_state);
     DaemonState {
+        observing: ctx.actuator.observes_only(),
         sensors: readings
             .iter()
             .map(|(id, reading)| {

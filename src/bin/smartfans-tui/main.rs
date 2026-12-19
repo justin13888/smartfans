@@ -15,9 +15,9 @@ use clap::Parser;
     version = smartfans::VERSION
 )]
 struct Args {
-    /// IPC socket path.
-    #[arg(long, default_value = "/run/smartfans/sock")]
-    socket: PathBuf,
+    /// Daemon socket [default: the system daemon's, else this user's].
+    #[arg(long)]
+    socket: Option<PathBuf>,
 }
 
 /// Install a panic hook that restores the terminal before the panic message
@@ -35,6 +35,7 @@ fn install_terminal_restore_hook() {
 async fn main() -> eyre::Result<()> {
     let args = Args::parse();
     install_terminal_restore_hook();
-    smartfans::tui::run(&args.socket).await?;
+    let socket = args.socket.unwrap_or_else(smartfans::ipc::default_socket);
+    smartfans::tui::run(&socket).await?;
     Ok(())
 }

@@ -18,7 +18,7 @@ use crate::types::{GroupId, PwmChannel, Rpm, SensorId};
 
 use super::DaemonError;
 use super::characterize::CharacterizationJob;
-use super::resolve::{ResolvedChannels, resolve_channels, safety_config_from};
+use super::resolve::{Absent, ResolvedChannels, resolve_channels, safety_config_from};
 
 /// History window retained in the telemetry ring buffer.
 const HISTORY_WINDOW_SECS: u64 = 1800;
@@ -89,7 +89,8 @@ impl LoopCtx {
         watchdog: WatchdogHandle,
         safety_status: watch::Receiver<SafetyStatus>,
     ) -> Result<Self, DaemonError> {
-        let resolved = resolve_channels(&config, hwmon_root)?;
+        let absent = Absent::for_actuator(actuator.as_ref());
+        let resolved = resolve_channels(&config, hwmon_root, absent)?;
         // Channels a killed predecessor was driving but this configuration
         // does not mention would otherwise stay where it left them.
         let wanted = resolved.all_channels();
@@ -140,7 +141,8 @@ impl LoopCtx {
     ) -> Result<(), DaemonError> {
         let available = self.sensor.discover()?;
         config.validate_sensor_ids(&available)?;
-        let resolved = resolve_channels(&config, hwmon_root)?;
+        let absent = Absent::for_actuator(self.actuator.as_ref());
+        let resolved = resolve_channels(&config, hwmon_root, absent)?;
         let old: HashSet<_> = self.resolved.all_channels().into_iter().collect();
         let new: HashSet<_> = resolved.all_channels().into_iter().collect();
 

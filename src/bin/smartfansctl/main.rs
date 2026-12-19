@@ -17,9 +17,9 @@ use smartfans::types::GroupId;
 #[derive(Debug, Parser)]
 #[command(name = "smartfansctl", about = "Control the smartfans daemon", version = smartfans::VERSION)]
 struct Cli {
-    /// IPC socket path.
-    #[arg(long, default_value = "/run/smartfans/sock")]
-    socket: PathBuf,
+    /// Daemon socket [default: the system daemon's, else this user's].
+    #[arg(long)]
+    socket: Option<PathBuf>,
     /// Print machine-readable JSON instead of human-readable text.
     #[arg(long)]
     json: bool,
@@ -133,10 +133,11 @@ async fn run() -> Result<(), String> {
         );
         return Ok(());
     }
-    let mut client = IpcClient::connect(&cli.socket)
+    let socket = cli.socket.unwrap_or_else(smartfans::ipc::default_socket);
+    let mut client = IpcClient::connect(&socket)
         .await
-        .map_err(|err| describe_ipc_error(&err, &cli.socket))?;
-    let map_err = |err: IpcError| describe_ipc_error(&err, &cli.socket);
+        .map_err(|err| describe_ipc_error(&err, &socket))?;
+    let map_err = |err: IpcError| describe_ipc_error(&err, &socket);
 
     match cli.command {
         CliCommand::Sensors { .. } => {}
@@ -305,6 +306,9 @@ fn render_status(state: &DaemonState) -> String {
     }
 
     let _ = writeln!(out, "\nSafety: {}", state.safety_status);
+    if state.observing {
+        let _ = writeln!(out, "Mode: observing; the firmware controls the fans");
+    }
     out
 }
 

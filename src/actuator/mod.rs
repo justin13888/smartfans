@@ -2,11 +2,13 @@
 
 mod hwmon;
 mod mock;
+mod observe;
 mod originals;
 
 pub use hwmon::RealHwmonActuator;
 pub(crate) use hwmon::drive_full_speed;
 pub use mock::MockActuator;
+pub use observe::ObservingActuator;
 
 use std::path::Path;
 
@@ -85,6 +87,11 @@ pub(crate) fn recorded_channels(path: &Path) -> Result<Vec<PwmChannel>, Actuator
 /// Shared between the control loop and the safety monitor, which may call it
 /// at the same time.
 pub trait Actuator: Send + Sync {
+    /// Whether commands have no effect on the hardware.
+    fn observes_only(&self) -> bool {
+        false
+    }
+
     /// Take a channel over from the firmware, returning the duty it is running
     /// at. Its original state is made durable first.
     ///

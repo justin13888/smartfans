@@ -158,6 +158,9 @@ pub enum Response {
 /// A complete daemon state snapshot, returned by [`Request::GetState`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DaemonState {
+    /// Whether the daemon only watches, leaving the fans to the firmware.
+    #[serde(default)]
+    pub observing: bool,
     /// Raw sensor readings from the most recent poll.
     pub sensors: HashMap<SensorId, SensorSnapshot>,
     /// Hysteresis-smoothed sensor values the controller is acting on.
@@ -202,6 +205,20 @@ pub struct SensorSnapshot {
     pub value: f32,
     /// Capture time, Unix-epoch milliseconds.
     pub timestamp_ms: u64,
+}
+
+/// The socket to try when none is given: the system daemon's, or failing that
+/// one run by this user.
+#[must_use]
+pub fn default_socket() -> PathBuf {
+    let system = PathBuf::from("/run/smartfans/sock");
+    let user = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(|dir| PathBuf::from(dir).join("smartfans/sock"))
+        .filter(|socket| socket.exists());
+    match user {
+        Some(user) if !system.exists() => user,
+        _ => system,
+    }
 }
 
 /// The safety subsystem's current status.

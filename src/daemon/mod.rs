@@ -20,7 +20,7 @@ mod watch;
 pub use failsafe::failsafe;
 pub use hardware::wait as wait_for_hardware;
 pub use loopctx::{ActiveOverride, LoopCtx};
-pub use resolve::{ResolvedChannels, ResolvedGroup, resolve_channels, safety_config_from};
+pub use resolve::{Absent, ResolvedChannels, ResolvedGroup, resolve_channels, safety_config_from};
 pub use tick::control_tick;
 
 use std::path::PathBuf;

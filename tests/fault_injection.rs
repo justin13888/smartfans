@@ -380,3 +380,59 @@ fn a_fan_that_cannot_be_driven_ends_at_full_speed_and_a_failed_exit() {
     // 0 is "no control, full speed" in the hwmon ABI.
     assert_eq!(rig.fan().0, 0);
 }
+
+#[test]
+fn observe_mode_never_writes_to_the_hardware() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut tree = FakeSysfs::create(dir.path().join("hwmon")).expect("tree");
+    let cpu = tree.add_chip("k10temp").expect("chip");
+    cpu.add_temp(1, Some("Tctl"), 50_000).expect("temp");
+    let board = tree.add_nct6798().expect("chip");
+    let snapshot = || {
+        let files = fs::read_dir(board.dir()).expect("read dir");
+        let mut files: Vec<_> = files
+            .map(|file| {
+                let path = file.expect("entry").path();
+                let modified = path.metadata().expect("stat").modified().expect("mtime");
+                (path, modified)
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let before = snapshot();
+
+    // The second group's chip does not exist, which is fine when observing.
+    let absent = CONFIG[CONFIG.find("[[fan_group]]").expect("group")..]
+        .replace("\"case\"", "\"absent\"")
+        .replace("nct6798", "nct0000");
+    fs::write(dir.path().join("config.toml"), format!("{CONFIG}{absent}")).expect("config");
+    let mut daemon = smartfansd(dir.path())
+        .arg("--observe")
+        .arg("--socket")
+        .arg(dir.path().join("sock"))
+        .spawn()
+        .expect("spawn smartfansd");
+    let status = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_smartfansctl"))
+            .arg("--socket")
+            .arg(dir.path().join("sock"))
+            .arg("status")
+            .output()
+            .expect("run smartfansctl");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let wait_for_status = |wanted: &str| {
+        let deadline = Instant::now() + PATIENCE;
+        while !status().contains(wanted) {
+            assert!(Instant::now() < deadline, "no {wanted:?} in {}", status());
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    wait_for_status("Mode: observing");
+    cpu.add_temp(1, Some("Tctl"), 96_000).expect("overheat");
+    wait_for_status("FULL SPEED");
+    daemon.kill().expect("kill");
+    daemon.wait().expect("reap");
+    assert_eq!(snapshot(), before);
+}

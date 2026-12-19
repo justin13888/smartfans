@@ -1,0 +1,29 @@
+# User unit that runs the daemon without fan control: it reads the sensors and
+# shows what it would do, and needs no privileges.
+#
+#   mkdir -p ~/.config/smartfans    # and put a config.toml there
+#   systemctl --user enable --now smartfans-observe
+#   smartfans-tui
+
+[Unit]
+Description=smartfans in observe mode
+Documentation=https://github.com/justin13888/smartfans
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/smartfansd --observe --config %E/smartfans/config.toml --run-dir %t/smartfans --socket %t/smartfans/sock
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=90
+WatchdogSec=15
+RuntimeDirectory=smartfans
+RuntimeDirectoryMode=0700
+StateDirectory=smartfans
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=default.target
