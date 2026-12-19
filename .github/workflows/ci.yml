@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        task: [lint, deny, unit, coverage, rpm]
+        task: [lint, deny, unit, coverage, systemd]
     name: ${{ matrix.task }}
     runs-on: ubuntu-24.04
     steps:
@@ -37,4 +37,5 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - env:
           TASK: ${{ matrix.task }}
+          PODMAN: sudo podman
         run: mise run "$TASK"

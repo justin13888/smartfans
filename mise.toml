@@ -70,6 +70,16 @@ description = "Package the static binaries as an RPM"
 depends = ["dist"]
 run = "cargo generate-rpm --target x86_64-unknown-linux-musl"
 
+[tasks.systemd]
+description = "Install the RPM in systemd containers and break the daemon in each"
+depends = ["rpm"]
+run = """
+for image in quay.io/almalinuxorg/almalinux:10 registry.fedoraproject.org/fedora:45; do
+  scripts/test-systemd.sh "$image" target/x86_64-unknown-linux-musl/generate-rpm/smartfans-*.rpm
+done
+"""
+shell = "bash -euc"
+
 [tasks.ci]
 description = "Everything CI gates on"
-run = ["mise run lint", "mise run deny", "mise run unit", "mise run coverage"]
+run = ["mise run lint", "mise run deny", "mise run unit", "mise run coverage", "mise run systemd"]
