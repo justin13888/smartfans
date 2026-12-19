@@ -5,6 +5,7 @@
 //! handling — and supervises the control loop with restart-on-failure backoff.
 
 pub(crate) mod characterize;
+mod hardware;
 mod loopctx;
 mod resolve;
 mod signals;
@@ -12,6 +13,7 @@ pub mod singleton;
 mod sysnotify;
 mod tick;
 
+pub use hardware::wait as wait_for_hardware;
 pub use loopctx::{ActiveOverride, LoopCtx};
 pub use resolve::{ResolvedChannels, ResolvedGroup, resolve_channels, safety_config_from};
 pub use tick::control_tick;

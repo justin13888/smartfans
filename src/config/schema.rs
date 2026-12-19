@@ -80,6 +80,8 @@ pub(crate) struct RawDaemon {
     pub max_consecutive_failures: u32,
     /// Seconds of stable operation that reset the failure counter.
     pub min_stable_secs: u64,
+    /// How long to wait at start-up for configured chips and sensors.
+    pub hardware_wait_secs: u32,
     /// Optional path to append a telemetry CSV.
     pub telemetry_csv_path: Option<PathBuf>,
     /// Unix-domain socket path for IPC.
@@ -92,6 +94,7 @@ impl Default for RawDaemon {
             poll_interval_ms: 1000,
             max_consecutive_failures: 5,
             min_stable_secs: 60,
+            hardware_wait_secs: 60,
             telemetry_csv_path: None,
             ipc_socket_path: PathBuf::from("/run/smartfans/sock"),
         }

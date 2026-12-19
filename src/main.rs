@@ -89,10 +89,9 @@ async fn main() -> eyre::Result<()> {
     let sensor: Arc<dyn SensorSource> = Arc::new(sensor);
     let actuator: Arc<dyn Actuator> = Arc::new(actuator);
 
-    let discovered = sensor.discover().wrap_err("discovering hwmon sensors")?;
-    config
-        .validate_sensor_ids(&discovered)
-        .wrap_err("validating the configured sensor IDs against the hardware")?;
+    daemon::wait_for_hardware(&config, &args.hwmon_root, sensor.as_ref())
+        .await
+        .wrap_err("looking for the configured hardware")?;
 
     install_release_panic_hook(Arc::clone(&actuator));
 

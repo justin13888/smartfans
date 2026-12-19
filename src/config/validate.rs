@@ -75,6 +75,7 @@ fn validate_daemon(raw: &RawConfig) -> Result<DaemonConfig, ConfigError> {
         poll_interval_ms: raw.daemon.poll_interval_ms,
         max_consecutive_failures: raw.daemon.max_consecutive_failures,
         min_stable_secs: raw.daemon.min_stable_secs,
+        hardware_wait_secs: raw.daemon.hardware_wait_secs,
         telemetry_csv_path: raw.daemon.telemetry_csv_path.clone(),
         ipc_socket_path: raw.daemon.ipc_socket_path.clone(),
     })

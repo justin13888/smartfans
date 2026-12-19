@@ -325,6 +325,27 @@ mod tests {
     }
 
     #[test]
+    fn a_sensor_that_arrives_late_or_moves_is_picked_up() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tree = FakeSysfs::create(dir.path()).expect("tree");
+        let source = RealHwmonSource::new(dir.path());
+        source.watch(&[SensorSpec::every_tick(TCTL)]);
+        let start = Instant::now();
+        assert_eq!(value(&source, start), None);
+
+        let first = tree.add_chip("k10temp").expect("chip");
+        first.add_temp(1, Some("Tctl"), 50_000).expect("temp");
+        assert_eq!(value(&source, start + RESCAN_INTERVAL), Some(50.0));
+
+        // A driver reload gives the same chip a new hwmonN.
+        std::fs::remove_dir_all(first.dir()).expect("unload");
+        let second = tree.add_chip("k10temp").expect("chip");
+        second.add_temp(1, Some("Tctl"), 51_000).expect("temp");
+        assert_eq!(value(&source, start + RESCAN_INTERVAL * 2), None);
+        assert_eq!(value(&source, start + RESCAN_INTERVAL * 3), Some(51.0));
+    }
+
+    #[test]
     fn disks_are_polled_slowly_by_default() {
         assert_eq!(default_poll("drivetemp"), DRIVETEMP_POLL);
         assert_eq!(default_poll("k10temp"), Duration::ZERO);

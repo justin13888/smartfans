@@ -184,6 +184,8 @@ pub struct DaemonConfig {
     pub max_consecutive_failures: u32,
     /// Seconds of stable operation that reset the failure counter.
     pub min_stable_secs: u64,
+    /// Seconds to wait at start-up for configured chips and sensors.
+    pub hardware_wait_secs: u32,
     /// Optional path to append a telemetry CSV.
     pub telemetry_csv_path: Option<PathBuf>,
     /// Unix-domain socket path for IPC.
