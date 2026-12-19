@@ -20,14 +20,14 @@ use ratatui::Frame;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Tabs};
 use tokio::sync::mpsc;
 
-use crate::ipc::{DaemonState, IpcClient, IpcError, Transport, UnixTransport};
+use crate::ipc::{DaemonState, IpcClient, IpcError, SafetyStatus, Transport, UnixTransport};
 
-use tabs::{DebugTab, MonitorTab, RulesTab};
+use tabs::{DebugTab, RulesTab};
 
 /// Errors raised by the terminal UI.
 #[derive(Debug, thiserror::Error)]
@@ -73,8 +73,6 @@ pub struct App<T: Transport> {
     pub last_error: Option<String>,
     /// IPC connection to the daemon.
     client: IpcClient<T>,
-    /// Monitor-tab state.
-    monitor: MonitorTab,
     /// Rules-tab state.
     rules: RulesTab,
     /// Debug-tab state.
@@ -101,7 +99,6 @@ impl<T: Transport> App<T> {
             daemon_state: None,
             last_error: None,
             client,
-            monitor: MonitorTab::new(),
             rules: RulesTab::new(),
             debug: DebugTab::new(),
         }
@@ -113,7 +110,6 @@ impl<T: Transport> App<T> {
     pub async fn refresh(&mut self) {
         match self.client.get_state().await {
             Ok(state) => {
-                self.monitor.update(&state);
                 self.debug.update(&state);
                 self.daemon_state = Some(state);
                 self.last_error = None;
@@ -166,6 +162,21 @@ impl<T: Transport> App<T> {
         }
     }
 
+    /// One line on how the daemon is doing, and its colour.
+    fn health(&self) -> (String, Color) {
+        match self.daemon_state.as_ref() {
+            None => ("not connected".to_owned(), Color::Red),
+            Some(state) => match &state.safety_status {
+                SafetyStatus::Ok if state.observing => {
+                    ("observing; not in control".to_owned(), Color::Yellow)
+                }
+                SafetyStatus::Ok => ("all fans under control".to_owned(), Color::Green),
+                status @ SafetyStatus::Warning { .. } => (status.to_string(), Color::Yellow),
+                status @ SafetyStatus::FullSpeed { .. } => (status.to_string(), Color::Red),
+            },
+        }
+    }
+
     /// Draw the whole UI for one frame.
     pub fn draw(&self, frame: &mut Frame) {
         let [tab_bar, body, status] = Layout::vertical([
@@ -180,16 +191,23 @@ impl<T: Transport> App<T> {
             Tab::Rules => 1,
             Tab::Debug => 2,
         };
+        let (health, colour) = self.health();
+        let [tab_bar, health_area] = Layout::horizontal([
+            Constraint::Min(34),
+            Constraint::Max(health.len() as u16 + 1),
+        ])
+        .areas(tab_bar);
         frame.render_widget(
             Tabs::new(["1 Monitor", "2 Rules", "3 Debug"])
                 .select(selected)
                 .highlight_style(Style::default().add_modifier(Modifier::REVERSED)),
             tab_bar,
         );
+        frame.render_widget(Line::styled(health, colour), health_area);
 
         match self.current_tab {
             Tab::Monitor => {
-                self.monitor.render(frame, body, self.daemon_state.as_ref());
+                tabs::render_monitor(frame, body, self.daemon_state.as_ref());
             }
             Tab::Rules => self.rules.render(frame, body),
             Tab::Debug => self.debug.render(frame, body),
@@ -197,7 +215,8 @@ impl<T: Transport> App<T> {
 
         let status_text = match &self.last_error {
             Some(err) => format!(" error: {err}"),
-            None => " q quit · 1/2/3 switch tabs · e edit rules".to_owned(),
+            None if self.current_tab == Tab::Rules => " q quit · 1-3 tabs · e edit".to_owned(),
+            None => " q quit · 1-3 tabs".to_owned(),
         };
         frame.render_widget(Paragraph::new(Line::raw(status_text)), status);
     }

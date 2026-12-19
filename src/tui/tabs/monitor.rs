@@ -1,139 +1,132 @@
-//! The monitor tab: every sensor and fan group with a rolling sparkline.
-
-use std::collections::HashMap;
-use std::collections::VecDeque;
+//! The monitor tab: what is hot, what the fans are doing about it, and why.
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Rect};
-use ratatui::style::{Modifier, Style};
-use ratatui::widgets::{Block, Borders, Cell, Row, Table};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style, Stylize as _};
+use ratatui::text::Span;
+use ratatui::widgets::{Block, BorderType, Cell, Padding, Row, Table};
 
 use crate::ipc::DaemonState;
-use crate::types::{GroupId, SensorId};
 
-/// Number of points retained in each sparkline.
-const HISTORY: usize = 60;
 /// Block characters used to draw sparklines, from lowest to highest.
 const SPARK: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+/// A temperature graph spans at least this much, so that noise looks small.
+const MIN_SPAN_C: f32 = 10.0;
+/// Width of the duty bar.
+const BAR: usize = 12;
+/// Widest a name may be before it is cut.
+const MAX_NAME: usize = 36;
 
-/// State for the monitor tab: rolling per-series history for the sparklines.
-#[derive(Debug, Default)]
-pub struct MonitorTab {
-    /// Recent temperature values per sensor.
-    sensor_history: HashMap<SensorId, VecDeque<f32>>,
-    /// Recent duty fractions per fan group.
-    duty_history: HashMap<GroupId, VecDeque<f32>>,
-}
-
-impl MonitorTab {
-    /// Create an empty monitor tab.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Ingest a fresh daemon-state snapshot into the rolling histories.
-    pub fn update(&mut self, state: &DaemonState) {
-        for (id, snapshot) in &state.sensors {
-            push_capped(
-                self.sensor_history.entry(id.clone()).or_default(),
-                snapshot.value,
-            );
-        }
-        for (id, duty) in &state.commands {
-            push_capped(self.duty_history.entry(id.clone()).or_default(), *duty);
-        }
-    }
-
-    /// Render the monitor tab into `area`.
-    pub fn render(&self, frame: &mut Frame, area: Rect, state: Option<&DaemonState>) {
-        let block = Block::default().borders(Borders::ALL).title(" Monitor ");
-        let Some(state) = state else {
-            frame.render_widget(block, area);
-            return;
-        };
-
-        let mut rows: Vec<Row> = Vec::new();
-
-        let mut sensors: Vec<_> = state.sensors.iter().collect();
-        sensors.sort_by(|a, b| a.0.cmp(b.0));
-        for (id, snapshot) in sensors {
-            let smoothed = state
-                .smoothed_sensors
-                .get(id)
-                .copied()
-                .unwrap_or(snapshot.value);
-            rows.push(Row::new([
-                Cell::from(id.0.clone()),
-                Cell::from(format!("{:.1}°C", snapshot.value)),
-                Cell::from(format!("{smoothed:.1}°C")),
-                Cell::from("—"),
-                Cell::from("—"),
-                Cell::from(sparkline(self.sensor_history.get(id))),
-            ]));
-        }
-
-        let mut groups: Vec<_> = state.commands.iter().collect();
-        groups.sort_by(|a, b| a.0.cmp(b.0));
-        for (id, duty) in groups {
-            let tach = state
-                .tachs
-                .get(id)
-                .copied()
-                .flatten()
-                .map_or_else(|| "—".to_owned(), |rpm| format!("{rpm}r"));
-            rows.push(Row::new([
-                Cell::from(id.0.clone()),
-                Cell::from("—"),
-                Cell::from("—"),
-                Cell::from(format!("{:.1}%", duty * 100.0)),
-                Cell::from(tach),
-                Cell::from(sparkline(self.duty_history.get(id))),
-            ]));
-        }
-
-        let widths = [
-            Constraint::Length(20),
-            Constraint::Length(9),
-            Constraint::Length(9),
-            Constraint::Length(8),
-            Constraint::Length(8),
-            Constraint::Min(20),
-        ];
-        let header = Row::new([
-            "Sensor / Group",
-            "Current",
-            "Smoothed",
-            "Command",
-            "Tach",
-            "Last 60s",
-        ])
-        .style(Style::default().add_modifier(Modifier::BOLD));
-        let table = Table::new(rows, widths).header(header).block(block);
-        frame.render_widget(table, area);
-    }
-}
-
-/// Push `value` onto `series`, evicting the oldest point past [`HISTORY`].
-fn push_capped(series: &mut VecDeque<f32>, value: f32) {
-    series.push_back(value);
-    while series.len() > HISTORY {
-        series.pop_front();
-    }
-}
-
-/// Render a series as a block-character sparkline string.
-fn sparkline(series: Option<&VecDeque<f32>>) -> String {
-    let Some(series) = series.filter(|series| !series.is_empty()) else {
-        return String::new();
+/// Render the tab. All of it, history included, comes from the snapshot.
+pub fn render(frame: &mut Frame, area: Rect, state: Option<&DaemonState>) {
+    let Some(state) = state else {
+        frame.render_widget(panel("Waiting for the daemon"), area);
+        return;
     };
+    let names = state.sensors.keys().map(|id| id.0.chars().count());
+    let name_width = names
+        .chain(state.commands.keys().map(|id| id.0.chars().count()))
+        .max()
+        .unwrap_or(0)
+        .min(MAX_NAME) as u16;
+
+    let fans_height = state.commands.len() as u16 + 4;
+    let [temperatures, fans] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(fans_height)]).areas(area);
+    frame.render_widget(
+        temperature_table(state, name_width, area.width),
+        temperatures,
+    );
+    frame.render_widget(fan_table(state, name_width), fans);
+}
+
+/// Every sensor with its recent history.
+fn temperature_table(state: &DaemonState, name_width: u16, width: u16) -> Table<'_> {
+    let graph_width = width.saturating_sub(name_width + 18);
+    let mut sensors: Vec<_> = state.sensors.iter().collect();
+    sensors.sort_by_key(|(id, _)| *id);
+    let rows = sensors.into_iter().map(|(id, snapshot)| {
+        let first = state.history.len().saturating_sub(graph_width.into());
+        let history: Vec<f32> = state.history[first..]
+            .iter()
+            .filter_map(|tick| tick.sensors.get(&id.0).copied())
+            .collect();
+        Row::new([
+            Cell::from(id.0.as_str()),
+            Cell::from(format!("{:>5.1} °C", snapshot.value)).bold(),
+            Cell::from(sparkline(&history)).cyan(),
+        ])
+    });
+    let widths = [
+        Constraint::Length(name_width),
+        Constraint::Length(8),
+        Constraint::Min(0),
+    ];
+    Table::new(rows, widths)
+        .column_spacing(3)
+        .block(panel("Temperatures"))
+}
+
+/// Every fan group with its duty, speed and the reason for them.
+fn fan_table(state: &DaemonState, name_width: u16) -> Table<'_> {
+    let mut groups: Vec<_> = state.commands.iter().collect();
+    groups.sort_by_key(|(id, _)| *id);
+    let rows = groups.into_iter().map(|(id, duty)| {
+        let rpm = state.tachs.get(id).copied().flatten();
+        let why = match (state.overrides.get(id), state.binding_rules.get(id)) {
+            (Some(secs), _) => {
+                Span::from(format!("override, {} min left", secs.div_ceil(60))).fg(Color::Yellow)
+            }
+            (None, Some(sensor)) => Span::from(format!("follows {sensor}")),
+            (None, None) => Span::from("at its floor"),
+        };
+        Row::new([
+            Cell::from(id.0.as_str()),
+            Cell::from(format!("{:>4.0} %", duty * 100.0)).bold(),
+            Cell::from(bar(*duty)).green(),
+            Cell::from(rpm.map_or_else(String::new, |rpm| format!("{rpm:>5} RPM"))),
+            Cell::from(why),
+        ])
+    });
+    let widths = [
+        Constraint::Length(name_width),
+        Constraint::Length(8),
+        Constraint::Length(BAR as u16),
+        Constraint::Length(9),
+        Constraint::Min(0),
+    ];
+    Table::new(rows, widths)
+        .column_spacing(3)
+        .block(panel("Fans"))
+}
+
+/// The frame around a section.
+fn panel(title: &str) -> Block<'_> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().dark_gray())
+        .title(Span::styled(
+            format!(" {title} "),
+            Style::new().add_modifier(Modifier::BOLD).fg(Color::Reset),
+        ))
+        .padding(Padding::symmetric(1, 1))
+}
+
+/// A duty fraction as a horizontal bar.
+fn bar(duty: f32) -> String {
+    let filled = (duty.clamp(0.0, 1.0) * BAR as f32).round() as usize;
+    format!("{}{}", "█".repeat(filled), "░".repeat(BAR - filled))
+}
+
+/// Draw temperatures as a block-character graph.
+fn sparkline(series: &[f32]) -> String {
     let min = series.iter().copied().fold(f32::INFINITY, f32::min);
     let max = series.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let span = (max - min).max(f32::EPSILON);
+    let span = (max - min).max(MIN_SPAN_C);
     series
         .iter()
         .map(|value| {
-            let level = (((value - min) / span) * 7.0).round();
+            let level = ((value - min) / span * 7.0).round();
             SPARK[level.clamp(0.0, 7.0) as usize]
         })
         .collect()
@@ -142,59 +135,19 @@ fn sparkline(series: Option<&VecDeque<f32>>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ipc::SensorSnapshot;
 
-    fn state_with_sensor(value: f32) -> DaemonState {
-        let mut state = DaemonState::default();
-        state.sensors.insert(
-            SensorId::from("k10temp:Tctl"),
-            SensorSnapshot {
-                value,
-                timestamp_ms: 0,
-            },
-        );
-        state.commands.insert(GroupId::from("front"), 0.5);
-        state
+    #[test]
+    fn a_rise_fills_the_graph_but_noise_does_not() {
+        assert_eq!(sparkline(&[40.0, 60.0, 80.0]), "▁▅█");
+        assert_eq!(sparkline(&[40.0, 40.5, 40.0]), "▁▁▁");
+        assert_eq!(sparkline(&[]), "");
     }
 
     #[test]
-    fn update_appends_history_capped_at_sixty() {
-        let mut tab = MonitorTab::new();
-        for tick in 0..75 {
-            tab.update(&state_with_sensor(60.0 + tick as f32));
+    fn bars_are_always_the_same_width() {
+        for duty in [-1.0, 0.0, 0.5, 1.0, 2.0] {
+            assert_eq!(bar(duty).chars().count(), BAR);
         }
-        assert_eq!(
-            tab.sensor_history
-                .get(&SensorId::from("k10temp:Tctl"))
-                .map_or(0, VecDeque::len),
-            HISTORY,
-        );
-    }
-
-    #[test]
-    fn first_update_records_one_point() {
-        let mut tab = MonitorTab::new();
-        tab.update(&state_with_sensor(70.0));
-        assert_eq!(
-            tab.sensor_history
-                .get(&SensorId::from("k10temp:Tctl"))
-                .map_or(0, VecDeque::len),
-            1,
-        );
-    }
-
-    #[test]
-    fn sparkline_spans_the_block_characters() {
-        let series: VecDeque<f32> = (0..8).map(|n| n as f32).collect();
-        let line = sparkline(Some(&series));
-        assert!(line.starts_with('▁'));
-        assert!(line.ends_with('█'));
-        assert_eq!(line.chars().count(), 8);
-    }
-
-    #[test]
-    fn sparkline_of_empty_series_is_empty() {
-        assert!(sparkline(None).is_empty());
-        assert!(sparkline(Some(&VecDeque::new())).is_empty());
+        assert!(bar(0.5).starts_with("██████░"));
     }
 }

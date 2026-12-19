@@ -57,6 +57,10 @@ run = "scripts/check-unit.sh"
 description = "Run the benchmarks"
 run = "cargo bench"
 
+[tasks.snapshot]
+description = "Redraw the README's picture of the TUI"
+run = "cargo run --locked --example tui_demo -- docs/monitor.svg"
+
 [tasks.dist]
 description = "Build the static release binaries and prove they link nothing dynamically"
 run = [

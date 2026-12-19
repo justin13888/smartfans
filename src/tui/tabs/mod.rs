@@ -5,5 +5,5 @@ mod monitor;
 mod rules;
 
 pub use debug::DebugTab;
-pub use monitor::MonitorTab;
+pub use monitor::render as render_monitor;
 pub use rules::RulesTab;
