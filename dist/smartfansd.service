@@ -63,6 +63,8 @@ KeyringMode=private
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
+# A forbidden call should fail, not kill the daemon.
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target

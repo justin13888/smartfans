@@ -1,7 +1,7 @@
 //! IPC server: listens on the Unix socket and dispatches requests.
 
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -255,7 +255,10 @@ fn set_socket_permissions(path: &Path) {
     if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660)) {
         tracing::warn!(error = %err, "failed to set ipc socket mode");
     }
+    let owner = std::fs::metadata(path).map(|metadata| metadata.gid()).ok();
     match lookup_group_gid("smartfans") {
+        // As under the unit, whose sandbox forbids chown.
+        Some(gid) if owner == Some(gid) => {}
         Some(gid) => chown_to_gid(path, gid),
         None => tracing::debug!("group 'smartfans' not found; leaving ipc socket group unchanged",),
     }
