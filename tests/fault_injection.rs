@@ -87,13 +87,19 @@ impl Rig {
         self.daemon = spawn(self.dir.path());
     }
 
-    /// `(pwm1_enable, pwm1)`, or zeros where unreadable mid-write.
+    /// `(pwm1_enable, pwm1)`, with zero for a missing file.
     fn fan(&self) -> (u8, u8) {
         let read = |file| {
-            fs::read_to_string(self.board.dir().join(file))
-                .ok()
-                .and_then(|text| text.trim().parse().ok())
-                .unwrap_or(0)
+            loop {
+                let Ok(text) = fs::read_to_string(self.board.dir().join(file)) else {
+                    return 0;
+                };
+                // Unlike sysfs, a plain file is briefly empty while written.
+                if let Ok(value) = text.trim().parse() {
+                    return value;
+                }
+                thread::yield_now();
+            }
         };
         (read("pwm1_enable"), read("pwm1"))
     }
