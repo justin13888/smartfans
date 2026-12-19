@@ -69,8 +69,8 @@ pub enum Request {
     /// Return the active configuration as TOML text.
     GetConfig,
     /// Replace the active configuration with the provided TOML, without changing
-    /// the file. Rejected if it touches `[daemon]` or `[safety]`, or loosens a
-    /// hard limit: those take access to the file.
+    /// the file. Rejected if it touches `[daemon]`, `[safety]` or
+    /// `[telemetry]`, or loosens a hard limit: those take access to the file.
     SetConfig {
         /// The new configuration as TOML text.
         toml: String,
@@ -161,6 +161,15 @@ pub struct DaemonState {
     /// Whether the daemon only watches, leaving the fans to the firmware.
     #[serde(default)]
     pub observing: bool,
+    /// When this was true, Unix-epoch milliseconds.
+    #[serde(default)]
+    pub timestamp_ms: u64,
+    /// Consecutive failed reads per sensor.
+    #[serde(default)]
+    pub sensor_misses: HashMap<SensorId, u32>,
+    /// The most recent attempt to reload the configuration.
+    #[serde(default)]
+    pub last_reload: Option<ReloadOutcome>,
     /// Raw sensor readings from the most recent poll.
     pub sensors: HashMap<SensorId, SensorSnapshot>,
     /// Hysteresis-smoothed sensor values the controller is acting on.
@@ -196,6 +205,15 @@ pub struct CharacterizationSnapshot {
     pub seconds_remaining_in_step: u32,
     /// CSV output path.
     pub csv_path: PathBuf,
+}
+
+/// How a configuration reload went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadOutcome {
+    /// Whether the new configuration is in force.
+    pub accepted: bool,
+    /// When, Unix-epoch milliseconds.
+    pub timestamp_ms: u64,
 }
 
 /// One sensor's most recent reading.

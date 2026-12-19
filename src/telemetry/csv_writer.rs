@@ -73,7 +73,7 @@ impl CsvWriter {
         self.writer.flush().map_err(|err| io_error(&self.path, err))
     }
 
-    /// Rotate: flush and rename the current file to a timestamped backup,
+    /// Rotate: flush and set the current file aside,
     /// then open a fresh file.
     fn rotate(&mut self) -> Result<(), TelemetryError> {
         self.flush()?;
@@ -114,10 +114,11 @@ fn open_csv_file(path: &Path) -> Result<(csv::Writer<File>, u64), TelemetryError
     Ok((writer, current))
 }
 
-/// Rename `path` to `{path}.{unix_ms}.bak`.
+/// Move `path` aside to `{path}.old`, replacing the previous one so that the log
+/// cannot grow without bound.
 fn rename_to_backup(path: &Path) -> Result<(), TelemetryError> {
     let mut backup = path.as_os_str().to_owned();
-    backup.push(format!(".{}.bak", crate::types::unix_millis_now()));
+    backup.push(".old");
     std::fs::rename(path, PathBuf::from(backup)).map_err(|err| io_error(path, err))
 }
 
@@ -257,12 +258,8 @@ mod tests {
         }
         drop(writer);
 
-        let backups: Vec<_> = std::fs::read_dir(dir.path())
-            .expect("read dir")
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".bak"))
-            .collect();
-        assert!(!backups.is_empty(), "expected at least one .bak file");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("list").count(), 2);
+        assert!(dir.path().join("telemetry.csv.old").exists());
         // The active file is fresh — it still starts with the header.
         assert!(
             std::fs::read_to_string(&path)

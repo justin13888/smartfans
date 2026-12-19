@@ -11,6 +11,7 @@ mod commands;
 mod failsafe;
 mod hardware;
 mod loopctx;
+mod outputs;
 mod resolve;
 mod signals;
 pub mod singleton;

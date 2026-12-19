@@ -14,8 +14,13 @@ poll_interval_ms = 1000
 max_consecutive_failures = 5
 # IPC socket path (group-owned by `smartfans`, mode 0660).
 ipc_socket_path = "/run/smartfans/sock"
-# Uncomment to append a telemetry CSV for long-term analysis.
-# telemetry_csv_path = "/var/log/smartfans/telemetry.csv"
+
+[telemetry]
+# Metrics for node_exporter's textfile collector. Let the unit write there with
+# ReadWritePaths= in a drop-in.
+# prometheus_textfile = "/var/lib/node_exporter/textfile_collector/smartfans.prom"
+# A row for every sensor and fan on every tick, kept to about 128 MiB.
+# csv_path = "/var/log/smartfans/telemetry.csv"
 
 # Short aliases for the stable "{chip}:{label}" sensor IDs.
 [sensors]

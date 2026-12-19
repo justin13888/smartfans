@@ -22,6 +22,9 @@ pub(crate) struct RawConfig {
     /// The `[safety]` table.
     #[serde(default)]
     pub safety: RawSafety,
+    /// The `[telemetry]` table.
+    #[serde(default)]
+    pub telemetry: RawTelemetry,
     /// The `[sensors]` table: alias → sensor.
     #[serde(default)]
     pub sensors: IndexMap<String, RawSensor>,
@@ -84,8 +87,6 @@ pub(crate) struct RawDaemon {
     pub max_consecutive_failures: u32,
     /// How long to wait at start-up for configured chips and sensors.
     pub hardware_wait_secs: u32,
-    /// Optional path to append a telemetry CSV.
-    pub telemetry_csv_path: Option<PathBuf>,
     /// Unix-domain socket path for IPC.
     pub ipc_socket_path: PathBuf,
 }
@@ -96,7 +97,6 @@ impl Default for RawDaemon {
             poll_interval_ms: 1000,
             max_consecutive_failures: 5,
             hardware_wait_secs: 60,
-            telemetry_csv_path: None,
             ipc_socket_path: PathBuf::from("/run/smartfans/sock"),
         }
     }
@@ -122,6 +122,18 @@ impl Default for RawSafety {
             stall_tolerance_secs: 10,
         }
     }
+}
+
+/// The `[telemetry]` table.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct RawTelemetry {
+    /// Log of every tick, as CSV.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub csv_path: Option<PathBuf>,
+    /// Metrics file for node_exporter's textfile collector.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prometheus_textfile: Option<PathBuf>,
 }
 
 /// One `[[fan_group]]` entry.

@@ -1,0 +1,41 @@
+# HELP smartfans_build_info Version of the running daemon.
+# TYPE smartfans_build_info gauge
+smartfans_build_info{version="VERSION"} 1
+# HELP smartfans_last_tick_timestamp_seconds When the control loop last ran. Old means the daemon is not working.
+# TYPE smartfans_last_tick_timestamp_seconds gauge
+smartfans_last_tick_timestamp_seconds 1700000000.250
+# HELP smartfans_observing Whether the daemon leaves the fans to the firmware.
+# TYPE smartfans_observing gauge
+smartfans_observing 0
+# HELP smartfans_safety_level 0 is normal, 1 a warning, 2 full speed until restarted.
+# TYPE smartfans_safety_level gauge
+smartfans_safety_level 1
+# HELP smartfans_config_last_reload_successful Whether the last reload was accepted.
+# TYPE smartfans_config_last_reload_successful gauge
+smartfans_config_last_reload_successful 1
+# HELP smartfans_config_last_reload_timestamp_seconds When a reload was last attempted.
+# TYPE smartfans_config_last_reload_timestamp_seconds gauge
+smartfans_config_last_reload_timestamp_seconds 1699999000.000
+# HELP smartfans_sensor_temperature_celsius Last reading of a sensor.
+# TYPE smartfans_sensor_temperature_celsius gauge
+smartfans_sensor_temperature_celsius{sensor="k10temp:Tctl"} 61.5
+smartfans_sensor_temperature_celsius{sensor="nvme@S\"1\":Composite"} 40
+# HELP smartfans_sensor_last_read_timestamp_seconds When a sensor was last read.
+# TYPE smartfans_sensor_last_read_timestamp_seconds gauge
+smartfans_sensor_last_read_timestamp_seconds{sensor="k10temp:Tctl"} 1700000000.250
+smartfans_sensor_last_read_timestamp_seconds{sensor="nvme@S\"1\":Composite"} 1699999990.000
+# HELP smartfans_sensor_misses Consecutive failed reads of a sensor. Too many force full speed.
+# TYPE smartfans_sensor_misses gauge
+smartfans_sensor_misses{sensor="k10temp:Tctl"} 0
+smartfans_sensor_misses{sensor="nvme@S\"1\":Composite"} 2
+# HELP smartfans_group_duty_ratio Commanded duty of a fan group, from 0 to 1.
+# TYPE smartfans_group_duty_ratio gauge
+smartfans_group_duty_ratio{group="front"} 0.5
+smartfans_group_duty_ratio{group="rear"} 0.25
+# HELP smartfans_group_fan_rpm Speed of a fan group, where it has a tachometer.
+# TYPE smartfans_group_fan_rpm gauge
+smartfans_group_fan_rpm{group="front"} 900
+# HELP smartfans_group_override_active Whether someone has pinned a fan group's duty.
+# TYPE smartfans_group_override_active gauge
+smartfans_group_override_active{group="front"} 1
+smartfans_group_override_active{group="rear"} 0

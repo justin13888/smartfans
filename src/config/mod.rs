@@ -189,6 +189,8 @@ pub struct Config {
     pub daemon: DaemonConfig,
     /// Failure thresholds.
     pub safety: SafetySettings,
+    /// Telemetry files.
+    pub telemetry: TelemetryConfig,
     /// Sensors by alias, in declaration order.
     pub sensors: IndexMap<String, SensorSpec>,
     /// Fan groups, keyed by ID, in declaration order.
@@ -206,8 +208,6 @@ pub struct DaemonConfig {
     pub max_consecutive_failures: u32,
     /// Seconds to wait at start-up for configured chips and sensors.
     pub hardware_wait_secs: u32,
-    /// Optional path to append a telemetry CSV.
-    pub telemetry_csv_path: Option<PathBuf>,
     /// Unix-domain socket path for IPC.
     pub ipc_socket_path: PathBuf,
 }
@@ -221,6 +221,15 @@ pub struct SafetySettings {
     pub heartbeat_timeout: Duration,
     /// How long a driven fan may read 0 RPM.
     pub stall_tolerance: Duration,
+}
+
+/// Files the daemon reports to, from the `[telemetry]` table.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TelemetryConfig {
+    /// Log of every tick, as CSV.
+    pub csv_path: Option<PathBuf>,
+    /// Metrics file for node_exporter's textfile collector.
+    pub prometheus_textfile: Option<PathBuf>,
 }
 
 /// One configured fan group.

@@ -15,7 +15,7 @@ use crate::types::{Celsius, DutyCycle, GroupId, SensorId};
 use super::schema::{RawConfig, RawSafety};
 use super::{
     ChannelSpec, Config, ConfigError, DaemonConfig, FanGroupConfig, RuleConfig, SafetySettings,
-    SecondaryGroup, TachChannel,
+    SecondaryGroup, TachChannel, TelemetryConfig,
 };
 
 /// Lowest permitted floor. Most fans stall somewhat above this; a group that
@@ -45,6 +45,10 @@ pub(super) fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
     Ok(Config {
         daemon,
         safety,
+        telemetry: TelemetryConfig {
+            csv_path: raw.telemetry.csv_path.clone(),
+            prometheus_textfile: raw.telemetry.prometheus_textfile.clone(),
+        },
         sensors,
         fan_groups,
         rules,
@@ -96,7 +100,6 @@ fn validate_daemon(raw: &RawConfig) -> Result<DaemonConfig, ConfigError> {
         poll_interval_ms: raw.daemon.poll_interval_ms,
         max_consecutive_failures: raw.daemon.max_consecutive_failures,
         hardware_wait_secs: raw.daemon.hardware_wait_secs,
-        telemetry_csv_path: raw.daemon.telemetry_csv_path.clone(),
         ipc_socket_path: raw.daemon.ipc_socket_path.clone(),
     })
 }

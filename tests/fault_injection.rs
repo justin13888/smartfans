@@ -263,7 +263,10 @@ fn failing_halfway_through_start_up_leaves_full_speed() {
 
 #[test]
 fn a_full_disk_does_not_cost_fan_control() {
-    let config = CONFIG.replace("[daemon]", "[daemon]\ntelemetry_csv_path = \"/dev/full\"");
+    let config = CONFIG.replace(
+        "[daemon]",
+        "[telemetry]\ncsv_path = \"/dev/full\"\n[daemon]",
+    );
     let rig = Rig::start_with(&config, |_| ());
     rig.wait_for_control();
     thread::sleep(Duration::from_secs(1));

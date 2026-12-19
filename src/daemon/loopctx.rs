@@ -10,20 +10,19 @@ use tokio::sync::{RwLock, watch};
 use crate::actuator::Actuator;
 use crate::config::Config;
 use crate::control::{Controller, ControllerState};
-use crate::ipc::{DaemonState, SafetyStatus};
+use crate::ipc::{DaemonState, ReloadOutcome, SafetyStatus};
 use crate::safety::WatchdogHandle;
 use crate::sensor::{SensorSource, SensorSpec};
-use crate::telemetry::{CsvWriter, RingBuffer};
+use crate::telemetry::RingBuffer;
 use crate::types::{GroupId, PwmChannel, Rpm, SensorId};
 
 use super::DaemonError;
 use super::characterize::CharacterizationJob;
+use super::outputs::Outputs;
 use super::resolve::{Absent, ResolvedChannels, resolve_channels, safety_config_from};
 
 /// History window retained in the telemetry ring buffer.
 const HISTORY_WINDOW_SECS: u64 = 1800;
-/// Size at which the telemetry CSV rotates (64 MiB).
-const CSV_ROTATION_BYTES: u64 = 64 * 1024 * 1024;
 
 /// A duty override currently pinned on a fan group.
 #[derive(Debug, Clone)]
@@ -50,10 +49,10 @@ pub struct LoopCtx {
     pub(crate) resolved: ResolvedChannels,
     /// Rolling telemetry history.
     pub(crate) ring: RingBuffer,
-    /// Optional telemetry CSV log.
-    pub(crate) csv: Option<CsvWriter>,
-    /// Whether the last CSV write failed.
-    pub(crate) csv_failing: bool,
+    /// Telemetry files.
+    pub(crate) outputs: Outputs,
+    /// The most recent attempt to reload the configuration.
+    pub(crate) last_reload: Option<ReloadOutcome>,
     /// Shared snapshot read by the IPC server.
     pub(crate) state: Arc<RwLock<DaemonState>>,
     /// Heartbeat sender to the safety monitor.
@@ -113,9 +112,9 @@ impl LoopCtx {
             actuator,
             resolved,
             ring: RingBuffer::new(capacity.max(1)),
-            csv: open_csv(&config),
+            outputs: Outputs::open(&config.telemetry),
+            last_reload: None,
             config,
-            csv_failing: false,
             state,
             watchdog,
             safety_status,
@@ -167,8 +166,8 @@ impl LoopCtx {
         self.sensor.watch(&watched(&config));
         self.miss_counts
             .retain(|id, _| config.rules.iter().any(|rule| rule.sensor_id == *id));
-        if config.daemon.telemetry_csv_path != self.config.daemon.telemetry_csv_path {
-            self.csv = open_csv(&config);
+        if config.telemetry != self.config.telemetry {
+            self.outputs = Outputs::open(&config.telemetry);
         }
         self.controller = Controller::new(Arc::clone(&config));
         self.ctrl_state = ctrl_state;
@@ -187,14 +186,6 @@ impl LoopCtx {
             }
         }
     }
-}
-
-/// Open the telemetry CSV, if one is configured and writable.
-fn open_csv(config: &Config) -> Option<CsvWriter> {
-    let path = config.daemon.telemetry_csv_path.clone()?;
-    CsvWriter::open(path, CSV_ROTATION_BYTES)
-        .inspect_err(|error| tracing::warn!(%error, "telemetry is not being recorded"))
-        .ok()
 }
 
 /// Take every channel and start each group no lower than its fastest channel is

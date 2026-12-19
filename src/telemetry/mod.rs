@@ -1,10 +1,11 @@
 //! Telemetry subsystem: an in-memory ring buffer of recent control-loop data
-//! plus an optional rotating CSV log on disk.
+//! plus an optional rotating CSV log and Prometheus metrics on disk.
 //!
 //! The [`RingBuffer`] is the primary history source for the TUI's sparklines
 //! and the IPC state snapshot; the [`CsvWriter`] is an opt-in diagnostic aid.
 
 mod csv_writer;
+pub mod prometheus;
 mod ring;
 
 pub use csv_writer::CsvWriter;
@@ -42,10 +43,10 @@ impl TelemetryFrame {
 /// Errors produced by the telemetry subsystem.
 #[derive(Debug, thiserror::Error)]
 pub enum TelemetryError {
-    /// An I/O error occurred while accessing the telemetry CSV.
-    #[error("I/O error writing telemetry CSV at {}: {source}", .path.display())]
+    /// A telemetry file could not be written.
+    #[error("{}: {source}", .path.display())]
     Io {
-        /// The CSV path involved.
+        /// The file.
         path: PathBuf,
         /// The underlying I/O error.
         source: std::io::Error,

@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 use crate::config::{self, Config};
-use crate::ipc::{Command, ReloadSource};
-use crate::types::GroupId;
+use crate::ipc::{Command, ReloadOutcome, ReloadSource};
+use crate::types::{GroupId, unix_millis_now};
 
 use super::characterize::CharacterizationJob;
 use super::loopctx::{ActiveOverride, LoopCtx};
@@ -42,6 +42,10 @@ pub(super) async fn apply(ctx: &mut LoopCtx, command: Command, source: &ConfigSo
                 Ok(()) => tracing::info!("configuration reloaded"),
                 Err(error) => tracing::error!(%error, "reload rejected; nothing has changed"),
             }
+            ctx.last_reload = Some(ReloadOutcome {
+                accepted: outcome.is_ok(),
+                timestamp_ms: unix_millis_now(),
+            });
             let _ = reply.send(outcome);
         }
         Command::Override {
@@ -113,8 +117,13 @@ fn set_override(
 /// `smartfans` group allows tuning the fans, not endangering the machine; that
 /// takes editing the file.
 fn check_client_config(active: &Config, proposed: &Config) -> Result<(), String> {
-    if proposed.daemon != active.daemon || proposed.safety != active.safety {
-        return Err("[daemon] and [safety] can only be changed in the file".to_owned());
+    if proposed.daemon != active.daemon
+        || proposed.safety != active.safety
+        || proposed.telemetry != active.telemetry
+    {
+        return Err(
+            "[daemon], [safety] and [telemetry] can only be changed in the file".to_owned(),
+        );
     }
     for rule in &active.rules {
         let limit = |config: &Config| {
@@ -199,7 +208,7 @@ mod tests {
             "[daemon]",
             "[safety]\nmax_sensor_misses = 60\n[daemon]"
         ));
-        let logging = "[daemon]\ntelemetry_csv_path = \"/etc/passwd\"";
+        let logging = "[telemetry]\ncsv_path = \"/etc/passwd\"\n[daemon]";
         assert!(!allowed("[daemon]", logging));
     }
 

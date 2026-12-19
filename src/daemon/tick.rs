@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use crate::config::Config;
-use crate::ipc::{DaemonState, SensorSnapshot};
+use crate::ipc::{DaemonState, SafetyStatus, SensorSnapshot};
 use crate::safety::Heartbeat;
 use crate::telemetry::TelemetryFrame;
 use crate::types::{
@@ -53,6 +53,13 @@ pub async fn control_tick(ctx: &mut LoopCtx, now: Instant) -> Result<(), Control
     // post-actuator-write tach readings.
     let job_outcome = advance_characterization(ctx, now, &readings, &mut commands);
 
+    // The actuator enforces this too; here it keeps the reported duties true.
+    if matches!(*ctx.safety_status.borrow(), SafetyStatus::FullSpeed { .. }) {
+        commands
+            .values_mut()
+            .for_each(|duty| *duty = DutyCycle::MAX);
+    }
+
     // Heartbeat before the writes: it reflects this tick's intent. The tachs
     // and bad writes are the previous tick's.
     let heartbeat = build_heartbeat(ctx, &readings, &commands, now);
@@ -67,26 +74,11 @@ pub async fn control_tick(ctx: &mut LoopCtx, now: Instant) -> Result<(), Control
 
     let frame = build_frame(&readings, &commands, &tachs);
     ctx.ring.push(frame.clone());
-    log_frame(ctx, &frame);
 
     let snapshot = build_daemon_state(ctx, &readings, &commands, &tachs, now);
+    ctx.outputs.record(&frame, &snapshot, now);
     *ctx.state.write().await = snapshot;
     Ok(())
-}
-
-/// Append a frame to the telemetry CSV. A full disk must not cost us the fans,
-/// so a failure is only logged, once, until writing works again.
-fn log_frame(ctx: &mut LoopCtx, frame: &TelemetryFrame) {
-    let Some(csv) = ctx.csv.as_mut() else { return };
-    match csv.write(frame) {
-        Ok(()) => ctx.csv_failing = false,
-        Err(error) => {
-            if !ctx.csv_failing {
-                tracing::warn!(%error, "telemetry is not being recorded");
-            }
-            ctx.csv_failing = true;
-        }
-    }
 }
 
 /// If a characterization job is active, advance it and apply its per-group
@@ -281,6 +273,9 @@ fn build_daemon_state(
     let binding = ctx.controller.binding_rules(readings, &ctx.ctrl_state);
     DaemonState {
         observing: ctx.actuator.observes_only(),
+        timestamp_ms: unix_millis_now(),
+        sensor_misses: ctx.miss_counts.clone(),
+        last_reload: ctx.last_reload,
         sensors: readings
             .iter()
             .map(|(id, reading)| {
