@@ -56,12 +56,11 @@ fn init_tracing(level: &str) {
     }
 }
 
-/// Install a panic hook that releases every PWM channel before unwinding, so a
-/// crash never leaves the fans stuck under manual control.
-fn install_release_panic_hook(actuator: Arc<dyn Actuator>) {
+/// Force full speed on any panic, before the process aborts.
+fn install_panic_hook(actuator: Arc<dyn Actuator>) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = actuator.release_all();
+        actuator.latch_full_speed();
         previous(info);
     }));
 }
@@ -93,7 +92,7 @@ async fn main() -> eyre::Result<()> {
         .await
         .wrap_err("looking for the configured hardware")?;
 
-    install_release_panic_hook(Arc::clone(&actuator));
+    install_panic_hook(Arc::clone(&actuator));
 
     let state = Arc::new(RwLock::new(DaemonState::default()));
     let shutdown = CancellationToken::new();

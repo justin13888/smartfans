@@ -49,10 +49,7 @@ pub use ipc::{
     CharacterizationSnapshot, CharacterizationStatusReport, DaemonState, IpcClient, IpcError,
     IpcServer, Request, Response, SafetyStatus, SensorSnapshot,
 };
-pub use safety::{
-    Clock, Escalation, FakeClock, Heartbeat, SafetyConfig, SafetyError, SafetyMonitor, SystemClock,
-    WatchdogHandle,
-};
+pub use safety::{Assessor, Fault, Heartbeat, SafetyConfig, Severity, WatchdogHandle};
 pub use sensor::{
     MockHwmonSource, RealHwmonSource, ReplayHwmonSource, SensorDescriptor, SensorError,
     SensorSource,

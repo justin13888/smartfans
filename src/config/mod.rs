@@ -10,6 +10,7 @@ mod validate;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use indexmap::IndexMap;
 use notify::Watcher as _;
@@ -189,6 +190,8 @@ pub enum ConfigError {
 pub struct Config {
     /// Daemon-wide settings.
     pub daemon: DaemonConfig,
+    /// Failure thresholds.
+    pub safety: SafetySettings,
     /// Sensors by alias, in declaration order.
     pub sensors: IndexMap<String, SensorSpec>,
     /// Fan groups, keyed by ID, in declaration order.
@@ -204,14 +207,23 @@ pub struct DaemonConfig {
     pub poll_interval_ms: u64,
     /// Consecutive control-loop failures before the supervisor gives up.
     pub max_consecutive_failures: u32,
-    /// Seconds of stable operation that reset the failure counter.
-    pub min_stable_secs: u64,
     /// Seconds to wait at start-up for configured chips and sensors.
     pub hardware_wait_secs: u32,
     /// Optional path to append a telemetry CSV.
     pub telemetry_csv_path: Option<PathBuf>,
     /// Unix-domain socket path for IPC.
     pub ipc_socket_path: PathBuf,
+}
+
+/// Failure thresholds from the `[safety]` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafetySettings {
+    /// Consecutive failed reads before a sensor counts as lost.
+    pub max_sensor_misses: u32,
+    /// Longest acceptable silence from the control loop.
+    pub heartbeat_timeout: Duration,
+    /// How long a driven fan may read 0 RPM.
+    pub stall_tolerance: Duration,
 }
 
 /// One configured fan group.
@@ -395,7 +407,6 @@ mod tests {
     use super::*;
     use crate::sensor::{MockHwmonSource, SensorSource as _};
     use std::io::Write;
-    use std::time::Duration;
 
     const MINIMAL: &str = r#"
 [daemon]

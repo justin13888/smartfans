@@ -18,6 +18,9 @@ pub(crate) struct RawConfig {
     /// The `[daemon]` table.
     #[serde(default)]
     pub daemon: RawDaemon,
+    /// The `[safety]` table.
+    #[serde(default)]
+    pub safety: RawSafety,
     /// The `[sensors]` table: alias → sensor.
     #[serde(default)]
     pub sensors: IndexMap<String, RawSensor>,
@@ -78,8 +81,6 @@ pub(crate) struct RawDaemon {
     pub poll_interval_ms: u64,
     /// Consecutive control-loop failures before the supervisor gives up.
     pub max_consecutive_failures: u32,
-    /// Seconds of stable operation that reset the failure counter.
-    pub min_stable_secs: u64,
     /// How long to wait at start-up for configured chips and sensors.
     pub hardware_wait_secs: u32,
     /// Optional path to append a telemetry CSV.
@@ -93,10 +94,31 @@ impl Default for RawDaemon {
         Self {
             poll_interval_ms: 1000,
             max_consecutive_failures: 5,
-            min_stable_secs: 60,
             hardware_wait_secs: 60,
             telemetry_csv_path: None,
             ipc_socket_path: PathBuf::from("/run/smartfans/sock"),
+        }
+    }
+}
+
+/// The `[safety]` table.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct RawSafety {
+    /// Consecutive failed reads before a sensor counts as lost.
+    pub max_sensor_misses: u32,
+    /// Seconds of silence from the control loop before it counts as hung.
+    pub heartbeat_timeout_secs: u32,
+    /// Seconds a driven fan may read 0 RPM before a warning.
+    pub stall_tolerance_secs: u32,
+}
+
+impl Default for RawSafety {
+    fn default() -> Self {
+        Self {
+            max_sensor_misses: 5,
+            heartbeat_timeout_secs: 5,
+            stall_tolerance_secs: 10,
         }
     }
 }

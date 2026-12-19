@@ -72,6 +72,14 @@ pub trait Actuator: Send + Sync {
     /// fails.
     fn set_duty(&self, channel: &PwmChannel, duty: DutyCycle) -> Result<(), ActuatorError>;
 
+    /// Drive every owned channel at full speed, best effort, without waiting on
+    /// anything that could hang for long. Safe to call from a panic hook.
+    fn full_speed(&self);
+
+    /// Like [`full_speed`](Actuator::full_speed), and from now on
+    /// [`set_duty`](Actuator::set_duty) does the same whatever it is asked.
+    fn latch_full_speed(&self);
+
     /// Hand a channel back to the firmware. Does nothing if it is not owned.
     ///
     /// # Errors

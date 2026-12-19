@@ -56,7 +56,6 @@ pub async fn control_tick(ctx: &mut LoopCtx, now: Instant) -> Result<(), Control
 
     // Heartbeat before the writes: it reflects this tick's intent. The tach
     // readings are the previous tick's (this tick's are read after the writes).
-    ctx.tick_number += 1;
     let heartbeat = build_heartbeat(ctx, &readings, &commands, now);
     ctx.watchdog.ping(heartbeat);
 
@@ -204,11 +203,10 @@ fn build_heartbeat(
     now: Instant,
 ) -> Heartbeat {
     Heartbeat {
-        tick_number: ctx.tick_number,
         at: now,
-        sensor_miss_counts: ctx.miss_counts.clone(),
-        tach_readings: ctx.last_tachs.clone(),
-        current_duties: commands.clone(),
+        sensor_misses: ctx.miss_counts.clone(),
+        tachs: ctx.last_tachs.clone(),
+        duties: commands.clone(),
         sensor_values: readings
             .iter()
             .map(|(id, reading)| (id.clone(), reading.value))
@@ -383,14 +381,13 @@ primary = "front"
         use std::time::{Duration, Instant};
 
         use tokio::sync::RwLock;
-        use tokio_util::sync::CancellationToken;
 
         use crate::actuator::{Actuator, MockActuator};
         use crate::config;
         use crate::daemon::control_tick;
         use crate::daemon::loopctx::{ActiveOverride, LoopCtx};
         use crate::ipc::DaemonState;
-        use crate::safety::{SafetyConfig, SafetyMonitor, SystemClock};
+        use crate::safety::{self, SafetyConfig};
         use crate::sensor::{MockHwmonSource, SensorSource};
         use crate::testkit::FakeSysfs;
         use crate::types::{DutyCycle, GroupId};
@@ -416,13 +413,8 @@ primary = "front"
             let actuator: Arc<dyn Actuator> = mock.clone();
             let state = Arc::new(RwLock::new(DaemonState::default()));
 
-            let (_monitor, watchdog, safety_status) = SafetyMonitor::new(
-                SafetyConfig::default(),
-                Arc::clone(&actuator),
-                SystemClock,
-                32,
-                CancellationToken::new(),
-            );
+            let (watchdog, safety_status, _thread) =
+                safety::spawn(SafetyConfig::default(), Arc::clone(&actuator)).expect("monitor");
             let ctx = LoopCtx::build(
                 config,
                 dir.path(),

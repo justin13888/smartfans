@@ -12,10 +12,10 @@ use crate::control::ResponseCurve;
 use crate::sensor::SensorSpec;
 use crate::types::{Celsius, DutyCycle, GroupId, SensorId};
 
-use super::schema::RawConfig;
+use super::schema::{RawConfig, RawSafety};
 use super::{
-    ChannelSpec, Config, ConfigError, DaemonConfig, FanGroupConfig, RuleConfig, SecondaryGroup,
-    TachChannel,
+    ChannelSpec, Config, ConfigError, DaemonConfig, FanGroupConfig, RuleConfig, SafetySettings,
+    SecondaryGroup, TachChannel,
 };
 
 /// Lowest permitted floor. Most fans stall somewhat above this; a group that
@@ -36,6 +36,7 @@ const HYSTERESIS_C: std::ops::RangeInclusive<f32> = 0.0..=15.0;
 /// Returns the first [`ConfigError`] encountered.
 pub(super) fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
     let daemon = validate_daemon(&raw)?;
+    let safety = validate_safety(&raw.safety)?;
     let fan_groups = validate_fan_groups(&raw)?;
     let sensors = validate_sensors(&raw)?;
     let rules = validate_rules(&raw, &fan_groups, &sensors)?;
@@ -43,6 +44,7 @@ pub(super) fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
 
     Ok(Config {
         daemon,
+        safety,
         sensors,
         fan_groups,
         rules,
@@ -93,10 +95,48 @@ fn validate_daemon(raw: &RawConfig) -> Result<DaemonConfig, ConfigError> {
     Ok(DaemonConfig {
         poll_interval_ms: raw.daemon.poll_interval_ms,
         max_consecutive_failures: raw.daemon.max_consecutive_failures,
-        min_stable_secs: raw.daemon.min_stable_secs,
         hardware_wait_secs: raw.daemon.hardware_wait_secs,
         telemetry_csv_path: raw.daemon.telemetry_csv_path.clone(),
         ipc_socket_path: raw.daemon.ipc_socket_path.clone(),
+    })
+}
+
+/// Validate and convert the `[safety]` table.
+fn validate_safety(raw: &RawSafety) -> Result<SafetySettings, ConfigError> {
+    let checks = [
+        (
+            "max_sensor_misses",
+            raw.max_sensor_misses,
+            1..=60,
+            "between 1 and 60",
+        ),
+        // Above two poll intervals, and below the unit's WatchdogSec.
+        (
+            "heartbeat_timeout_secs",
+            raw.heartbeat_timeout_secs,
+            5..=10,
+            "between 5 and 10",
+        ),
+        (
+            "stall_tolerance_secs",
+            raw.stall_tolerance_secs,
+            1..=600,
+            "between 1 and 600",
+        ),
+    ];
+    for (field, value, range, allowed) in checks {
+        if !range.contains(&value) {
+            return Err(ConfigError::OutOfRange {
+                field: field.to_owned(),
+                value: value.into(),
+                allowed,
+            });
+        }
+    }
+    Ok(SafetySettings {
+        max_sensor_misses: raw.max_sensor_misses,
+        heartbeat_timeout: Duration::from_secs(raw.heartbeat_timeout_secs.into()),
+        stall_tolerance: Duration::from_secs(raw.stall_tolerance_secs.into()),
     })
 }
 

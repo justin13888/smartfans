@@ -1,7 +1,9 @@
 //! [`RealHwmonActuator`] — the only code that writes PWM attributes.
 
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
+use std::time::{Duration, Instant};
 
 use crate::hwmon::{HwmonError, attr};
 use crate::types::{DutyCycle, PwmChannel, Rpm};
@@ -11,6 +13,10 @@ use super::{Actuator, ActuatorError};
 
 /// `pwmN_enable` value for software control.
 const MANUAL: u8 = 1;
+/// `pwmN_enable` value for "fan at full speed, no control".
+const UNCONTROLLED: u8 = 0;
+/// How long to wait for another thread's hardware write before giving up.
+const LOCK_PATIENCE: Duration = Duration::from_secs(1);
 
 /// Drives PWM channels through sysfs.
 ///
@@ -20,6 +26,8 @@ pub struct RealHwmonActuator {
     /// Owned channels and what to restore. The lock is held across hardware
     /// writes, so writes from different threads cannot interleave.
     originals: Mutex<Originals>,
+    /// Once set, the only duty this actuator writes is full speed.
+    latched: AtomicBool,
 }
 
 impl RealHwmonActuator {
@@ -34,6 +42,7 @@ impl RealHwmonActuator {
         let originals = Originals::load(originals_path.into()).map_err(ActuatorError::Record)?;
         Ok(Self {
             originals: Mutex::new(originals),
+            latched: AtomicBool::new(false),
         })
     }
 
@@ -76,7 +85,41 @@ impl Actuator for RealHwmonActuator {
                 channel: channel.clone(),
             });
         }
+        if self.latched.load(Ordering::SeqCst) {
+            return drive_full_speed(channel);
+        }
         Ok(attr::write(&channel.pwm_path(), duty.0)?)
+    }
+
+    fn full_speed(&self) {
+        // A panic hook may run while this very thread holds the lock, so give
+        // up rather than deadlock. The fail-safe unit hook covers that case.
+        let deadline = Instant::now() + LOCK_PATIENCE;
+        let originals = loop {
+            match self.originals.try_lock() {
+                Ok(guard) => break guard,
+                Err(TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    tracing::error!("could not force full speed: the fan driver is not responding");
+                    return;
+                }
+            }
+        };
+        for channel in originals.channels() {
+            if let Err(error) = drive_full_speed(&channel) {
+                tracing::error!(%channel, %error, "could not force full speed");
+            }
+        }
+    }
+
+    fn latch_full_speed(&self) {
+        // Set first: a write already in progress finishes before full_speed
+        // gets the lock, and every later one sees the latch.
+        self.latched.store(true, Ordering::SeqCst);
+        self.full_speed();
     }
 
     fn release(&self, channel: &PwmChannel) -> Result<(), ActuatorError> {
@@ -84,7 +127,11 @@ impl Actuator for RealHwmonActuator {
         let Some(original) = originals.get(channel) else {
             return Ok(());
         };
-        restore(channel, original)?;
+        if let Err(error) = restore(channel, original) {
+            // Neither we nor the firmware can be relied on to drive it now.
+            drive_full_speed(channel)?;
+            return Err(error);
+        }
         // Only now is it safe to forget how the firmware had it.
         originals.remove(channel).map_err(ActuatorError::Record)
     }
@@ -95,6 +142,33 @@ impl Actuator for RealHwmonActuator {
 
     fn owned_channels(&self) -> Vec<PwmChannel> {
         self.lock().channels()
+    }
+}
+
+/// Force one channel to full speed and confirm it.
+///
+/// Prefers manual mode at maximum duty, because that reads back as a duty. If
+/// the chip will not hold it, `pwmN_enable = 0` means "no control, full speed"
+/// throughout the hwmon ABI.
+pub(super) fn drive_full_speed(channel: &PwmChannel) -> Result<(), ActuatorError> {
+    let manual = || -> Result<bool, HwmonError> {
+        attr::write(&channel.enable_path(), MANUAL)?;
+        attr::write(&channel.pwm_path(), DutyCycle::MAX.0)?;
+        Ok(attr::read::<u8>(&channel.enable_path())? == MANUAL
+            && attr::read::<u8>(&channel.pwm_path())? == DutyCycle::MAX.0)
+    };
+    if matches!(manual(), Ok(true)) {
+        return Ok(());
+    }
+    attr::write(&channel.enable_path(), UNCONTROLLED)?;
+    let enable: u8 = attr::read(&channel.enable_path())?;
+    if enable == UNCONTROLLED {
+        Ok(())
+    } else {
+        Err(ActuatorError::ControlRefused {
+            channel: channel.clone(),
+            enable,
+        })
     }
 }
 
@@ -220,6 +294,10 @@ mod tests {
         actuator.take_control(&bench.channel).expect("take");
         std::fs::remove_file(bench.channel.enable_path()).expect("break the chip");
         assert!(actuator.release(&bench.channel).is_err());
+        assert!(
+            !bench.channel.enable_path().exists(),
+            "never creates attributes"
+        );
         assert!(bench.record().exists());
         assert_eq!(
             actuator.owned_channels(),
@@ -239,6 +317,65 @@ mod tests {
         actuator
             .release(&bench.channel)
             .expect("nothing to release");
+    }
+
+    #[test]
+    fn full_speed_is_forced_whatever_the_mode() {
+        let bench = Bench::new();
+        let actuator = bench.actuator();
+        actuator.take_control(&bench.channel).expect("take");
+        bench
+            .chip
+            .add_pwm(1, 60, 5)
+            .expect("firmware grabs it back");
+        actuator.full_speed();
+        assert_eq!(bench.hardware(), (1, 255));
+
+        // Without the latch, normal control may resume.
+        actuator
+            .set_duty(&bench.channel, DutyCycle(80))
+            .expect("set");
+        assert_eq!(bench.hardware(), (1, 80));
+    }
+
+    #[test]
+    fn once_latched_no_lower_duty_reaches_the_hardware() {
+        let bench = Bench::new();
+        let actuator = bench.actuator();
+        actuator.take_control(&bench.channel).expect("take");
+        actuator.latch_full_speed();
+        bench
+            .chip
+            .add_pwm(1, 60, 5)
+            .expect("firmware grabs it back");
+        actuator
+            .set_duty(&bench.channel, DutyCycle(60))
+            .expect("set");
+        assert_eq!(bench.hardware(), (1, 255));
+
+        actuator
+            .release_all()
+            .expect("an operator may still hand back");
+        assert_eq!(bench.hardware().0, 5);
+    }
+
+    #[test]
+    fn a_chip_that_will_not_take_a_duty_is_switched_to_uncontrolled() {
+        let bench = Bench::new();
+        let actuator = bench.actuator();
+        actuator.take_control(&bench.channel).expect("take");
+        std::fs::remove_file(bench.channel.pwm_path()).expect("break the duty register");
+        actuator.full_speed();
+        let enable: u8 = attr::read(&bench.channel.enable_path()).expect("read");
+        assert_eq!(enable, UNCONTROLLED);
+    }
+
+    #[test]
+    fn a_stuck_lock_cannot_hang_the_panic_hook() {
+        let bench = Bench::new();
+        let actuator = bench.actuator();
+        let _held = actuator.lock();
+        actuator.full_speed();
     }
 
     #[test]

@@ -7,12 +7,11 @@ use smartfans::actuator::{Actuator, MockActuator};
 use smartfans::config;
 use smartfans::daemon::{LoopCtx, control_tick};
 use smartfans::ipc::DaemonState;
-use smartfans::safety::{SafetyConfig, SafetyMonitor, SystemClock};
+use smartfans::safety::{self, SafetyConfig};
 use smartfans::sensor::{MockHwmonSource, SensorSource};
 use smartfans::testkit::FakeSysfs;
 use smartfans::types::GroupId;
 use tokio::sync::RwLock;
-use tokio_util::sync::CancellationToken;
 
 const CONFIG_ONE_GROUP: &str = r#"
 [sensors]
@@ -86,13 +85,8 @@ fn build_ctx(
     let actuator: Arc<dyn Actuator> = mock.clone();
     let state = Arc::new(RwLock::new(DaemonState::default()));
 
-    let (_monitor, watchdog, safety_status) = SafetyMonitor::new(
-        SafetyConfig::default(),
-        Arc::clone(&actuator),
-        SystemClock,
-        32,
-        CancellationToken::new(),
-    );
+    let (watchdog, safety_status, _thread) =
+        safety::spawn(SafetyConfig::default(), Arc::clone(&actuator)).expect("monitor");
     let ctx = LoopCtx::build(
         config,
         hwmon_root,

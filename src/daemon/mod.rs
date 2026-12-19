@@ -2,7 +2,8 @@
 //!
 //! [`control_tick`] is the testable heart of the loop. [`run`] wires every
 //! subsystem together — safety monitor, IPC server, config watcher, signal
-//! handling — and supervises the control loop with restart-on-failure backoff.
+//! handling — and runs the control loop. If ticks fail, the fans go to full speed
+//! while it retries; if they keep failing, it exits and leaves them there.
 
 pub(crate) mod characterize;
 mod hardware;
@@ -31,7 +32,7 @@ use crate::ipc::{
     CharacterizationCommand, CharacterizationStartResult, DaemonState, IpcServer, OverrideCommand,
     ReloadRequest, ReloadSource,
 };
-use crate::safety::{SafetyMonitor, SystemClock};
+use crate::safety;
 use crate::sensor::SensorSource;
 
 use characterize::CharacterizationJob;
@@ -88,15 +89,6 @@ pub enum ControlLoopError {
     Telemetry(#[from] crate::telemetry::TelemetryError),
 }
 
-/// Why the control loop stopped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShutdownReason {
-    /// A `SIGTERM`/`SIGINT` (or IPC) shutdown was requested.
-    SignalReceived,
-    /// The safety subsystem escalated to `ReleaseAll`.
-    SafetyShutdown,
-}
-
 /// Run the daemon: wire every subsystem together and supervise the control
 /// loop until a shutdown is requested.
 ///
@@ -123,16 +115,10 @@ pub async fn run(
     let (characterization_tx, mut characterization_rx) =
         mpsc::channel::<CharacterizationCommand>(8);
 
-    // Safety monitor on its own task.
-    let safety_shutdown = CancellationToken::new();
-    let (monitor, watchdog, safety_status) = SafetyMonitor::new(
-        resolve::safety_config_from(&config),
+    let (watchdog, safety_status, _monitor) = safety::spawn(
+        resolve::safety_config_from(&config, &sensor.discover()?),
         Arc::clone(&actuator),
-        SystemClock,
-        32,
-        safety_shutdown.clone(),
-    );
-    tokio::spawn(monitor.run());
+    )?;
 
     // IPC server on its own task.
     let ipc = IpcServer::new(
@@ -183,114 +169,48 @@ pub async fn run(
     )?;
 
     let max_failures = config.daemon.max_consecutive_failures;
-    let min_stable = Duration::from_secs(config.daemon.min_stable_secs);
-    let poll = Duration::from_millis(config.daemon.poll_interval_ms.max(1));
-    let mut consecutive_failures = 0_u32;
-    let mut ready_signalled = false;
-
+    let mut failures = 0_u32;
+    let mut ready = false;
+    let mut interval = tokio::time::interval(Duration::from_millis(config.daemon.poll_interval_ms));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let outcome = loop {
-        let started = Instant::now();
-        match run_control_loop(
-            &mut ctx,
-            poll,
-            &shutdown,
-            &safety_shutdown,
-            &mut reload_rx,
-            &mut override_rx,
-            &mut characterization_rx,
-            &config_path,
-            &hwmon_root,
-            &shared_toml,
-            &mut ready_signalled,
-        )
-        .await
-        {
-            Ok(ShutdownReason::SignalReceived) => break Ok(()),
-            Ok(ShutdownReason::SafetyShutdown) => {
-                tracing::error!("safety subsystem requested shutdown");
-                break Ok(());
-            }
-            Err(err) => {
-                consecutive_failures += 1;
-                tracing::error!(
-                    error = %err,
-                    attempt = consecutive_failures,
-                    "control loop failed",
-                );
-                let _ = actuator.release_all();
-                if consecutive_failures >= max_failures {
-                    break Err(DaemonError::from(err));
-                }
-                let backoff = Duration::from_secs(2_u64.pow(consecutive_failures.min(6)));
-                tokio::time::sleep(backoff).await;
-                for channel in ctx.resolved.all_channels() {
-                    if let Err(err) = actuator.take_control(&channel) {
-                        tracing::warn!(
-                            channel = %channel,
-                            error = %err,
-                            "re-acquiring a channel after backoff failed",
-                        );
+        tokio::select! {
+            _ = interval.tick() => match control_tick(&mut ctx, Instant::now()).await {
+                Ok(()) => {
+                    failures = 0;
+                    sysnotify::watchdog_ping();
+                    if !ready {
+                        ready = true;
+                        sysnotify::ready();
+                        tracing::info!("smartfansd ready");
                     }
                 }
+                Err(error) => {
+                    failures += 1;
+                    tracing::error!(%error, failures, "control tick failed; fans at full speed");
+                    actuator.full_speed();
+                    if failures >= max_failures {
+                        break Err(DaemonError::ControlLoop(error));
+                    }
+                }
+            },
+            () = shutdown.cancelled() => break Ok(()),
+            Some(request) = reload_rx.recv() => {
+                apply_reload(&mut ctx, &request, &config_path, &hwmon_root, &shared_toml).await;
             }
-        }
-        if started.elapsed() >= min_stable {
-            consecutive_failures = 0;
+            Some(command) = override_rx.recv() => apply_override(&mut ctx, command),
+            Some(command) = characterization_rx.recv() => {
+                apply_characterization_command(&mut ctx, command);
+            }
         }
     };
 
     sysnotify::stopping();
-    let released = actuator.release_all();
-    outcome.and(released.map_err(DaemonError::from))
-}
-
-/// One run of the control loop, ending on shutdown, a safety escalation, or a
-/// control-loop error.
-#[allow(clippy::too_many_arguments)] // an internal split-out of `run`
-async fn run_control_loop(
-    ctx: &mut LoopCtx,
-    poll: Duration,
-    shutdown: &CancellationToken,
-    safety_shutdown: &CancellationToken,
-    reload_rx: &mut mpsc::Receiver<ReloadRequest>,
-    override_rx: &mut mpsc::Receiver<OverrideCommand>,
-    characterization_rx: &mut mpsc::Receiver<CharacterizationCommand>,
-    config_path: &Path,
-    hwmon_root: &Path,
-    shared_toml: &Arc<RwLock<String>>,
-    ready_signalled: &mut bool,
-) -> Result<ShutdownReason, ControlLoopError> {
-    let mut interval = tokio::time::interval(poll);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            _ = interval.tick() => {
-                control_tick(ctx, Instant::now()).await?;
-                sysnotify::watchdog_ping();
-                if !*ready_signalled {
-                    *ready_signalled = true;
-                    sysnotify::ready();
-                    tracing::info!("smartfansd ready");
-                }
-            }
-            () = shutdown.cancelled() => {
-                return Ok(ShutdownReason::SignalReceived);
-            }
-            () = safety_shutdown.cancelled() => {
-                return Ok(ShutdownReason::SafetyShutdown);
-            }
-            Some(request) = reload_rx.recv() => {
-                apply_reload(ctx, &request, config_path, hwmon_root, shared_toml)
-                    .await;
-            }
-            Some(command) = override_rx.recv() => {
-                apply_override(ctx, command);
-            }
-            Some(command) = characterization_rx.recv() => {
-                apply_characterization_command(ctx, command);
-            }
-        }
+    if outcome.is_err() {
+        actuator.latch_full_speed();
+        return outcome;
     }
+    Ok(actuator.release_all()?)
 }
 
 /// Handle a characterization command from the IPC layer.

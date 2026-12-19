@@ -1,6 +1,7 @@
 //! [`MockActuator`] — an in-memory actuator for unit tests.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use crate::types::{DutyCycle, PwmChannel, Rpm};
@@ -18,6 +19,8 @@ pub struct MockActuator {
     tach_values: HashMap<PwmChannel, Option<Rpm>>,
     /// Whether [`Actuator::release_all`] has been called at least once.
     released_all: Mutex<bool>,
+    /// Whether full speed is latched.
+    latched: AtomicBool,
 }
 
 impl MockActuator {
@@ -29,6 +32,7 @@ impl MockActuator {
             duties: Mutex::new(HashMap::new()),
             tach_values,
             released_all: Mutex::new(false),
+            latched: AtomicBool::new(false),
         }
     }
 
@@ -84,8 +88,29 @@ impl Actuator for MockActuator {
         self.duties
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(channel.clone(), duty);
+            .insert(
+                channel.clone(),
+                if self.latched.load(Ordering::SeqCst) {
+                    DutyCycle::MAX
+                } else {
+                    duty
+                },
+            );
         Ok(())
+    }
+
+    fn full_speed(&self) {
+        for channel in self.owned_channels() {
+            self.duties
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(channel, DutyCycle::MAX);
+        }
+    }
+
+    fn latch_full_speed(&self) {
+        self.latched.store(true, Ordering::SeqCst);
+        self.full_speed();
     }
 
     fn release(&self, channel: &PwmChannel) -> Result<(), ActuatorError> {

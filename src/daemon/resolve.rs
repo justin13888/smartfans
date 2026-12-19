@@ -12,6 +12,7 @@ use indexmap::IndexMap;
 use crate::config::Config;
 use crate::hwmon::Catalogue;
 use crate::safety::SafetyConfig;
+use crate::sensor::{self, SensorDescriptor};
 use crate::types::{Celsius, GroupId, PwmChannel, SensorId};
 
 use super::DaemonError;
@@ -80,29 +81,33 @@ pub fn resolve_channels(
     Ok(ResolvedChannels { groups })
 }
 
-/// Build a [`SafetyConfig`] from a validated [`Config`].
+/// Derive the monitor's thresholds.
 ///
-/// Each rule's `hard_limit_c` is folded into the safety monitor's per-sensor
-/// hard-limit map; when two rules share a sensor the lower (more conservative)
-/// limit wins. Non-config-derived fields take their defaults.
+/// A rule without a `hard_limit_c` uses the critical temperature its sensor
+/// reports, if any. When rules share a sensor the lowest limit wins.
 #[must_use]
-pub fn safety_config_from(config: &Config) -> SafetyConfig {
+pub fn safety_config_from(config: &Config, available: &[SensorDescriptor]) -> SafetyConfig {
     let mut hard_limits: HashMap<SensorId, Celsius> = HashMap::new();
     for rule in &config.rules {
-        if let Some(limit) = rule.hard_limit_c {
-            hard_limits
-                .entry(rule.sensor_id.clone())
-                .and_modify(|existing| {
-                    if limit.0 < existing.0 {
-                        *existing = limit;
-                    }
-                })
-                .or_insert(limit);
-        }
+        let reported = || {
+            sensor::find(available, &rule.sensor_id)
+                .and_then(|sensor| sensor.limits.crit)
+                .filter(|crit| crit.0 > rule.ceiling_c.0)
+        };
+        let Some(limit) = rule.hard_limit_c.or_else(reported) else {
+            tracing::warn!(sensor = %rule.sensor_id, "no hard limit: set hard_limit_c for this rule");
+            continue;
+        };
+        hard_limits
+            .entry(rule.sensor_id.clone())
+            .and_modify(|lowest| lowest.0 = lowest.0.min(limit.0))
+            .or_insert(limit);
     }
     SafetyConfig {
+        max_sensor_misses: config.safety.max_sensor_misses,
+        heartbeat_timeout: config.safety.heartbeat_timeout,
+        stall_tolerance: config.safety.stall_tolerance,
         hard_limits,
-        ..SafetyConfig::default()
     }
 }
 
@@ -111,6 +116,7 @@ mod tests {
     use super::*;
     use crate::config;
     use crate::hwmon::HwmonError;
+    use crate::sensor::{RealHwmonSource, SensorSource as _};
     use crate::testkit::FakeSysfs;
 
     const CONFIG: &str = r#"
@@ -165,10 +171,27 @@ primary = "front"
     #[test]
     fn safety_config_folds_rule_hard_limits() {
         let cfg = config::parse(CONFIG).expect("config");
-        let safety = safety_config_from(&cfg);
+        let safety = safety_config_from(&cfg, &[]);
         assert_eq!(
             safety.hard_limits[&SensorId::from("k10temp:Tctl")],
             Celsius(95.0),
+        );
+    }
+
+    #[test]
+    fn a_rule_without_a_limit_uses_the_one_its_sensor_reports() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tree = FakeSysfs::create(dir.path()).expect("tree");
+        let chip = tree.add_chip("k10temp").expect("chip");
+        chip.add_temp(1, Some("Tctl"), 50_000).expect("temp");
+        chip.write_raw("temp1_crit", "98000").expect("crit");
+        let available = RealHwmonSource::new(dir.path())
+            .discover()
+            .expect("discover");
+        let cfg = config::parse(&CONFIG.replace("hard_limit_c = 95.0", "")).expect("config");
+        assert_eq!(
+            safety_config_from(&cfg, &available).hard_limits[&SensorId::from("k10temp:Tctl")],
+            Celsius(98.0),
         );
     }
 }

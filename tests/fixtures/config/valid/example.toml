@@ -6,7 +6,6 @@
 [daemon]
 poll_interval_ms = 1000
 max_consecutive_failures = 5
-min_stable_secs = 60
 ipc_socket_path = "/run/smartfans/sock"
 
 [sensors]

@@ -64,8 +64,6 @@ pub struct LoopCtx {
     pub(crate) miss_counts: HashMap<SensorId, u32>,
     /// The previous tick's tachometer readings (for the heartbeat).
     pub(crate) last_tachs: HashMap<GroupId, Option<Rpm>>,
-    /// Monotonically increasing tick counter.
-    pub(crate) tick_number: u64,
     /// In-progress characterization job, if any.
     pub(crate) characterization: Option<CharacterizationJob>,
 }
@@ -122,7 +120,6 @@ impl LoopCtx {
             overrides: HashMap::new(),
             miss_counts: HashMap::new(),
             last_tachs: HashMap::new(),
-            tick_number: 0,
             characterization: None,
         })
     }

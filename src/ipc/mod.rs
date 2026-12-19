@@ -218,14 +218,9 @@ pub enum SafetyStatus {
         /// The warning message.
         message: String,
     },
-    /// All channels were forced to a safe-high duty.
-    SafeHigh {
-        /// The reason for the escalation.
-        reason: String,
-    },
-    /// All channels were released back to motherboard control.
-    Released {
-        /// The reason for the escalation.
+    /// Every fan is held at full speed until the daemon is restarted.
+    FullSpeed {
+        /// The fault that caused it.
         reason: String,
     },
 }
@@ -235,8 +230,7 @@ impl std::fmt::Display for SafetyStatus {
         match self {
             Self::Ok => write!(f, "OK"),
             Self::Warning { message } => write!(f, "WARNING — {message}"),
-            Self::SafeHigh { reason } => write!(f, "SAFE-HIGH — {reason}"),
-            Self::Released { reason } => write!(f, "RELEASED — {reason}"),
+            Self::FullSpeed { reason } => write!(f, "FULL SPEED — {reason}"),
         }
     }
 }
