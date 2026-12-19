@@ -8,7 +8,7 @@ mod assess;
 mod monitor;
 
 pub use assess::Assessor;
-pub use monitor::{WatchdogHandle, spawn};
+pub use monitor::{MonitorGone, WatchdogHandle, spawn};
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};

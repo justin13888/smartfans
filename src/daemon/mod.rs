@@ -80,6 +80,10 @@ pub enum ControlLoopError {
     #[error("sensor read failed: {0}")]
     Sensor(#[from] crate::sensor::SensorError),
 
+    /// Nothing is checking the loop's work.
+    #[error(transparent)]
+    Monitor(#[from] crate::safety::MonitorGone),
+
     /// Every actuator write attempted this tick failed.
     #[error("every actuator write failed this tick")]
     ActuatorFailure,
@@ -118,6 +122,7 @@ pub async fn run(
     let (watchdog, safety_status, _monitor) = safety::spawn(
         resolve::safety_config_from(&config, &sensor.discover()?),
         Arc::clone(&actuator),
+        sysnotify::watchdog_ping,
     )?;
 
     // IPC server on its own task.
@@ -178,7 +183,6 @@ pub async fn run(
             _ = interval.tick() => match control_tick(&mut ctx, Instant::now()).await {
                 Ok(()) => {
                     failures = 0;
-                    sysnotify::watchdog_ping();
                     if !ready {
                         ready = true;
                         sysnotify::ready();

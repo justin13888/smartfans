@@ -32,8 +32,8 @@ const HISTORY_FRAMES: usize = 300;
 ///
 /// # Errors
 ///
-/// Returns [`ControlLoopError`] if the sensors cannot be read, every actuator
-/// write fails, or the telemetry CSV write fails.
+/// Returns [`ControlLoopError`] if the sensors cannot be read, the safety
+/// monitor is gone, every actuator write fails, or the telemetry CSV write fails.
 pub async fn control_tick(ctx: &mut LoopCtx, now: Instant) -> Result<(), ControlLoopError> {
     let readings = ctx.sensor.read(now)?;
     update_miss_counts(&mut ctx.miss_counts, &ctx.config, &readings);
@@ -57,7 +57,7 @@ pub async fn control_tick(ctx: &mut LoopCtx, now: Instant) -> Result<(), Control
     // Heartbeat before the writes: it reflects this tick's intent. The tach
     // readings are the previous tick's (this tick's are read after the writes).
     let heartbeat = build_heartbeat(ctx, &readings, &commands, now);
-    ctx.watchdog.ping(heartbeat);
+    ctx.watchdog.ping(heartbeat)?;
 
     write_duties(ctx, &commands)?;
 
@@ -414,7 +414,8 @@ primary = "front"
             let state = Arc::new(RwLock::new(DaemonState::default()));
 
             let (watchdog, safety_status, _thread) =
-                safety::spawn(SafetyConfig::default(), Arc::clone(&actuator)).expect("monitor");
+                safety::spawn(SafetyConfig::default(), Arc::clone(&actuator), || ())
+                    .expect("monitor");
             let ctx = LoopCtx::build(
                 config,
                 dir.path(),

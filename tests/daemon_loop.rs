@@ -86,7 +86,7 @@ fn build_ctx(
     let state = Arc::new(RwLock::new(DaemonState::default()));
 
     let (watchdog, safety_status, _thread) =
-        safety::spawn(SafetyConfig::default(), Arc::clone(&actuator)).expect("monitor");
+        safety::spawn(SafetyConfig::default(), Arc::clone(&actuator), || ()).expect("monitor");
     let ctx = LoopCtx::build(
         config,
         hwmon_root,

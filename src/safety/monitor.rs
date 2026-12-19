@@ -1,7 +1,7 @@
 //! The monitor thread.
 
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -15,6 +15,11 @@ use super::{Assessor, Fault, Heartbeat, SafetyConfig, Severity};
 /// Heartbeats that may queue before the loop starts dropping them.
 const QUEUE: usize = 32;
 
+/// The monitor thread has ended while the control loop still needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the safety monitor is not running")]
+pub struct MonitorGone;
+
 /// The control loop's end of the channel to the monitor.
 #[derive(Clone)]
 pub struct WatchdogHandle {
@@ -25,8 +30,15 @@ pub struct WatchdogHandle {
 impl WatchdogHandle {
     /// Report a tick. Never blocks: if the monitor is lagging, a heartbeat is
     /// dropped, and enough of those in a row count as silence.
-    pub fn ping(&self, heartbeat: Heartbeat) {
-        let _ = self.sender.try_send(heartbeat);
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MonitorGone`] if nobody is watching any more.
+    pub fn ping(&self, heartbeat: Heartbeat) -> Result<(), MonitorGone> {
+        match self.sender.try_send(heartbeat) {
+            Ok(()) | Err(TrySendError::Full(_)) => Ok(()),
+            Err(TrySendError::Disconnected(_)) => Err(MonitorGone),
+        }
     }
 }
 
@@ -35,12 +47,16 @@ impl WatchdogHandle {
 /// It gets its own OS thread rather than a Tokio task, so a runtime wedged by
 /// a hung driver cannot take it down too.
 ///
+/// `keep_alive` runs once per heartbeat received. It is what feeds the systemd
+/// watchdog, so systemd restarts the daemon if either thread stops.
+///
 /// # Errors
 ///
 /// Returns an I/O error if the thread cannot be created.
 pub fn spawn(
     config: SafetyConfig,
     actuator: Arc<dyn Actuator>,
+    keep_alive: impl Fn() + Send + 'static,
 ) -> std::io::Result<(
     WatchdogHandle,
     watch::Receiver<SafetyStatus>,
@@ -56,6 +72,7 @@ pub fn spawn(
                 actuator.as_ref(),
                 &receiver,
                 &status_tx,
+                keep_alive,
             )
         })?;
     Ok((WatchdogHandle { sender }, status_rx, thread))
@@ -67,11 +84,13 @@ fn run(
     actuator: &dyn Actuator,
     heartbeats: &Receiver<Heartbeat>,
     status: &watch::Sender<SafetyStatus>,
+    keep_alive: impl Fn(),
 ) {
     let mut last = Instant::now();
     loop {
         let fault = match heartbeats.recv_timeout(assessor.config().heartbeat_timeout) {
             Ok(heartbeat) => {
+                keep_alive();
                 last = heartbeat.at;
                 assessor.assess(&heartbeat)
             }
@@ -136,7 +155,7 @@ mod tests {
             hard_limits: HashMap::from([(SensorId::from("cpu"), Celsius(95.0))]),
             ..SafetyConfig::default()
         };
-        let (handle, status, _thread) = spawn(config, actuator.clone()).expect("spawn");
+        let (handle, status, _thread) = spawn(config, actuator.clone(), || ()).expect("spawn");
         (actuator, channel, handle, status)
     }
 
@@ -151,13 +170,13 @@ mod tests {
     #[tokio::test]
     async fn a_critical_fault_latches_full_speed_for_good() {
         let (actuator, channel, handle, mut status) = start(Duration::from_secs(60));
-        handle.ping(at_temperature(96.0));
+        handle.ping(at_temperature(96.0)).expect("ping");
         status.changed().await.expect("status");
         assert!(matches!(*status.borrow(), SafetyStatus::FullSpeed { .. }));
         assert_eq!(actuator.duty_log()[&channel], DutyCycle::MAX);
 
         // Cooling down changes nothing, and neither does the control loop.
-        handle.ping(at_temperature(40.0));
+        handle.ping(at_temperature(40.0)).expect("ping");
         actuator.set_duty(&channel, DutyCycle(60)).expect("set");
         assert_eq!(actuator.duty_log()[&channel], DutyCycle::MAX);
     }
@@ -173,9 +192,38 @@ mod tests {
     #[test]
     fn dropping_the_handle_stops_the_monitor_quietly() {
         let actuator = Arc::new(MockActuator::empty());
-        let (handle, status, thread) = spawn(SafetyConfig::default(), actuator).expect("spawn");
+        let (handle, status, thread) =
+            spawn(SafetyConfig::default(), actuator, || ()).expect("spawn");
         drop(handle);
         thread.join().expect("clean exit");
         assert_eq!(*status.borrow(), SafetyStatus::Ok);
+    }
+
+    #[test]
+    fn only_heartbeats_keep_systemd_satisfied() {
+        let actuator = Arc::new(MockActuator::empty());
+        let (alive, pings) = std::sync::mpsc::channel();
+        let config = SafetyConfig {
+            heartbeat_timeout: Duration::from_millis(20),
+            ..SafetyConfig::default()
+        };
+        let (handle, _status, _thread) = spawn(config, actuator, move || {
+            let _ = alive.send(());
+        })
+        .expect("spawn");
+        handle.ping(Heartbeat::empty(Instant::now())).expect("ping");
+        pings.recv_timeout(Duration::from_secs(5)).expect("fed");
+        assert!(pings.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    #[test]
+    fn a_dead_monitor_is_an_error_for_the_control_loop() {
+        let (sender, receiver) = sync_channel(1);
+        drop(receiver);
+        let handle = WatchdogHandle { sender };
+        assert_eq!(
+            handle.ping(Heartbeat::empty(Instant::now())),
+            Err(MonitorGone)
+        );
     }
 }
