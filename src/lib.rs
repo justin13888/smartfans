@@ -20,6 +20,9 @@
 //! Further subsystems (sensor, actuator, control, config, telemetry, ipc,
 //! safety, daemon, tui) are added as the implementation progresses.
 
+/// Package version and the git revision it was built from.
+pub const VERSION: &str = env!("SMARTFANS_VERSION");
+
 pub mod actuator;
 pub mod config;
 pub mod control;

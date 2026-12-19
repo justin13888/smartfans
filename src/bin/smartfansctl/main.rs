@@ -13,7 +13,7 @@ use smartfans::types::GroupId;
 
 /// Control the smartfans daemon.
 #[derive(Debug, Parser)]
-#[command(name = "smartfansctl", about = "Control the smartfans daemon", version)]
+#[command(name = "smartfansctl", about = "Control the smartfans daemon", version = smartfans::VERSION)]
 struct Cli {
     /// IPC socket path.
     #[arg(long, default_value = "/run/fanctld/sock")]

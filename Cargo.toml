@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 publish = false
+repository = "https://github.com/justin13888/smartfans"
+description = "A fan-control daemon for Linux that favours a steady, quiet noise floor"
+build = "build.rs"
 
 [dependencies]
 async-trait = "0.1.89"
@@ -20,7 +23,7 @@ sd-notify = "0.5.0"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 thiserror = "2.0.18"
-tokio = { version = "1.51.1", features = ["full"] }
+tokio = { version = "1.51.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = "0.7.18"
 toml = "1.1.2"
 tracing = "0.1.44"
@@ -40,6 +43,13 @@ harness = false
 
 [lints.rust]
 missing_docs = "deny"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+strip = "symbols"
+# The panic hook makes the hardware safe first; unwinding would only let a half-dead daemon linger.
+panic = "abort"
 
 [lib]
 name = "smartfans"

@@ -12,7 +12,7 @@ use clap::Parser;
 #[command(
     name = "smartfans-tui",
     about = "Interactive terminal UI for the smartfans daemon",
-    version
+    version = smartfans::VERSION
 )]
 struct Args {
     /// IPC socket path.

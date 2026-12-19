@@ -24,7 +24,7 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 #[command(
     name = "smartfansd",
     about = "The smartfans fan-control daemon",
-    version
+    version = smartfans::VERSION
 )]
 struct Args {
     /// Path to the TOML configuration file.

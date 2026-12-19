@@ -52,6 +52,14 @@ run = "cargo deny check"
 description = "Run the benchmarks"
 run = "cargo bench"
 
+[tasks.dist]
+description = "Build the static release binaries and prove they link nothing dynamically"
+run = [
+  "cargo build --release --locked --bins --target x86_64-unknown-linux-musl",
+  "scripts/assert-static.sh target/x86_64-unknown-linux-musl/release/smartfans{d,ctl,-tui}",
+]
+shell = "bash -c"
+
 [tasks.ci]
 description = "Everything CI gates on"
 run = ["mise run lint", "mise run deny", "mise run coverage"]
