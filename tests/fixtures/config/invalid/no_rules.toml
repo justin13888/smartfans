@@ -1,0 +1,2 @@
+[sensors]
+cpu = "k10temp:Tctl"

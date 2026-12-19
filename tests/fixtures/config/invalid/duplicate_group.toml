@@ -1,0 +1,27 @@
+[sensors]
+cpu = "k10temp:Tctl"
+
+[[fan_group]]
+id = "case"
+channels = [{ hwmon = "nct6799", pwm = 3 }]
+floor = 70
+ceiling = 255
+slew_normal = 1.0
+slew_emergency = 80.0
+dwell_secs = 45
+
+[[fan_group]]
+id = "case"
+channels = [{ hwmon = "nct6799", pwm = 4 }]
+floor = 70
+ceiling = 255
+slew_normal = 1.0
+slew_emergency = 80.0
+dwell_secs = 45
+
+[[rule]]
+sensor = "cpu"
+target_c = 80.0
+ceiling_c = 92.0
+hysteresis_c = 2.5
+primary = "case"

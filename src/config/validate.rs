@@ -18,6 +18,17 @@ use super::{
     TachChannel,
 };
 
+/// Lowest permitted floor. Most fans stall somewhat above this; a group that
+/// may stop entirely gives no airflow when a sensor lies.
+const MIN_FLOOR: u8 = 20;
+/// Control-loop interval bounds. The upper one keeps two ticks inside the
+/// safety monitor's heartbeat deadline.
+const POLL_INTERVAL_MS: std::ops::RangeInclusive<u64> = 100..=2_000;
+/// Temperatures a rule may name.
+const RULE_TEMP_C: std::ops::RangeInclusive<f32> = 0.0..=150.0;
+/// A wider deadband than this would hide a real rise.
+const HYSTERESIS_C: std::ops::RangeInclusive<f32> = 0.0..=15.0;
+
 /// Validate a raw config, producing a fully-resolved [`Config`].
 ///
 /// # Errors
@@ -40,10 +51,14 @@ pub(super) fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
 
 /// Validate and convert the `[sensors]` table.
 fn validate_sensors(raw: &RawConfig) -> Result<IndexMap<String, SensorSpec>, ConfigError> {
+    let mut ids = HashSet::new();
     raw.sensors
         .iter()
         .map(|(alias, sensor)| {
             let detail = sensor.detail();
+            if !ids.insert(detail.id.clone()) {
+                return Err(ConfigError::Duplicate(format!("sensor '{}'", detail.id)));
+            }
             if detail.stuck_after_secs == Some(0) {
                 return Err(ConfigError::InvalidStuckAfter {
                     alias: alias.clone(),
@@ -65,8 +80,12 @@ fn validate_sensors(raw: &RawConfig) -> Result<IndexMap<String, SensorSpec>, Con
 
 /// Validate and convert the `[daemon]` table.
 fn validate_daemon(raw: &RawConfig) -> Result<DaemonConfig, ConfigError> {
-    if raw.daemon.poll_interval_ms == 0 {
-        return Err(ConfigError::InvalidPollInterval);
+    if !POLL_INTERVAL_MS.contains(&raw.daemon.poll_interval_ms) {
+        return Err(ConfigError::OutOfRange {
+            field: "poll_interval_ms".to_owned(),
+            value: raw.daemon.poll_interval_ms as f64,
+            allowed: "between 100 and 2000",
+        });
     }
     if raw.daemon.max_consecutive_failures == 0 {
         return Err(ConfigError::InvalidMaxFailures);
@@ -84,7 +103,28 @@ fn validate_daemon(raw: &RawConfig) -> Result<DaemonConfig, ConfigError> {
 /// Validate and convert every `[[fan_group]]`.
 fn validate_fan_groups(raw: &RawConfig) -> Result<IndexMap<GroupId, FanGroupConfig>, ConfigError> {
     let mut groups = IndexMap::new();
+    let mut claimed = HashSet::new();
     for group in &raw.fan_group {
+        if group.channels.is_empty() {
+            return Err(ConfigError::EmptyGroup {
+                group: group.id.clone(),
+            });
+        }
+        for channel in &group.channels {
+            if !claimed.insert((&channel.hwmon, channel.pwm)) {
+                return Err(ConfigError::Duplicate(format!(
+                    "channel {}/pwm{}",
+                    channel.hwmon, channel.pwm,
+                )));
+            }
+        }
+        if group.floor < MIN_FLOOR {
+            return Err(ConfigError::OutOfRange {
+                field: format!("floor of fan group '{}'", group.id),
+                value: group.floor.into(),
+                allowed: "at least 20, so the fans cannot stop",
+            });
+        }
         if group.floor >= group.ceiling {
             return Err(ConfigError::FloorAboveCeiling {
                 group: group.id.clone(),
@@ -100,6 +140,13 @@ fn validate_fan_groups(raw: &RawConfig) -> Result<IndexMap<GroupId, FanGroupConf
                 });
             }
         }
+        if group.slew_emergency < group.slew_normal {
+            return Err(ConfigError::OutOfRange {
+                field: format!("slew_emergency of fan group '{}'", group.id),
+                value: group.slew_emergency.into(),
+                allowed: "at least slew_normal",
+            });
+        }
         if group.dwell_secs == 0 {
             return Err(ConfigError::InvalidDwellSecs {
                 group: group.id.clone(),
@@ -107,7 +154,7 @@ fn validate_fan_groups(raw: &RawConfig) -> Result<IndexMap<GroupId, FanGroupConf
         }
 
         let id = GroupId::from(group.id.clone());
-        groups.insert(
+        let previous = groups.insert(
             id.clone(),
             FanGroupConfig {
                 id,
@@ -130,6 +177,9 @@ fn validate_fan_groups(raw: &RawConfig) -> Result<IndexMap<GroupId, FanGroupConf
                 dwell_secs: group.dwell_secs,
             },
         );
+        if previous.is_some() {
+            return Err(ConfigError::Duplicate(format!("fan group '{}'", group.id)));
+        }
     }
     Ok(groups)
 }
@@ -140,6 +190,9 @@ fn validate_rules(
     fan_groups: &IndexMap<GroupId, FanGroupConfig>,
     sensors: &IndexMap<String, SensorSpec>,
 ) -> Result<Vec<RuleConfig>, ConfigError> {
+    if raw.rule.is_empty() {
+        return Err(ConfigError::NoRules);
+    }
     let mut rules = Vec::with_capacity(raw.rule.len());
     for rule in &raw.rule {
         let sensor =
@@ -149,6 +202,30 @@ fn validate_rules(
                     alias: rule.sensor.clone(),
                 })?;
 
+        // These reject NaN too, which every comparison below would let through.
+        let temperatures = [
+            ("target_c", Some(rule.target_c)),
+            ("ceiling_c", Some(rule.ceiling_c)),
+            ("hard_limit_c", rule.hard_limit_c),
+        ];
+        for (key, value) in temperatures {
+            if let Some(value) = value
+                && !RULE_TEMP_C.contains(&value)
+            {
+                return Err(ConfigError::OutOfRange {
+                    field: format!("{key} of the rule for '{}'", rule.sensor),
+                    value: value.into(),
+                    allowed: "between 0 and 150",
+                });
+            }
+        }
+        if !HYSTERESIS_C.contains(&rule.hysteresis_c) {
+            return Err(ConfigError::OutOfRange {
+                field: format!("hysteresis_c of the rule for '{}'", rule.sensor),
+                value: rule.hysteresis_c.into(),
+                allowed: "between 0 and 15",
+            });
+        }
         if rule.target_c >= rule.ceiling_c {
             return Err(ConfigError::TargetAboveCeiling {
                 sensor: rule.sensor.clone(),
@@ -336,10 +413,7 @@ primary = "top"
     #[test]
     fn zero_poll_interval_is_rejected() {
         let toml = VALID.replace("poll_interval_ms = 1000", "poll_interval_ms = 0");
-        assert!(matches!(
-            parse(&toml),
-            Err(ConfigError::InvalidPollInterval)
-        ));
+        assert!(matches!(parse(&toml), Err(ConfigError::OutOfRange { .. })));
     }
 
     #[test]

@@ -150,9 +150,31 @@ pub enum ConfigError {
         sensor: String,
     },
 
-    /// `poll_interval_ms` is zero.
-    #[error("poll_interval_ms must be > 0")]
-    InvalidPollInterval,
+    /// A number is outside the range in which the daemon is safe.
+    #[error("{field} is {value}, but must be {allowed}")]
+    OutOfRange {
+        /// The setting, with enough context to find it.
+        field: String,
+        /// The configured value.
+        value: f64,
+        /// Human-readable bounds.
+        allowed: &'static str,
+    },
+
+    /// Two entries claim something only one may have.
+    #[error("{0} is used more than once")]
+    Duplicate(String),
+
+    /// A fan group lists no PWM channels.
+    #[error("fan group '{group}' has no channels")]
+    EmptyGroup {
+        /// The offending group.
+        group: String,
+    },
+
+    /// The configuration would control nothing.
+    #[error("no [[rule]] is defined, so there is nothing to control")]
+    NoRules,
 
     /// `max_consecutive_failures` is zero.
     #[error("max_consecutive_failures must be > 0")]
