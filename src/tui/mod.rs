@@ -262,7 +262,9 @@ async fn event_loop<T: Transport>(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
 ) -> Result<(), TuiError> {
     let (key_tx, mut key_rx) = mpsc::unbounded_channel();
-    tokio::task::spawn_blocking(move || {
+    // A plain thread, because the runtime would wait for a blocking task, and so
+    // for another key press, before letting the program quit.
+    std::thread::spawn(move || {
         while let Ok(event) = crossterm::event::read() {
             if let Event::Key(key) = event
                 && key.kind == KeyEventKind::Press
