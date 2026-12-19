@@ -3,10 +3,11 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 
+use crate::hwmon::{Catalogue, Chip, attr};
 use crate::types::{Celsius, SensorId, SensorReading, SensorReadings, unix_millis_now};
 
 use super::{SensorDescriptor, SensorError, SensorSource};
@@ -37,21 +38,6 @@ struct StuckState {
     last_value: f32,
     /// Consecutive polls for which the value has not changed.
     same_count: u32,
-}
-
-/// One sensor found during discovery, before identifier disambiguation.
-#[derive(Debug, Clone)]
-struct RawSensorEntry {
-    /// Contents of the chip's `name` file.
-    chip_name: String,
-    /// The `hwmonN` directory name (used to disambiguate colliding ids).
-    hwmon_dir: String,
-    /// The `N` in `tempN_input`.
-    temp_index: u32,
-    /// Label from `tempN_label`, or `"tempN"`.
-    label: String,
-    /// Absolute path to the `tempN_input` file.
-    sysfs_path: PathBuf,
 }
 
 impl RealHwmonSource {
@@ -188,15 +174,6 @@ fn update_stuck(stuck: &mut HashMap<SensorId, StuckState>, id: &SensorId, value:
     }
 }
 
-/// Parse the `N` out of a `tempN_input` file name.
-fn parse_temp_input_index(file_name: &str) -> Option<u32> {
-    file_name
-        .strip_prefix("temp")?
-        .strip_suffix("_input")?
-        .parse()
-        .ok()
-}
-
 /// Parse hwmon millidegrees from a `tempN_input` file's contents.
 fn parse_millidegrees(content: &str) -> Option<i64> {
     content.trim().parse().ok()
@@ -212,102 +189,45 @@ fn is_plausible(value: Celsius) -> bool {
     (MIN_PLAUSIBLE_C..=MAX_PLAUSIBLE_C).contains(&value.0)
 }
 
-/// Assign stable, globally-unique [`SensorId`]s to discovered sensors.
+/// Scan an hwmon root and describe every temperature input.
 ///
-/// The preferred form is `"{chip}:{label}"`. When two sensors would collide,
-/// both are disambiguated to `"{chip}@{hwmonN}:{label}"`; in the (physically
-/// impossible for real hardware, but defended against) event that this still
-/// collides, the temperature index is appended.
-fn assign_sensor_ids(raw: Vec<RawSensorEntry>) -> Vec<SensorDescriptor> {
-    let mut naive_counts: HashMap<String, usize> = HashMap::new();
-    for entry in &raw {
-        *naive_counts
-            .entry(format!("{}:{}", entry.chip_name, entry.label))
-            .or_default() += 1;
-    }
-
-    let mut ids: Vec<String> = raw
-        .iter()
-        .map(|entry| {
-            let naive = format!("{}:{}", entry.chip_name, entry.label);
-            if naive_counts.get(&naive).copied().unwrap_or(0) > 1 {
-                format!("{}@{}:{}", entry.chip_name, entry.hwmon_dir, entry.label)
-            } else {
-                naive
-            }
-        })
-        .collect();
-
-    let mut id_counts: HashMap<String, usize> = HashMap::new();
-    for id in &ids {
-        *id_counts.entry(id.clone()).or_default() += 1;
-    }
-    for (idx, entry) in raw.iter().enumerate() {
-        if id_counts.get(&ids[idx]).copied().unwrap_or(0) > 1 {
-            ids[idx] = format!("{}#{}", ids[idx], entry.temp_index);
-        }
-    }
-
-    let mut descriptors: Vec<SensorDescriptor> = raw
-        .into_iter()
-        .zip(ids)
-        .map(|(entry, id)| SensorDescriptor {
-            id: SensorId(id),
-            label: entry.label,
-            sysfs_path: entry.sysfs_path,
-            chip_name: entry.chip_name,
-        })
-        .collect();
-    descriptors.sort_by(|a, b| a.id.cmp(&b.id));
-    descriptors
-}
-
-/// Walk an hwmon root and build the sorted, disambiguated sensor catalogue.
+/// An ID is `"{chip}:{label}"`, where the chip is qualified with its device
+/// identity if its name is not unique. A label repeated within one chip gets
+/// its index appended.
 fn discover_sensors(hwmon_root: &Path) -> Result<Vec<SensorDescriptor>, SensorError> {
-    let entries = fs::read_dir(hwmon_root).map_err(|source| SensorError::Io {
-        path: hwmon_root.to_path_buf(),
-        source,
-    })?;
-
-    let mut raw: Vec<RawSensorEntry> = Vec::new();
-    for entry in entries.flatten() {
-        let chip_dir = entry.path();
-        if !chip_dir.is_dir() {
-            continue;
-        }
-        let hwmon_dir = entry.file_name().to_string_lossy().into_owned();
-
-        let chip_name = match fs::read_to_string(chip_dir.join("name")) {
-            Ok(name) => name.trim().to_owned(),
-            // No `name` file: not an hwmon chip directory.
-            Err(_) => continue,
-        };
-
-        let Ok(files) = fs::read_dir(&chip_dir) else {
-            continue;
-        };
-        for file in files.flatten() {
-            let file_name = file.file_name().to_string_lossy().into_owned();
-            let Some(temp_index) = parse_temp_input_index(&file_name) else {
-                continue;
+    let catalogue = Catalogue::scan(hwmon_root)?;
+    let mut descriptors = Vec::new();
+    for chip in catalogue.chips() {
+        let inputs: Vec<(u8, String)> = chip
+            .indices("temp", "_input")
+            .into_iter()
+            .map(|index| (index, label(chip, index)))
+            .collect();
+        for (index, label) in &inputs {
+            let repeated = inputs.iter().filter(|(_, other)| other == label).count() > 1;
+            let suffix = if repeated {
+                format!("#{index}")
+            } else {
+                String::new()
             };
-            let label = fs::read_to_string(chip_dir.join(format!("temp{temp_index}_label")))
-                .ok()
-                .map(|raw| raw.trim().to_owned())
-                .filter(|label| !label.is_empty())
-                .unwrap_or_else(|| format!("temp{temp_index}"));
-
-            raw.push(RawSensorEntry {
-                chip_name: chip_name.clone(),
-                hwmon_dir: hwmon_dir.clone(),
-                temp_index,
-                label,
-                sysfs_path: chip_dir.join(&file_name),
+            descriptors.push(SensorDescriptor {
+                id: SensorId(format!("{}:{label}{suffix}", catalogue.reference(chip))),
+                label: label.clone(),
+                sysfs_path: chip.dir.join(format!("temp{index}_input")),
+                chip_name: chip.name.clone(),
             });
         }
     }
+    descriptors.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(descriptors)
+}
 
-    Ok(assign_sensor_ids(raw))
+/// A temperature input's label, or `tempN` when the driver gives none.
+fn label(chip: &Chip, index: u8) -> String {
+    attr::read_string(&chip.dir.join(format!("temp{index}_label")))
+        .ok()
+        .filter(|label| !label.is_empty())
+        .unwrap_or_else(|| format!("temp{index}"))
 }
 
 #[cfg(test)]
@@ -369,32 +289,37 @@ mod tests {
     }
 
     #[test]
-    fn colliding_chip_and_label_get_disambiguated() {
+    fn same_named_chips_are_told_apart_by_device() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut tree = FakeSysfs::create(dir.path()).expect("tree");
-        tree.add_chip("nvme")
-            .expect("chip0")
-            .add_temp(1, Some("Composite"), 41_000)
-            .expect("temp");
-        tree.add_chip("nvme")
-            .expect("chip1")
-            .add_temp(1, Some("Composite"), 39_000)
-            .expect("temp");
-
-        let source = RealHwmonSource::new(dir.path(), 0).expect("source");
-        let ids: Vec<String> = source
+        for wwid in ["naa.5000AA", "naa.5000BB"] {
+            let chip = tree.add_chip("drivetemp").expect("chip");
+            chip.add_temp(1, None, 31_000).expect("temp");
+            chip.set_device(wwid, &[("wwid", wwid)]).expect("device");
+        }
+        let ids: Vec<SensorId> = RealHwmonSource::new(dir.path(), 0)
+            .expect("source")
             .discover()
             .expect("discover")
             .into_iter()
-            .map(|d| d.id.0)
+            .map(|descriptor| descriptor.id)
             .collect();
         assert_eq!(
             ids,
-            vec![
-                "nvme@hwmon0:Composite".to_owned(),
-                "nvme@hwmon1:Composite".to_owned(),
-            ]
+            ["naa.5000AA", "naa.5000BB"].map(|wwid| SensorId(format!("drivetemp@{wwid}:temp1"))),
         );
+    }
+
+    #[test]
+    fn a_label_repeated_within_a_chip_keeps_ids_unique() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tree = FakeSysfs::create(dir.path()).expect("tree");
+        let chip = tree.add_chip("nct6798").expect("chip");
+        chip.add_temp(1, Some("AUX"), 30_000).expect("temp");
+        chip.add_temp(2, Some("AUX"), 40_000).expect("temp");
+        let source = RealHwmonSource::new(dir.path(), 0).expect("source");
+        let readings = source.read().expect("read");
+        assert_eq!(readings[&SensorId::from("nct6798:AUX#2")].value.0, 40.0);
     }
 
     #[test]
@@ -430,14 +355,11 @@ mod tests {
     #[test]
     fn missing_hwmon_root_is_an_error() {
         let err = RealHwmonSource::new("/nonexistent/hwmon/root", 0);
-        assert!(matches!(err, Err(SensorError::Io { .. })));
+        assert!(matches!(err, Err(SensorError::Hwmon(_))));
     }
 
     #[test]
     fn parse_helpers_behave() {
-        assert_eq!(parse_temp_input_index("temp3_input"), Some(3));
-        assert_eq!(parse_temp_input_index("temp1_label"), None);
-        assert_eq!(parse_temp_input_index("pwm1"), None);
         assert_eq!(parse_millidegrees(" 72500\n"), Some(72_500));
         assert_eq!(parse_millidegrees("garbage"), None);
         assert_eq!(millidegrees_to_celsius(72_500), Celsius(72.5));
@@ -456,36 +378,6 @@ mod tests {
             md in prop_oneof![200_001_i64..=10_000_000, -10_000_000_i64..=-200_001],
         ) {
             prop_assert!(!is_plausible(millidegrees_to_celsius(md)));
-        }
-
-        #[test]
-        fn assigned_ids_are_always_unique(
-            entries in prop::collection::vec(
-                (proptest::sample::select(vec!["k10temp", "amdgpu", "nvme"]),
-                 proptest::sample::select(vec!["a", "b", "c"])),
-                0..40,
-            ),
-        ) {
-            let raw: Vec<RawSensorEntry> = entries
-                .into_iter()
-                .enumerate()
-                .map(|(i, (chip, label))| RawSensorEntry {
-                    chip_name: chip.to_owned(),
-                    // Distinct (hwmon_dir, temp_index) per entry mirrors the
-                    // real-world invariant of one `tempN_input` file per slot.
-                    hwmon_dir: format!("hwmon{}", i / 8),
-                    temp_index: (i % 8) as u32 + 1,
-                    label: label.to_owned(),
-                    sysfs_path: PathBuf::from(format!("/fake/{i}")),
-                })
-                .collect();
-            let descriptors = assign_sensor_ids(raw);
-            let mut ids: Vec<&str> =
-                descriptors.iter().map(|d| d.id.as_str()).collect();
-            let total = ids.len();
-            ids.sort_unstable();
-            ids.dedup();
-            prop_assert_eq!(ids.len(), total);
         }
     }
 }

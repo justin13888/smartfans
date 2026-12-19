@@ -41,12 +41,9 @@ pub enum DaemonError {
     #[error("configuration error: {0}")]
     Config(#[from] config::ConfigError),
 
-    /// The configuration names an hwmon chip that is not present.
-    #[error("hwmon chip '{chip}' referenced by the configuration was not found")]
-    UnknownChip {
-        /// The missing chip name.
-        chip: String,
-    },
+    /// The hwmon tree does not provide what the configuration names.
+    #[error(transparent)]
+    Hwmon(#[from] crate::hwmon::HwmonError),
 
     /// A sensor-subsystem error.
     #[error("sensor error: {0}")]

@@ -98,6 +98,23 @@ impl FakeChip {
         &self.dir
     }
 
+    /// Link the chip to a backing device at `path` below a fake
+    /// `/sys/devices`, holding the given attribute files.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the device cannot be created.
+    pub fn set_device(&self, path: &str, files: &[(&str, &str)]) -> io::Result<&Self> {
+        let root = self.dir.parent().unwrap_or(&self.dir);
+        let device = root.join(".devices").join(path);
+        fs::create_dir_all(&device)?;
+        for (file, contents) in files {
+            fs::write(device.join(file), format!("{contents}\n"))?;
+        }
+        std::os::unix::fs::symlink(&device, self.dir.join("device"))?;
+        Ok(self)
+    }
+
     /// Write a `tempN_input` file (millidegrees) and an optional
     /// `tempN_label` file.
     ///

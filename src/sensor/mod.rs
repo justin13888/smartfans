@@ -32,6 +32,10 @@ use crate::types::{SensorId, SensorReadings};
 /// fails.
 #[derive(Debug, thiserror::Error)]
 pub enum SensorError {
+    /// The hwmon tree could not be scanned.
+    #[error(transparent)]
+    Hwmon(#[from] crate::hwmon::HwmonError),
+
     /// An I/O error occurred while accessing a sysfs path.
     #[error("I/O error reading {}: {source}", .path.display())]
     Io {

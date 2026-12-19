@@ -5,12 +5,12 @@
 //! those names are resolved against the live hwmon tree into [`PwmChannel`]s.
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use indexmap::IndexMap;
 
 use crate::config::Config;
+use crate::hwmon::Catalogue;
 use crate::safety::SafetyConfig;
 use crate::types::{Celsius, GroupId, PwmChannel, SensorId};
 
@@ -46,42 +46,18 @@ impl ResolvedChannels {
     }
 }
 
-/// Scan an hwmon root, mapping each chip's `name`-file contents to its
-/// directory.
-///
-/// # Errors
-///
-/// Returns [`DaemonError::Io`] if the hwmon root cannot be enumerated.
-pub fn build_chip_map(hwmon_root: &Path) -> Result<HashMap<String, PathBuf>, DaemonError> {
-    let mut map = HashMap::new();
-    for entry in fs::read_dir(hwmon_root)?.flatten() {
-        let dir = entry.path();
-        if let Ok(name) = fs::read_to_string(dir.join("name")) {
-            map.insert(name.trim().to_owned(), dir);
-        }
-    }
-    Ok(map)
-}
-
 /// Resolve every fan group's name-based channels into hwmon paths.
 ///
 /// # Errors
 ///
-/// Returns [`DaemonError::UnknownChip`] if the config names a chip absent from
-/// the hwmon tree, or [`DaemonError::Io`] if the tree cannot be scanned.
+/// Returns [`DaemonError::Hwmon`] if the tree cannot be scanned, or the config
+/// names a chip that is absent or ambiguous.
 pub fn resolve_channels(
     config: &Config,
     hwmon_root: &Path,
 ) -> Result<ResolvedChannels, DaemonError> {
-    let chip_map = build_chip_map(hwmon_root)?;
-    let resolve_dir = |chip: &str| -> Result<PathBuf, DaemonError> {
-        chip_map
-            .get(chip)
-            .cloned()
-            .ok_or_else(|| DaemonError::UnknownChip {
-                chip: chip.to_owned(),
-            })
-    };
+    let catalogue = Catalogue::scan(hwmon_root)?;
+    let resolve_dir = |chip: &str| catalogue.find(chip).map(|chip| chip.dir.clone());
 
     let mut groups = IndexMap::new();
     for (id, group) in &config.fan_groups {
@@ -134,6 +110,7 @@ pub fn safety_config_from(config: &Config) -> SafetyConfig {
 mod tests {
     use super::*;
     use crate::config;
+    use crate::hwmon::HwmonError;
     use crate::testkit::FakeSysfs;
 
     const CONFIG: &str = r#"
@@ -160,15 +137,6 @@ primary = "front"
 "#;
 
     #[test]
-    fn build_chip_map_indexes_by_name() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        FakeSysfs::typical(dir.path()).expect("tree");
-        let map = build_chip_map(dir.path()).expect("map");
-        assert!(map.contains_key("k10temp"));
-        assert!(map.contains_key("nct6798"));
-    }
-
-    #[test]
     fn resolve_channels_maps_chip_names_to_paths() {
         let dir = tempfile::tempdir().expect("tempdir");
         FakeSysfs::typical(dir.path()).expect("tree");
@@ -190,7 +158,7 @@ primary = "front"
         let cfg = config::parse(CONFIG).expect("config");
         assert!(matches!(
             resolve_channels(&cfg, dir.path()),
-            Err(DaemonError::UnknownChip { .. }),
+            Err(DaemonError::Hwmon(HwmonError::ChipNotFound { .. })),
         ));
     }
 

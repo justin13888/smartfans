@@ -27,6 +27,7 @@ pub mod actuator;
 pub mod config;
 pub mod control;
 pub mod daemon;
+pub mod hwmon;
 pub mod ipc;
 pub mod safety;
 pub mod sensor;
