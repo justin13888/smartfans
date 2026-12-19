@@ -55,7 +55,7 @@ Copy the [example configuration](dist/config.example.toml), put those names in
 it, and check it against the machine:
 
 ```sh
-sudo install -Dm644 /usr/share/doc/smartfans/config.example.toml /etc/smartfans/config.toml
+sudo install -Dm644 /usr/share/smartfans/config.example.toml /etc/smartfans/config.toml
 sudoedit /etc/smartfans/config.toml
 smartfansd check-config --hardware
 ```

@@ -63,7 +63,7 @@ assets = [
   { source = "dist/smartfansd.service", dest = "/usr/lib/systemd/system/smartfansd.service", mode = "644" },
   { source = "dist/smartfans-observe.service", dest = "/usr/lib/systemd/user/smartfans-observe.service", mode = "644" },
   { source = "dist/smartfans.sysusers", dest = "/usr/lib/sysusers.d/smartfans.conf", mode = "644" },
-  { source = "dist/config.example.toml", dest = "/usr/share/doc/smartfans/config.example.toml", mode = "644", doc = true },
+  { source = "dist/config.example.toml", dest = "/usr/share/smartfans/config.example.toml", mode = "644" },
   { source = "README.md", dest = "/usr/share/doc/smartfans/README.md", mode = "644", doc = true },
   { source = "LICENSE", dest = "/usr/share/licenses/smartfans/LICENSE", mode = "644" },
 ]
