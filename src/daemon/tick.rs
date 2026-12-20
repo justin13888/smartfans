@@ -193,12 +193,14 @@ fn write_duties(ctx: &mut LoopCtx, commands: &FanCommands) -> Result<(), Control
             match ctx.actuator.set_duty(channel, *duty) {
                 Ok(None) => continue,
                 Ok(Some(found)) => tracing::warn!(
-                    %channel, enable = found.enable, duty = %found.duty,
-                    "something else changed this fan; control taken back",
+                    "{channel} was not as it was set (duty {}, pwm enable {}): something else \
+                     drives it too, or it ignores us; control taken back",
+                    found.duty,
+                    found.enable,
                 ),
                 Err(error) => {
                     failed += 1;
-                    tracing::warn!(%channel, %error, "could not set a fan's duty");
+                    tracing::warn!("could not set the duty of {channel}: {error}");
                 }
             }
             ctx.bad_writes.push(channel.clone());
@@ -443,15 +445,15 @@ primary = "front"
 
         use tokio::sync::RwLock;
 
-        use crate::actuator::{Actuator, MockActuator};
+        use crate::actuator::{Actuator, MockActuator, Patience, RealHwmonActuator};
         use crate::config;
         use crate::daemon::control_tick;
         use crate::daemon::loopctx::{ActiveOverride, LoopCtx};
         use crate::ipc::DaemonState;
-        use crate::safety::{self, SafetyConfig};
+        use crate::safety::{self, Fault, SafetyConfig};
         use crate::sensor::{MockHwmonSource, SensorSource};
-        use crate::testkit::FakeSysfs;
-        use crate::types::{DutyCycle, GroupId};
+        use crate::testkit::{FakeSysfs, Nct6687};
+        use crate::types::{Celsius, DutyCycle, GroupId, PwmChannel, SensorId};
 
         /// Build a loop context wired to a mock sensor and actuator.
         fn loop_ctx(
@@ -564,6 +566,82 @@ primary = "front"
                 duties.extend(mock.duty_log().values().map(|duty| duty.0));
             }
             assert_eq!(duties, [204, 204, 202, 200, 198]);
+        }
+
+        /// Run a loop against an `nct6687` until full speed latches, returning
+        /// the chip, its channel, and why.
+        async fn until_latched(
+            cpu: f32,
+            prepare: impl FnOnce(&Nct6687, &PwmChannel),
+        ) -> (Arc<Nct6687>, PwmChannel, Fault) {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut tree = FakeSysfs::create(dir.path()).expect("tree");
+            let board = tree.add_chip("nct6687").expect("chip");
+            let channel = PwmChannel::new(board.dir(), 1);
+            let chip = Arc::new(Nct6687::new(Duration::from_millis(5)));
+            chip.add_channel(channel.pwm_path(), 100);
+            prepare(&chip, &channel);
+
+            let patience = Patience {
+                settle: Duration::from_millis(20),
+                confirm: Duration::from_millis(100),
+            };
+            let record = dir.path().join("originals.json");
+            let actuator: Arc<dyn Actuator> = Arc::new(
+                RealHwmonActuator::with_registers(record, chip.clone(), patience)
+                    .expect("actuator"),
+            );
+            let limits = SafetyConfig {
+                hard_limits: [(SensorId::from("k10temp:Tctl"), Celsius(95.0))].into(),
+                ..SafetyConfig::default()
+            };
+            let (watchdog, verdict, _thread) =
+                safety::spawn(limits, Arc::clone(&actuator), || ()).expect("monitor");
+            let config = super::CONFIG
+                .replace("nct6798", "nct6687")
+                .replace("slew_normal = 2.0", "slew_normal = 200.0")
+                .replace("slew_emergency = 50.0", "slew_emergency = 200.0");
+            let mut ctx = LoopCtx::build(
+                Arc::new(config::parse(&config).expect("config")),
+                dir.path(),
+                Arc::new(MockHwmonSource::from_static(&[("k10temp:Tctl", cpu)])),
+                actuator,
+                Arc::default(),
+                watchdog,
+                verdict.clone(),
+            )
+            .expect("build loop context");
+            for _ in 0..200 {
+                control_tick(&mut ctx, Instant::now()).await.expect("tick");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let latched = verdict.borrow().latched.clone();
+                if let Some(fault) = latched {
+                    // Further ticks must not undo it.
+                    for _ in 0..5 {
+                        control_tick(&mut ctx, Instant::now()).await.expect("tick");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    return (chip, channel, fault);
+                }
+            }
+            panic!("never latched");
+        }
+
+        #[tokio::test]
+        async fn heat_ends_at_full_speed_on_a_chip_that_answers_late() {
+            let (chip, channel, fault) = until_latched(96.0, |_, _| ()).await;
+            assert!(matches!(fault, Fault::HardLimit { .. }), "{fault}");
+            let (enable, duty, _) = chip.state(&channel.pwm_path());
+            assert_eq!((enable, duty), (1, 255));
+        }
+
+        #[tokio::test]
+        async fn a_header_that_ignores_us_latches_full_speed() {
+            let deaf = |chip: &Nct6687, channel: &PwmChannel| {
+                chip.ignore_writes(&channel.pwm_path());
+            };
+            let (_, _, fault) = until_latched(89.0, deaf).await;
+            assert!(matches!(fault, Fault::ControlLost { .. }), "{fault}");
         }
     }
 }

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::actuator;
+use crate::actuator::{self, Sysfs};
 use crate::config;
 use crate::hwmon::Catalogue;
 use crate::types::PwmChannel;
@@ -26,15 +26,20 @@ pub fn failsafe(record: &Path, config: &Path, hwmon_root: &Path) -> Result<(), D
             configured_channels(config, hwmon_root)?
         }
     };
+    if channels.is_empty() {
+        return Ok(());
+    }
+    let failures =
+        actuator::drive_full_speed(&Sysfs, &channels, actuator::Patience::default().confirm);
+    tracing::warn!(
+        "forced {} of {} channels to full speed",
+        channels.len() - failures.len(),
+        channels.len(),
+    );
     let mut outcome = Ok(());
-    for channel in channels {
-        match actuator::drive_full_speed(&channel) {
-            Ok(()) => tracing::warn!(%channel, "forced to full speed"),
-            Err(error) => {
-                tracing::error!(%channel, %error, "could not force full speed");
-                outcome = Err(error.into());
-            }
-        }
+    for (channel, error) in failures {
+        tracing::error!("could not force {channel} to full speed: {error}");
+        outcome = Err(error.into());
     }
     outcome
 }

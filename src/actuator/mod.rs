@@ -4,11 +4,13 @@ mod hwmon;
 mod mock;
 mod observe;
 mod originals;
+mod registers;
 
 pub use hwmon::RealHwmonActuator;
-pub(crate) use hwmon::drive_full_speed;
+pub(crate) use hwmon::{Patience, drive_full_speed};
 pub use mock::MockActuator;
 pub use observe::ObservingActuator;
+pub use registers::{Registers, Sysfs};
 
 use std::path::Path;
 
@@ -51,6 +53,19 @@ pub enum ActuatorError {
         mode: PwmMode,
     },
 
+    /// A channel was told to run at full speed and does not show it.
+    #[error(
+        "channel {channel} was told to run at full speed but reads {duty} (pwm enable {enable})"
+    )]
+    NotFullSpeed {
+        /// The channel.
+        channel: PwmChannel,
+        /// The `pwmN_enable` value read back.
+        enable: u8,
+        /// The `pwmN` value read back.
+        duty: DutyCycle,
+    },
+
     /// The chip would not go back to its original mode.
     #[error("channel {channel} was not restored: wanted pwm enable {expected}, found {enable}")]
     NotRestored {
@@ -63,7 +78,8 @@ pub enum ActuatorError {
     },
 }
 
-/// Evidence that something else is driving a channel too, usually the firmware.
+/// Evidence that a channel is not doing as it was told: something else drives it
+/// too, usually the firmware, or the chip ignores us.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Interference {
     /// The `pwmN_enable` value found.
@@ -111,7 +127,7 @@ pub trait Actuator: Send + Sync {
     fn set_mode(&self, channel: &PwmChannel, mode: PwmMode) -> Result<(), ActuatorError>;
 
     /// Set an owned channel's duty, first checking that the previous one is
-    /// still in force. If something else has changed the channel, control is
+    /// still in force, allowing for a chip that answers late. If not, control is
     /// taken back and the interference reported.
     ///
     /// # Errors
