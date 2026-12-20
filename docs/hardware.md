@@ -19,8 +19,8 @@ what earns the first mark.
 | Chip | Driver | State | Notes |
 |---|---|---|---|
 | Nuvoton NCT6775 to NCT6799 | `nct6775` | Simulated | Most ASUS, ASRock and older boards. [Guide](guide/nct6775.md) |
-| Nuvoton NCT6687 on MSI | `nct6687`, not in the kernel | Simulated | [Guide](guide/nct6687.md) |
-| The same | `nct6683` | No | The kernel's driver only lets Mitac boards change fans |
+| Nuvoton NCT6687 on MSI | `nct6683` | Expected from Linux 7.5 | Fan speeds only before that. [Guide](guide/nct6687.md) |
+| The same | `nct6687`, not in the kernel | Simulated | Needs building for every kernel. Same guide |
 | ITE IT87xx | `it87` | Expected | Many Gigabyte boards; newer chips need a driver from outside the kernel |
 | AMD graphics cards | `amdgpu` | No | Leave these fans to the card. Its temperatures can steer case fans |
 | USB fan hubs and power supplies | various | Expected, if writable | Those marked `read-only` in the list cannot be controlled |
