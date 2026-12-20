@@ -270,3 +270,45 @@ fn the_tuning_view_shows_the_conclusion_and_what_it_rests_on() {
         }
     }
 }
+
+#[test]
+fn the_health_view_lists_every_problem_and_scrolls_through_events() {
+    let mut app = app();
+    let health = Health::default();
+    health.raise("a", Severity::Warning, "The disk is full", "Make room");
+    health.raise("b", Severity::Warning, "A sensor hangs", "Replace it");
+    for number in 0..100 {
+        health.note(Severity::Notice, format!("event {number}."));
+    }
+    app.view.health = (*health.report()).clone();
+    press(&mut app, KeyCode::Char('4'));
+    for (width, height) in SIZES.into_iter().skip(4) {
+        let drawn = text(&app, width, height);
+        let needed = [
+            "The disk is full",
+            "Make room",
+            "A sensor hangs",
+            "Replace it",
+            "event 99.",
+        ];
+        for needed in needed
+            .into_iter()
+            .chain(["every group has a tachometer", "tick 900"])
+        {
+            assert!(
+                drawn.contains(needed),
+                "{needed} at {width}x{height}:\n{drawn}"
+            );
+        }
+    }
+    press(&mut app, KeyCode::PageDown);
+    let drawn = text(&app, 100, 30);
+    assert!(
+        !drawn.contains("event 99.") && drawn.contains("event 79."),
+        "{drawn}"
+    );
+    for _ in 0..20 {
+        press(&mut app, KeyCode::PageDown);
+    }
+    assert!(text(&app, 100, 30).contains("event 0."));
+}

@@ -15,7 +15,7 @@ use crate::types::GroupId;
 use super::orders::Order;
 use super::parts::{parts, seconds};
 use super::style::{panel, quiet, strong, symbol};
-use super::views::{fans, overview, tuning};
+use super::views::{fans, health, overview, tuning};
 
 /// How long the answer to a command stays on screen.
 const MESSAGE: Duration = Duration::from_secs(8);
@@ -29,14 +29,17 @@ pub enum Tab {
     Fans,
     /// Whether the settings suit the machine.
     Tuning,
+    /// What is wrong, and what happened.
+    Health,
 }
 
 impl Tab {
     /// Every view and its name, in order.
-    const ALL: [(Self, &'static str); 3] = [
+    const ALL: [(Self, &'static str); 4] = [
         (Self::Overview, "Overview"),
         (Self::Fans, "Fans"),
         (Self::Tuning, "Tuning"),
+        (Self::Health, "Health"),
     ];
 }
 
@@ -67,6 +70,8 @@ pub struct App {
     pub tab: Tab,
     /// Which fan group is selected.
     selected: usize,
+    /// How far the list in the current view is scrolled.
+    scroll: usize,
     /// How much of the past the fans view shows.
     past: fans::Past,
     /// What is being typed, if anything.
@@ -83,6 +88,7 @@ impl Default for App {
             view: View::default(),
             tab: Tab::Overview,
             selected: 0,
+            scroll: 0,
             past: fans::Past::default(),
             prompt: None,
             help: false,
@@ -136,18 +142,35 @@ impl App {
             KeyCode::Char(digit @ '1'..='9') => {
                 let index = digit as usize - '1' as usize;
                 if let Some((tab, _)) = Tab::ALL.get(index) {
-                    self.tab = *tab;
+                    self.open(*tab);
                 }
             }
             KeyCode::Tab | KeyCode::Right => self.turn(1),
             KeyCode::BackTab | KeyCode::Left => self.turn(Tab::ALL.len() - 1),
-            KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.selected = (self.selected + 1).min(self.groups().saturating_sub(1));
-            }
+            KeyCode::Up | KeyCode::Char('k') => self.go(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.go(1),
+            KeyCode::PageUp => self.go(-20),
+            KeyCode::PageDown => self.go(20),
             code => return self.handle_own_key(code),
         }
         None
+    }
+
+    /// How many lines the current view's list has, if it has one.
+    fn lines(&self) -> Option<usize> {
+        (self.tab == Tab::Health).then_some(self.view.health.events.len())
+    }
+
+    /// Scroll, or select another fan group.
+    fn go(&mut self, by: isize) {
+        let (place, count) = match self.lines() {
+            Some(lines) => (&mut self.scroll, lines),
+            None => {
+                let groups = self.groups();
+                (&mut self.selected, groups)
+            }
+        };
+        *place = place.saturating_add_signed(by).min(count.saturating_sub(1));
     }
 
     /// Handle a key that only means something in the current view.
@@ -199,7 +222,13 @@ impl App {
     fn turn(&mut self, by: usize) {
         let here = Tab::ALL.iter().position(|(tab, _)| *tab == self.tab);
         let next = (here.unwrap_or(0) + by) % Tab::ALL.len();
-        self.tab = Tab::ALL[next].0;
+        self.open(Tab::ALL[next].0);
+    }
+
+    /// Show another view from its top.
+    fn open(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.scroll = 0;
     }
 
     /// Draw everything.
@@ -228,6 +257,9 @@ impl App {
                 }
                 Tab::Tuning => {
                     tuning::draw(frame, body, &self.view, state, self.selected);
+                }
+                Tab::Health => {
+                    health::draw(frame, body, &self.view, state, self.scroll, now);
                 }
             },
         }
@@ -348,6 +380,7 @@ impl App {
         let keys = match self.tab {
             Tab::Overview => "↑↓ select  Enter open  ? keys  q quit ",
             Tab::Fans => "t time  p pin  c cancel  i identify  ? keys ",
+            Tab::Health => "↑↓ scroll  ? keys ",
             Tab::Tuning => "m measure  c cancel  ? keys ",
         };
         let width = keys.chars().count() as u16;
