@@ -73,7 +73,7 @@ fn build_ctx(
         Arc::new(MockHwmonSource::from_static(&[("k10temp:Tctl", cpu_temp)]));
     let mock = Arc::new(MockActuator::empty());
     let actuator: Arc<dyn Actuator> = mock.clone();
-    let feed = Feed::new(Health::default(), "");
+    let feed = Feed::new(Health::default(), "", std::path::Path::new("config.toml"));
 
     let (watchdog, safety_verdict, _thread) = safety::spawn(
         SafetyConfig::default(),

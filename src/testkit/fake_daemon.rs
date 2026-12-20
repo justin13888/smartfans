@@ -17,7 +17,11 @@ impl FakeDaemon {
     /// A daemon that has just published `state`.
     #[must_use]
     pub fn new(state: DaemonState) -> Self {
-        let feed = Feed::new(Health::default(), "# fake config\n");
+        let feed = Feed::new(
+            Health::default(),
+            "# fake config\n",
+            std::path::Path::new("config.toml"),
+        );
         feed.publish(state);
         Self {
             feed,

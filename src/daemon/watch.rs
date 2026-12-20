@@ -39,7 +39,9 @@ pub(super) async fn watch(path: PathBuf, feed: Feed, commands: mpsc::Sender<Comm
         settled = Some(current);
         // Saving without changes, or a file that was removed, is not a reload.
         match std::fs::read_to_string(&path) {
-            Ok(text) if *text != *feed.config() => {
+            // Saving what was only in use so far makes no difference to the fans,
+            // but it is no longer lost at the next restart.
+            Ok(text) if *text != *feed.config() || only_in_use(&feed) => {
                 let (reply, _) = oneshot::channel();
                 let source = ReloadSource::FromDisk;
                 health.clear(PROBLEM);
@@ -65,6 +67,12 @@ pub(super) async fn watch(path: PathBuf, feed: Feed, commands: mpsc::Sender<Comm
     }
 }
 
+/// Whether the configuration in use came from a client.
+fn only_in_use(feed: &Feed) -> bool {
+    let state = feed.state();
+    state.tick > 0 && !state.config_in_file
+}
+
 /// Identify the file's current version.
 fn fingerprint(path: &Path) -> Fingerprint {
     let metadata = std::fs::metadata(path).ok()?;
@@ -87,7 +95,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "old").expect("write");
         let (sender, mut commands) = mpsc::channel(4);
-        let feed = Feed::new(Health::default(), "old");
+        let feed = Feed::new(Health::default(), "old", &path);
         tokio::spawn(watch(path.clone(), feed, sender));
         tokio::time::sleep(POLL * 4).await;
         assert!(commands.try_recv().is_err(), "nothing has changed yet");
@@ -98,5 +106,27 @@ mod tests {
         tokio::time::sleep(POLL * 4).await;
         assert!(matches!(commands.try_recv(), Ok(Command::Reload { .. })));
         assert!(commands.try_recv().is_err(), "and only once");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saving_the_configuration_in_use_is_noticed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "old").expect("write");
+        let (sender, mut commands) = mpsc::channel(4);
+        let feed = Feed::new(Health::default(), "old", &path);
+        tokio::spawn(watch(path.clone(), feed.clone(), sender));
+        tokio::time::sleep(POLL * 4).await;
+
+        // A client changed it, and then saved that.
+        feed.set_config("new");
+        let mut state = crate::testkit::sample_state();
+        state.config_in_file = false;
+        feed.publish(state);
+        tokio::time::sleep(POLL * 4).await;
+        assert!(commands.try_recv().is_err(), "the file has not changed");
+        std::fs::write(&path, "new").expect("write");
+        tokio::time::sleep(POLL * 4).await;
+        assert!(matches!(commands.try_recv(), Ok(Command::Reload { .. })));
     }
 }

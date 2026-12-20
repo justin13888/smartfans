@@ -257,6 +257,7 @@ pub async fn serve_connection<T: Transport>(
         protocol: PROTOCOL,
         version: crate::VERSION.to_owned(),
         started_ms: feed.started_ms(),
+        config_path: feed.config_path().to_owned(),
     });
     send(&mut transport, &welcome).await?;
 
@@ -418,7 +419,11 @@ mod tests {
     }
 
     fn feed() -> Feed {
-        Feed::new(Health::default(), "active")
+        Feed::new(
+            Health::default(),
+            "active",
+            std::path::Path::new("config.toml"),
+        )
     }
 
     fn tick(feed: &Feed, tick: u64) {

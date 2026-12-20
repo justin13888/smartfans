@@ -148,6 +148,7 @@ fn responses() -> Vec<(&'static str, Response)> {
                 protocol: PROTOCOL,
                 version: "1.0".to_owned(),
                 started_ms: 1_700_000_000_000,
+                config_path: PathBuf::from("/etc/smartfans/config.toml"),
             }),
         ),
         (

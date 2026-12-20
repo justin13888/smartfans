@@ -190,6 +190,7 @@ async fn serve(args: Args, actuator: Arc<dyn Actuator>, health: &Health) -> eyre
         .await
         .wrap_err("looking for the configured hardware")?;
 
+    let config_path = args.config.clone();
     daemon::run(
         config,
         daemon::Paths {
@@ -199,7 +200,7 @@ async fn serve(args: Args, actuator: Arc<dyn Actuator>, health: &Health) -> eyre
         },
         sensor,
         actuator,
-        Feed::new(health.clone(), &config_toml),
+        Feed::new(health.clone(), &config_toml, &config_path),
         CancellationToken::new(),
     )
     .await

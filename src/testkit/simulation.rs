@@ -197,7 +197,7 @@ impl SimulatedPc {
         let began = now.checked_sub(past).unwrap_or(now);
         let began_ms = unix_millis_now().saturating_sub(past.as_millis() as u64);
         let health = Health::default();
-        let feed = Feed::new(health.clone(), CONFIG);
+        let feed = Feed::new(health.clone(), CONFIG, &source.path);
         let actuator = RealHwmonActuator::new(dir.join("originals.json")).expect("an actuator");
         let actuator = Arc::new(actuator);
         // The monitor goes by the real time, which the past is far behind.

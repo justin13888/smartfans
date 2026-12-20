@@ -252,6 +252,7 @@
     "type": "tuning"
   },
   "welcome": {
+    "config_path": "/etc/smartfans/config.toml",
     "protocol": 1,
     "started_ms": 1700000000000,
     "type": "welcome",

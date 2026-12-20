@@ -9,11 +9,11 @@ use ratatui::buffer::Buffer;
 
 use crate::client::News;
 use crate::health::{Health, Severity};
-use crate::ipc::Update;
+use crate::ipc::{PROTOCOL, Update, Welcome};
 use crate::testkit::{Scenario, SimulatedPc};
 use crate::types::unix_millis_now;
 
-use super::{App, Effect, Order, Tab};
+use super::{App, Effect, Order, Tab, Texts};
 
 /// A view of a simulated PC after a while.
 fn app() -> App {
@@ -311,4 +311,54 @@ fn the_health_view_lists_every_problem_and_scrolls_through_events() {
         press(&mut app, KeyCode::PageDown);
     }
     assert!(text(&app, 100, 30).contains("event 0."));
+}
+
+#[test]
+fn the_config_view_marks_what_is_not_saved_and_keeps_a_rejected_draft() {
+    let mut app = app();
+    let now = Instant::now();
+    let welcome = Welcome {
+        protocol: PROTOCOL,
+        version: "1".to_owned(),
+        started_ms: 1,
+        config_path: "/etc/smartfans/config.toml".into(),
+    };
+    app.apply(News::Connected(welcome), now);
+    assert!(!app.wants_config(), "not on screen");
+    press(&mut app, KeyCode::Char('5'));
+    assert!(app.wants_config() && !app.wants_config(), "asks once");
+    let texts = Texts {
+        running: "floor = 80\nceiling = 255\n".to_owned(),
+        file: Some("floor = 60\nceiling = 255\n".to_owned()),
+    };
+    app.loaded(Ok(texts.clone()), now);
+    assert!(text(&app, 80, 24).contains("the same as /etc/smartfans/config.toml"));
+
+    app.view.state.as_mut().expect("state").config_in_file = false;
+    assert!(app.wants_config(), "it has changed");
+    let drawn = text(&app, 80, 24);
+    for needed in [
+        "NOT SAVED",
+        "1 + floor = 80",
+        "2   ceiling = 255",
+        "config not saved",
+    ] {
+        assert!(drawn.contains(needed), "{needed}:\n{drawn}");
+    }
+
+    let edit = press(&mut app, KeyCode::Char('e'));
+    assert_eq!(edit, Some(Effect::Edit(texts.running.clone())));
+    app.rejected("floor = 900".to_owned(), "floor is out of range", now);
+    let later = now + Duration::from_secs(600);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+    terminal.draw(|frame| app.draw(frame, later)).expect("draw");
+    let drawn = terminal.backend().to_string();
+    assert!(
+        drawn.contains("floor is out of range"),
+        "it waits to be read:\n{drawn}"
+    );
+    let again = press(&mut app, KeyCode::Char('e'));
+    assert_eq!(again, Some(Effect::Edit("floor = 900".to_owned())));
+    let save = press(&mut app, KeyCode::Char('w'));
+    assert!(matches!(save, Some(Effect::Save(path, _)) if path.ends_with("config.toml")));
 }

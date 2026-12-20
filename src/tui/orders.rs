@@ -5,6 +5,8 @@ use std::path::Path;
 use crate::ipc::{IpcClient, IpcError};
 use crate::types::GroupId;
 
+use super::views::config::Texts;
+
 /// How long a pin set here lasts, in seconds.
 const PIN_SECS: u64 = 3_600;
 /// How long fans run at full speed to be found, in seconds.
@@ -23,6 +25,8 @@ pub enum Order {
     Calibrate,
     /// Stop measuring.
     CancelCalibration,
+    /// Use the configuration in the file.
+    Reload,
 }
 
 /// Carry out an order. Returns what to tell the user.
@@ -64,5 +68,34 @@ async fn send(socket: &Path, order: Order) -> Result<String, IpcError> {
             daemon.cancel_calibration().await?;
             Ok("The fans follow the temperatures".to_owned())
         }
+        Order::Reload => {
+            daemon.reload().await?;
+            Ok("The configuration in the file is in use".to_owned())
+        }
     }
+}
+
+/// Ask for the configuration in use, and read the file it belongs to.
+pub(super) async fn load_config(socket: &Path) -> Result<Texts, String> {
+    let load = async {
+        let mut daemon = IpcClient::connect(socket, "smartfans-tui").await?;
+        let path = daemon.welcome().config_path.clone();
+        let running = daemon.get_config().await?;
+        // Only root may read it in some setups. Then nothing is marked.
+        let file = std::fs::read_to_string(path).ok();
+        Ok::<_, IpcError>(Texts { running, file })
+    };
+    load.await.map_err(|error| error.to_string())
+}
+
+/// Use a configuration until the next restart.
+pub(super) async fn try_config(socket: &Path, text: String) -> Result<(), String> {
+    let apply = async {
+        let mut daemon = IpcClient::connect(socket, "smartfans-tui").await?;
+        daemon.set_config(text).await
+    };
+    apply.await.map_err(|error| match error {
+        IpcError::DaemonError { message } => message,
+        other => other.to_string(),
+    })
 }

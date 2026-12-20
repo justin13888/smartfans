@@ -1,5 +1,6 @@
 //! [`App`] — everything the TUI shows, without a terminal or a connection.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -15,9 +16,10 @@ use crate::types::GroupId;
 use super::orders::Order;
 use super::parts::{parts, seconds};
 use super::style::{panel, quiet, strong, symbol};
-use super::views::{fans, health, overview, tuning};
+use super::views::config::Texts;
+use super::views::{config, fans, health, overview, tuning};
 
-/// How long the answer to a command stays on screen.
+/// How long good news about a command stays on screen.
 const MESSAGE: Duration = Duration::from_secs(8);
 
 /// The views.
@@ -31,15 +33,18 @@ pub enum Tab {
     Tuning,
     /// What is wrong, and what happened.
     Health,
+    /// The configuration in use.
+    Config,
 }
 
 impl Tab {
     /// Every view and its name, in order.
-    const ALL: [(Self, &'static str); 4] = [
+    const ALL: [(Self, &'static str); 5] = [
         (Self::Overview, "Overview"),
         (Self::Fans, "Fans"),
         (Self::Tuning, "Tuning"),
         (Self::Health, "Health"),
+        (Self::Config, "Config"),
     ];
 }
 
@@ -50,7 +55,15 @@ pub enum Effect {
     Quit,
     /// Ask the daemon for something.
     Ask(Order),
+    /// Let the user edit this configuration, then try it.
+    Edit(String),
+    /// Write this configuration to the daemon's file.
+    Save(PathBuf, String),
 }
+
+/// Identifies a version of the configuration: which daemon, its last reload, and
+/// whether the file has it.
+type Version = (u64, Option<u64>, bool);
 
 /// Something that is being typed.
 #[derive(Debug, Clone, PartialEq)]
@@ -70,6 +83,12 @@ pub struct App {
     pub tab: Tab,
     /// Which fan group is selected.
     selected: usize,
+    /// The configuration, and for which version of it that was asked.
+    config: Option<Texts>,
+    /// The version of the configuration that was asked for last.
+    asked: Option<Version>,
+    /// An edited configuration that the daemon rejected.
+    draft: Option<String>,
     /// How far the list in the current view is scrolled.
     scroll: usize,
     /// How much of the past the fans view shows.
@@ -88,6 +107,9 @@ impl Default for App {
             view: View::default(),
             tab: Tab::Overview,
             selected: 0,
+            config: None,
+            asked: None,
+            draft: None,
             scroll: 0,
             past: fans::Past::default(),
             prompt: None,
@@ -107,6 +129,41 @@ impl App {
     /// Take in the outcome of a command.
     pub fn answered(&mut self, outcome: Result<String, String>, now: Instant) {
         self.message = Some((outcome, now));
+    }
+
+    /// Take in the configuration that was asked for.
+    pub fn loaded(&mut self, texts: Result<Texts, String>, now: Instant) {
+        match texts {
+            Ok(texts) => {
+                self.config = Some(texts);
+                self.draft = None;
+            }
+            Err(error) => self.answered(Err(error), now),
+        }
+    }
+
+    /// Take in an edited configuration that the daemon rejected, so that the work
+    /// is not lost.
+    pub fn rejected(&mut self, draft: String, reason: &str, now: Instant) {
+        self.draft = Some(draft);
+        let text = format!("Not applied: {reason}. e goes on editing");
+        self.answered(Err(text), now);
+    }
+
+    /// Whether the configuration has to be asked for, because it is on screen and
+    /// has changed since the last time. Says so once.
+    pub fn wants_config(&mut self) -> bool {
+        let Some((daemon, state)) = self.view.daemon.as_ref().zip(self.view.state.as_ref()) else {
+            return false;
+        };
+        let reload = state.last_reload.map(|reload| reload.timestamp_ms);
+        let version = (daemon.started_ms, reload, state.config_in_file);
+        let wanted = self.tab == Tab::Config && self.view.lost.is_none();
+        if !wanted || self.asked == Some(version) {
+            return false;
+        }
+        self.asked = Some(version);
+        true
     }
 
     /// How many fan groups there are.
@@ -158,7 +215,14 @@ impl App {
 
     /// How many lines the current view's list has, if it has one.
     fn lines(&self) -> Option<usize> {
-        (self.tab == Tab::Health).then_some(self.view.health.events.len())
+        match self.tab {
+            Tab::Health => Some(self.view.health.events.len()),
+            Tab::Config => {
+                let texts = self.config.as_ref();
+                Some(texts.map_or(0, |texts| texts.running.lines().count()))
+            }
+            _ => None,
+        }
     }
 
     /// Scroll, or select another fan group.
@@ -175,6 +239,9 @@ impl App {
 
     /// Handle a key that only means something in the current view.
     fn handle_own_key(&mut self, code: KeyCode) -> Option<Effect> {
+        if self.tab == Tab::Config {
+            return self.handle_config_key(code);
+        }
         let group = self.group()?.clone();
         match (self.tab, code) {
             (Tab::Overview, KeyCode::Enter) => self.tab = Tab::Fans,
@@ -191,6 +258,26 @@ impl App {
             _ => {}
         }
         None
+    }
+
+    /// Handle a key in the configuration view.
+    fn handle_config_key(&mut self, code: KeyCode) -> Option<Effect> {
+        let running = &self.config.as_ref()?.running;
+        match code {
+            KeyCode::Char('e') => {
+                let text = self.draft.clone().unwrap_or_else(|| running.clone());
+                Some(Effect::Edit(text))
+            }
+            KeyCode::Char('w') => {
+                let daemon = self.view.daemon.as_ref()?;
+                Some(Effect::Save(daemon.config_path.clone(), running.clone()))
+            }
+            KeyCode::Char('r') => {
+                self.draft = None;
+                Some(Effect::Ask(Order::Reload))
+            }
+            _ => None,
+        }
     }
 
     /// Handle a key while something is being asked.
@@ -236,11 +323,13 @@ impl App {
         let area = frame.area();
         let verdict = self.banner(area.width, now);
         let height = (verdict.lines.len() as u16).min(area.height.saturating_sub(2));
+        let message = self.message(area.width, now);
+        let answer = message.as_ref().map_or(1, |(lines, _)| lines.len() as u16);
         let [tabs, banner, body, footer] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(height),
             Constraint::Min(0),
-            Constraint::Length(1),
+            Constraint::Length(answer),
         ])
         .areas(area);
         self.draw_tabs(frame, tabs, now);
@@ -261,6 +350,10 @@ impl App {
                 Tab::Health => {
                     health::draw(frame, body, &self.view, state, self.scroll, now);
                 }
+                Tab::Config => {
+                    let texts = self.config.as_ref();
+                    config::draw(frame, body, &self.view, state, texts, self.scroll);
+                }
             },
         }
         // What is old must not look like what is happening.
@@ -270,7 +363,11 @@ impl App {
                 .remove_modifier(Modifier::BOLD);
             frame.buffer_mut().set_style(body, faded);
         }
-        self.draw_footer(frame, footer, now);
+        if let Some((lines, style)) = message {
+            frame.render_widget(Paragraph::new(lines).style(style), footer);
+        } else {
+            self.draw_footer(frame, footer, now);
+        }
         if self.help {
             draw_help(frame, area);
         }
@@ -332,7 +429,23 @@ impl App {
         Banner { lines, style }
     }
 
-    /// Every part that has to work, or the answer to the last command.
+    /// The answer to the last command, and how it looks. A failure stays until the
+    /// next key, so that nobody misses it.
+    fn message(&self, width: u16, now: Instant) -> Option<(Vec<Line<'static>>, Style)> {
+        let (outcome, at) = self.message.as_ref()?;
+        let (text, level) = match outcome {
+            Ok(text) => (text, Level::Good),
+            Err(text) => (text, Level::Critical),
+        };
+        if outcome.is_ok() && now.saturating_duration_since(*at) >= MESSAGE {
+            return None;
+        }
+        let (mark, colour) = symbol(Some(level));
+        let style = Style::new().fg(colour).add_modifier(Modifier::BOLD);
+        Some((wrap(&format!(" {mark} {text}"), width, 6), style))
+    }
+
+    /// Every part that has to work, or what is being asked.
     fn draw_footer(&self, frame: &mut Frame, area: Rect, now: Instant) {
         if let Some(prompt) = &self.prompt {
             let question = match prompt {
@@ -346,19 +459,6 @@ impl App {
             };
             let keys = quiet(" Enter yes, Esc no");
             frame.render_widget(Line::from(vec![strong(question), keys]), area);
-            return;
-        }
-        if let Some((outcome, at)) = &self.message
-            && now.saturating_duration_since(*at) < MESSAGE
-        {
-            let (text, level) = match outcome {
-                Ok(text) => (text, Level::Good),
-                Err(text) => (text, Level::Critical),
-            };
-            let (mark, colour) = symbol(Some(level));
-            let style = Style::new().fg(colour).add_modifier(Modifier::BOLD);
-            let line = Line::styled(format!(" {mark} {text}"), style);
-            frame.render_widget(line, area);
             return;
         }
         let mut spans = Vec::new();
@@ -380,6 +480,7 @@ impl App {
         let keys = match self.tab {
             Tab::Overview => "↑↓ select  Enter open  ? keys  q quit ",
             Tab::Fans => "t time  p pin  c cancel  i identify  ? keys ",
+            Tab::Config => "e edit  w save  r reload  ? keys ",
             Tab::Health => "↑↓ scroll  ? keys ",
             Tab::Tuning => "m measure  c cancel  ? keys ",
         };
@@ -436,6 +537,9 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         ("i", "Fans: full speed for 10 s, to see which it is"),
         ("m", "Tuning: measure which fans cool what"),
         ("c", "Tuning: stop measuring"),
+        ("e", "Config: edit a copy in $EDITOR and try it"),
+        ("w", "Config: save what is in use to the file"),
+        ("r", "Config: go back to what is in the file"),
         ("?", "this list"),
         ("q", "quit; the daemon goes on"),
     ];

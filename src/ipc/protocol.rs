@@ -4,6 +4,8 @@
 //! Anything else needs a new [`PROTOCOL`]. `tests/fixtures/ipc` holds every
 //! message as it was, so a change that is not compatible fails a test.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 use crate::health::HealthReport;
@@ -117,6 +119,8 @@ pub struct Welcome {
     /// When it started, in Unix-epoch milliseconds. A new value after
     /// reconnecting means that it restarted in between.
     pub started_ms: u64,
+    /// Its configuration file.
+    pub config_path: PathBuf,
 }
 
 /// What the daemon sends on a connection that has subscribed.

@@ -1,5 +1,6 @@
 //! [`Feed`] — what the daemon publishes for its clients.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::watch;
@@ -30,6 +31,8 @@ struct Inner {
     tuning: watch::Sender<(Arc<TuningReport>, Arc<History>)>,
     /// Text of the configuration in use.
     config: Mutex<Arc<str>>,
+    /// The file that it comes from.
+    config_path: PathBuf,
     /// What is wrong.
     health: Health,
     /// When the daemon started.
@@ -37,14 +40,15 @@ struct Inner {
 }
 
 impl Feed {
-    /// A feed with nothing in it yet.
+    /// A feed with nothing in it yet, for a daemon with this configuration.
     #[must_use]
-    pub fn new(health: Health, config: &str) -> Self {
+    pub fn new(health: Health, config: &str, config_path: &Path) -> Self {
         Self(Arc::new(Inner {
             state: watch::Sender::default(),
             tuning: watch::Sender::default(),
             history: Mutex::new(RingBuffer::default()),
             config: Mutex::new(config.into()),
+            config_path: config_path.to_owned(),
             health,
             started_ms: unix_millis_now(),
         }))
@@ -105,6 +109,12 @@ impl Feed {
     pub fn config(&self) -> Arc<str> {
         let config = self.0.config.lock();
         config.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The file that the configuration comes from.
+    #[must_use]
+    pub fn config_path(&self) -> &Path {
+        &self.0.config_path
     }
 
     /// Replace the text of the configuration in use.

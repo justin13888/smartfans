@@ -496,7 +496,7 @@ cools = ["cpu"]
             let sensor: Arc<dyn SensorSource> = Arc::new(MockHwmonSource::from_static(readings));
             let mock = Arc::new(MockActuator::empty());
             let actuator: Arc<dyn Actuator> = mock.clone();
-            let feed = Feed::new(Health::default(), "");
+            let feed = Feed::new(Health::default(), "", std::path::Path::new("config.toml"));
 
             let (watchdog, safety_verdict, _thread) = safety::spawn(
                 SafetyConfig::default(),
@@ -684,7 +684,7 @@ cools = ["cpu"]
                 dir.path(),
                 Arc::new(MockHwmonSource::from_static(&[("k10temp:Tctl", cpu)])),
                 actuator,
-                Feed::new(health.clone(), ""),
+                Feed::new(health.clone(), "", std::path::Path::new("config.toml")),
                 watchdog,
                 verdict.clone(),
             )

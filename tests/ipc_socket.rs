@@ -19,7 +19,11 @@ async fn spawn_server() -> (
     let dir = tempfile::tempdir().expect("tempdir");
     let socket = dir.path().join("smartfansd.sock");
 
-    let feed = Feed::new(smartfans::Health::default(), "# integration config");
+    let feed = Feed::new(
+        smartfans::Health::default(),
+        "# integration config",
+        std::path::Path::new("config.toml"),
+    );
     feed.publish(sample_state());
     let (commands, inbox) = mpsc::channel(16);
 
