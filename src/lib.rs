@@ -50,15 +50,15 @@ pub use control::{
 };
 pub use health::{Event, Health, HealthReport, Problem, Severity};
 pub use ipc::{
-    CharacterizationSnapshot, CharacterizationStatusReport, DaemonState, IpcClient, IpcError,
-    IpcServer, Request, Response, SafetyStatus, SensorSnapshot,
+    CharacterizationSnapshot, DaemonState, Feed, GroupState, IpcClient, IpcError, IpcServer,
+    Request, Response, SensorState, Subscription, Update,
 };
 pub use safety::{Assessor, Fault, Heartbeat, SafetyConfig, Verdict, WatchdogHandle};
 pub use sensor::{
     MockHwmonSource, RealHwmonSource, ReplayHwmonSource, SensorDescriptor, SensorError,
     SensorSource,
 };
-pub use telemetry::{CsvWriter, RingBuffer, TelemetryError, TelemetryFrame};
+pub use telemetry::{CsvWriter, History, RingBuffer, TelemetryError, TelemetryFrame};
 pub use types::{
     Celsius, DutyCycle, FanCommands, GroupId, PwmChannel, Rpm, SensorId, SensorReading,
     SensorReadings, unix_millis_now,

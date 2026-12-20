@@ -1,9 +1,7 @@
-//! The three TUI tabs: monitor, rules, and debug.
+//! The TUI's tabs: monitor and rules.
 
-mod debug;
 mod monitor;
 mod rules;
 
-pub use debug::DebugTab;
 pub use monitor::render as render_monitor;
 pub use rules::RulesTab;

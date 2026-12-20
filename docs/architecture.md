@@ -47,8 +47,9 @@ configuration before it takes control.
 
 ## Clients and permissions
 
-Members of the `smartfans` group can read state, reload, retune and
-override a group for up to a day. They cannot change the safety settings,
+Clients follow the daemon over a Unix socket; [Protocol](protocol.md) explains
+how. Members of the `smartfans` group can read state, reload, retune and override
+a group for up to a day. They cannot change the safety settings,
 choose where the daemon writes files, or hold a fan low once a sensor passes its
 ceiling.
 

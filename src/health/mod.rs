@@ -19,6 +19,8 @@ use crate::types::unix_millis_now;
 
 use recorder::Recorder;
 
+/// Key of the problem raised while full speed is latched.
+pub const FULL_SPEED: &str = "full-speed";
 /// Events kept for clients.
 const RECENT_EVENTS: usize = 200;
 
@@ -82,6 +84,12 @@ impl HealthReport {
     #[must_use]
     pub fn is_good(&self) -> bool {
         self.worst() <= Some(Severity::Notice)
+    }
+
+    /// The problem that forced full speed until a restart, if one did.
+    #[must_use]
+    pub fn full_speed(&self) -> Option<&Problem> {
+        self.problems.iter().find(|known| known.key == FULL_SPEED)
     }
 
     /// One line on how things are.

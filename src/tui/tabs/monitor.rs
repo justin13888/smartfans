@@ -7,6 +7,7 @@ use ratatui::text::Span;
 use ratatui::widgets::{Block, BorderType, Cell, Padding, Row, Table};
 
 use crate::ipc::DaemonState;
+use crate::telemetry::History;
 
 /// Block characters used to draw sparklines, from lowest to highest.
 const SPARK: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
@@ -17,44 +18,50 @@ const BAR: usize = 12;
 /// Widest a name may be before it is cut.
 const MAX_NAME: usize = 36;
 
-/// Render the tab. All of it, history included, comes from the snapshot.
-pub fn render(frame: &mut Frame, area: Rect, state: Option<&DaemonState>) {
+/// Render the tab.
+pub fn render(frame: &mut Frame, area: Rect, state: Option<&DaemonState>, history: &History) {
     let Some(state) = state else {
         frame.render_widget(panel("Waiting for the daemon"), area);
         return;
     };
-    let names = state.sensors.keys().map(|id| id.0.chars().count());
+    let names = state.sensors.iter().map(|sensor| sensor.name.len());
     let name_width = names
-        .chain(state.commands.keys().map(|id| id.0.chars().count()))
+        .chain(state.groups.iter().map(|group| group.id.0.len()))
         .max()
         .unwrap_or(0)
         .min(MAX_NAME) as u16;
 
-    let fans_height = state.commands.len() as u16 + 4;
+    let fans_height = state.groups.len() as u16 + 4;
     let [temperatures, fans] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(fans_height)]).areas(area);
     frame.render_widget(
-        temperature_table(state, name_width, area.width),
+        temperature_table(state, history, name_width, area.width),
         temperatures,
     );
     frame.render_widget(fan_table(state, name_width), fans);
 }
 
 /// Every sensor with its recent history.
-fn temperature_table(state: &DaemonState, name_width: u16, width: u16) -> Table<'_> {
-    let graph_width = width.saturating_sub(name_width + 18);
-    let mut sensors: Vec<_> = state.sensors.iter().collect();
-    sensors.sort_by_key(|(id, _)| *id);
-    let rows = sensors.into_iter().map(|(id, snapshot)| {
-        let first = state.history.len().saturating_sub(graph_width.into());
-        let history: Vec<f32> = state.history[first..]
-            .iter()
-            .filter_map(|tick| tick.sensors.get(&id.0).copied())
-            .collect();
+fn temperature_table<'a>(
+    state: &'a DaemonState,
+    history: &History,
+    name_width: u16,
+    width: u16,
+) -> Table<'a> {
+    let graph_width = usize::from(width.saturating_sub(name_width + 18));
+    let rows = state.sensors.iter().map(|sensor| {
+        let past = history.sensors.get(&sensor.id.0);
+        let past = past.map_or(&[][..], Vec::as_slice);
+        let recent = &past[past.len().saturating_sub(graph_width)..];
+        let recent: Vec<f32> = recent.iter().copied().flatten().collect();
+        let value = match sensor.value {
+            Some(value) => Cell::from(format!("{value:>5.1} °C")).bold(),
+            None => Cell::from("  FAILED").red().bold(),
+        };
         Row::new([
-            Cell::from(id.0.as_str()),
-            Cell::from(format!("{:>5.1} °C", snapshot.value)).bold(),
-            Cell::from(sparkline(&history)).cyan(),
+            Cell::from(sensor.name.as_str()),
+            value,
+            Cell::from(sparkline(&recent)).cyan(),
         ])
     });
     let widths = [
@@ -69,23 +76,14 @@ fn temperature_table(state: &DaemonState, name_width: u16, width: u16) -> Table<
 
 /// Every fan group with its duty, speed and the reason for them.
 fn fan_table(state: &DaemonState, name_width: u16) -> Table<'_> {
-    let mut groups: Vec<_> = state.commands.iter().collect();
-    groups.sort_by_key(|(id, _)| *id);
-    let rows = groups.into_iter().map(|(id, duty)| {
-        let rpm = state.tachs.get(id).copied().flatten();
-        let why = match (state.overrides.get(id), state.binding_rules.get(id)) {
-            (Some(secs), _) => {
-                Span::from(format!("override, {} min left", secs.div_ceil(60))).fg(Color::Yellow)
-            }
-            (None, Some(sensor)) => Span::from(format!("follows {sensor}")),
-            (None, None) => Span::from("at its floor"),
-        };
+    let rows = state.groups.iter().map(|group| {
+        let rpm = group.rpm.map(|rpm| format!("{rpm:>5} RPM"));
         Row::new([
-            Cell::from(id.0.as_str()),
-            Cell::from(format!("{:>4.0} %", duty * 100.0)).bold(),
-            Cell::from(bar(*duty)).green(),
-            Cell::from(rpm.map_or_else(String::new, |rpm| format!("{rpm:>5} RPM"))),
-            Cell::from(why),
+            Cell::from(group.id.0.as_str()),
+            Cell::from(format!("{:>4.0} %", group.duty * 100.0)).bold(),
+            Cell::from(bar(group.duty)).green(),
+            Cell::from(rpm.unwrap_or_default()),
+            Cell::from(group.reason()),
         ])
     });
     let widths = [

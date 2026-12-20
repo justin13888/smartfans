@@ -5,25 +5,21 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use tokio::sync::{RwLock, watch};
+use tokio::sync::watch;
 
 use crate::actuator::Actuator;
 use crate::config::Config;
 use crate::control::{Controller, ControllerState};
 use crate::health::{Health, Severity};
-use crate::ipc::{DaemonState, ReloadOutcome};
+use crate::ipc::{Feed, ReloadOutcome};
 use crate::safety::{Verdict, WatchdogHandle};
 use crate::sensor::{SensorSource, SensorSpec};
-use crate::telemetry::RingBuffer;
 use crate::types::{GroupId, PwmChannel, Rpm, SensorId};
 
 use super::DaemonError;
 use super::characterize::CharacterizationJob;
 use super::outputs::Outputs;
 use super::resolve::{Absent, ResolvedChannels, resolve_channels, safety_config_from};
-
-/// History window retained in the telemetry ring buffer.
-const HISTORY_WINDOW_SECS: u64 = 1800;
 
 /// A duty override currently pinned on a fan group.
 #[derive(Debug, Clone)]
@@ -48,14 +44,16 @@ pub struct LoopCtx {
     pub(crate) ctrl_state: ControllerState,
     /// Resolved hwmon channels per group.
     pub(crate) resolved: ResolvedChannels,
-    /// Rolling telemetry history.
-    pub(crate) ring: RingBuffer,
     /// Telemetry files.
     pub(crate) outputs: Outputs,
     /// The most recent attempt to reload the configuration.
     pub(crate) last_reload: Option<ReloadOutcome>,
-    /// Shared snapshot read by the IPC server.
-    pub(crate) state: Arc<RwLock<DaemonState>>,
+    /// Whether the configuration is the file's, rather than from a client.
+    pub(crate) config_in_file: bool,
+    /// Ticks so far.
+    pub(crate) tick: u64,
+    /// Where clients learn what happens.
+    pub(crate) feed: Feed,
     /// Where problems are reported.
     pub(crate) health: Health,
     /// Heartbeat sender to the safety monitor.
@@ -80,23 +78,22 @@ pub struct LoopCtx {
 
 impl LoopCtx {
     /// Build the loop context: resolve channels, take control of them, and
-    /// construct the controller and telemetry buffers.
+    /// construct the controller.
     ///
     /// # Errors
     ///
     /// Returns [`DaemonError`] if channels cannot be resolved or acquired. Some
     /// may already be owned by then, so the caller must fail safe.
-    #[allow(clippy::too_many_arguments)] // each is a separate subsystem
     pub fn build(
         config: Arc<Config>,
         hwmon_root: &Path,
         sensor: Arc<dyn SensorSource>,
         actuator: Arc<dyn Actuator>,
-        state: Arc<RwLock<DaemonState>>,
-        health: Health,
+        feed: Feed,
         watchdog: WatchdogHandle,
         safety_verdict: watch::Receiver<Verdict>,
     ) -> Result<Self, DaemonError> {
+        let health = feed.health().clone();
         let absent = Absent::for_actuator(actuator.as_ref());
         let resolved = resolve_channels(&config, hwmon_root, absent)?;
         // Channels a killed predecessor was driving but this configuration
@@ -112,8 +109,6 @@ impl LoopCtx {
 
         report_absent(&resolved, &config, &health);
         sensor.watch(&watched(&config));
-        let capacity =
-            RingBuffer::capacity_for_window(config.daemon.poll_interval_ms, HISTORY_WINDOW_SECS);
 
         Ok(Self {
             controller: Controller::new(Arc::clone(&config)),
@@ -121,12 +116,13 @@ impl LoopCtx {
             sensor,
             actuator,
             resolved,
-            ring: RingBuffer::new(capacity.max(1)),
             outputs: Outputs::new(config.telemetry.clone(), health.clone()),
             last_reload: None,
             config,
-            state,
+            config_in_file: true,
+            tick: 0,
             health,
+            feed,
             watchdog,
             safety_verdict,
             overrides: HashMap::new(),

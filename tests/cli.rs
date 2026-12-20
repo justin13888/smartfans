@@ -39,7 +39,7 @@ impl Drop for Daemon {
     }
 }
 
-/// Start a daemon against a fake hwmon tree and wait for its socket.
+/// Start a daemon against a fake hwmon tree and wait for its first tick.
 fn start_daemon() -> Daemon {
     let dir = tempfile::tempdir().expect("tempdir");
     let hwmon = dir.path().join("hwmon");
@@ -74,6 +74,14 @@ fn start_daemon() -> Daemon {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+    while !ctl(&socket)
+        .args(["--json", "status"])
+        .output()
+        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains("k10temp"))
+    {
+        assert!(Instant::now() < deadline, "smartfansd never ran a tick");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     Daemon {
         child,
         socket,
@@ -95,7 +103,7 @@ fn status_reports_a_running_daemon() {
         .arg("status")
         .assert()
         .success()
-        .stdout(predicates::str::contains("Fan Groups"));
+        .stdout(predicates::str::contains("cooled by front"));
 }
 
 #[test]
@@ -108,7 +116,7 @@ fn json_status_is_valid_json() {
     assert!(output.status.success());
     let parsed: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("valid JSON output");
-    assert!(parsed.get("commands").is_some());
+    assert!(parsed["health"]["problems"].is_array());
 }
 
 #[test]

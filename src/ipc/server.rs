@@ -1,21 +1,23 @@
-//! IPC server: listens on the Unix socket and dispatches requests.
+//! The daemon's end of the socket.
 
+use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{RwLock, Semaphore, mpsc, oneshot};
+use serde::Serialize;
+use tokio::net::UnixListener;
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::health::{Health, HealthReport, Severity};
+use crate::health::{HealthReport, Severity};
 
 use super::transport::{Transport, UnixTransport};
 use super::{
-    CharacterizationStartParams, Command, DaemonState, IpcError, ReloadSource, Reply, Request,
-    Response,
+    CharacterizationStartParams, Command, DaemonState, Feed, IpcError, KEEP_ALIVE, PROTOCOL,
+    ReloadSource, Reply, Request, Response, Update, Welcome,
 };
 
 /// Clients served at once. A daemon has one or two.
@@ -30,36 +32,24 @@ const RETRY: Duration = Duration::from_secs(10);
 /// Key of the problem raised while clients cannot connect.
 const SOCKET_PROBLEM: &str = "ipc-socket";
 
-/// Listens on a Unix-domain socket and dispatches requests to [`handle_request`].
+/// Listens on a Unix-domain socket and serves clients.
 pub struct IpcServer {
     /// Filesystem path of the listening socket.
     socket_path: PathBuf,
-    /// Shared daemon state, written by the control loop each tick.
-    state: Arc<RwLock<DaemonState>>,
-    /// The active configuration's source TOML, for [`Request::GetConfig`].
-    config_toml: Arc<RwLock<String>>,
+    /// What clients are told.
+    feed: Feed,
     /// The control loop's inbox.
     commands: mpsc::Sender<Command>,
-    /// Where trouble with the socket is reported.
-    health: Health,
 }
 
 impl IpcServer {
     /// Construct an IPC server (does not bind the socket yet).
     #[must_use]
-    pub fn new(
-        socket_path: PathBuf,
-        state: Arc<RwLock<DaemonState>>,
-        config_toml: Arc<RwLock<String>>,
-        commands: mpsc::Sender<Command>,
-        health: Health,
-    ) -> Self {
+    pub fn new(socket_path: PathBuf, feed: Feed, commands: mpsc::Sender<Command>) -> Self {
         Self {
             socket_path,
-            state,
-            config_toml,
+            feed,
             commands,
-            health,
         }
     }
 
@@ -67,7 +57,7 @@ impl IpcServer {
     /// say so and keep trying.
     pub async fn run(self, shutdown: CancellationToken) {
         while let Err(error) = self.serve(&shutdown).await {
-            self.health.raise(
+            self.feed.health().raise(
                 SOCKET_PROBLEM,
                 Severity::Warning,
                 format!(
@@ -98,7 +88,7 @@ impl IpcServer {
         remove_socket(&self.socket_path)?;
         let listener = UnixListener::bind(&self.socket_path)?;
         let permitted = set_socket_permissions(&self.socket_path);
-        self.health.check(
+        self.feed.health().check(
             SOCKET_PROBLEM,
             &permitted,
             "Only root can use the socket, as its permissions could not be set",
@@ -115,28 +105,26 @@ impl IpcServer {
                 () = cancellation_token.cancelled() => break,
                 accepted = listener.accept() => match accepted {
                     Ok((stream, _addr)) => {
-                        // Over the limit, hang up at once.
+                        let transport = UnixTransport::with_limit(stream, MAX_REQUEST_SIZE);
                         let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
-                            let text = format!("Turned a client away: {MAX_CONNECTIONS} are connected");
-                            self.health.note(Severity::Warning, text);
+                            self.turn_away(transport).await;
                             continue;
                         };
-                        let state = Arc::clone(&self.state);
-                        let config_toml = Arc::clone(&self.config_toml);
-                        let commands = self.commands.clone();
-                        let health = self.health.clone();
+                        let serving =
+                            serve_connection(transport, self.feed.clone(), self.commands.clone());
                         tokio::spawn(async move {
                             let _slot = slot;
-                            if let Err(err) =
-                                serve_connection(stream, state, config_toml, commands, health).await
-                            {
-                                tracing::warn!("a client's connection failed: {err}");
+                            match serving.await {
+                                Ok(()) | Err(IpcError::ConnectionClosed) => {}
+                                Err(error) => {
+                                    tracing::warn!("a client's connection failed: {error}");
+                                }
                             }
                         });
                     }
                     Err(err) => {
                         let text = format!("Could not accept a client: {err}");
-                        self.health.note(Severity::Warning, text);
+                        self.feed.health().note(Severity::Warning, text);
                         // Out of descriptors, most likely; do not spin on it.
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
@@ -147,55 +135,60 @@ impl IpcServer {
         remove_socket(&self.socket_path)?;
         Ok(())
     }
+
+    /// Tell a client that there are too many.
+    async fn turn_away(&self, mut transport: UnixTransport) {
+        let message = format!("smartfansd already serves {MAX_CONNECTIONS} clients. Close some");
+        self.feed.health().note(
+            Severity::Warning,
+            format!("Turned a client away: {MAX_CONNECTIONS} are connected"),
+        );
+        // A new socket's buffer is empty, so this does not wait for the client.
+        // If it left already, it does not need to know.
+        drop(send(&mut transport, &Response::Error { message }).await);
+    }
 }
 
 /// Answer one request.
 ///
-/// Its only side effects go through the shared state and the control loop, so
-/// it can be tested without a socket.
-pub async fn handle_request(
-    request: Request,
-    state: &RwLock<DaemonState>,
-    config_toml: &RwLock<String>,
-    commands: &mpsc::Sender<Command>,
-    health: &Health,
-) -> Response {
-    match request {
-        Request::GetState => {
-            let mut state = state.read().await.clone();
-            // Not the last tick's: the control loop may be what is stuck.
-            state.health = HealthReport::clone(&health.report());
-            Response::State(Box::new(state))
+/// Its only side effects go through the control loop.
+async fn answer(request: Request, feed: &Feed, commands: &mpsc::Sender<Command>) -> Response {
+    let started = match request {
+        Request::Hello { .. } | Request::Subscribe { .. } => {
+            let message = "this message is out of place".to_owned();
+            return Response::Error { message };
         }
-
-        Request::GetConfig => Response::Config {
-            toml: config_toml.read().await.clone(),
-        },
-
+        Request::GetState => {
+            return Response::State {
+                state: Box::new(DaemonState::clone(&feed.state())),
+                health: HealthReport::clone(&feed.health().report()),
+            };
+        }
+        Request::GetConfig => {
+            let toml = feed.config().to_string();
+            return Response::Config { toml };
+        }
         Request::SetConfig { toml } => {
             let source = ReloadSource::Inline(toml);
-            acknowledge(ask(commands, |reply| Command::Reload { source, reply }).await)
+            ask(commands, |reply| Command::Reload { source, reply }).await
         }
-
         Request::Reload => {
             let source = ReloadSource::FromDisk;
-            acknowledge(ask(commands, |reply| Command::Reload { source, reply }).await)
+            ask(commands, |reply| Command::Reload { source, reply }).await
         }
-
         Request::Override {
             group,
             duty_fraction,
             timeout_secs,
-        } => acknowledge(
-            ask(commands, |reply| Command::Override {
+        } => {
+            let command = |reply| Command::Override {
                 group,
                 duty_fraction,
                 timeout_secs,
                 reply,
-            })
-            .await,
-        ),
-
+            };
+            ask(commands, command).await
+        }
         Request::StartCharacterization {
             groups,
             duty_steps,
@@ -208,34 +201,25 @@ pub async fn handle_request(
                 hold_secs,
                 abort_on_sensor_c,
             };
-            let started = ask(commands, |reply| Command::StartCharacterization {
-                params,
-                reply,
-            });
-            match started.await {
-                Ok(result) => Response::CharacterizationStarted {
-                    csv_path: result.csv_path,
-                    total_secs: result.total_secs,
-                },
-                Err(message) => Response::Error { message },
+            let command = |reply| Command::StartCharacterization { params, reply };
+            match ask(commands, command).await {
+                Ok(job) => {
+                    return Response::CharacterizationStarted {
+                        csv_path: job.csv_path,
+                        total_secs: job.total_secs,
+                    };
+                }
+                Err(message) => Err(message),
             }
         }
-
         Request::CancelCharacterization => {
             let sent = commands.send(Command::CancelCharacterization).await;
-            acknowledge(sent.map_err(|_| SHUTTING_DOWN.to_owned()))
+            sent.map_err(|_| SHUTTING_DOWN.to_owned())
         }
-
-        Request::GetCharacterizationStatus => {
-            let snap = state.read().await.characterization.clone();
-            Response::CharacterizationStatus {
-                running: snap.is_some(),
-                current_step: snap.as_ref().map(|s| s.current_step),
-                current_duty_fraction: snap.as_ref().map(|s| s.current_duty_fraction),
-                seconds_remaining_in_step: snap.as_ref().map(|s| s.seconds_remaining_in_step),
-                csv_path: snap.as_ref().map(|s| s.csv_path.clone()),
-            }
-        }
+    };
+    match started {
+        Ok(()) => Response::Ok,
+        Err(message) => Response::Error { message },
     }
 }
 
@@ -253,46 +237,111 @@ async fn ask<T>(
     answer.await.map_err(|_| gone())?
 }
 
-/// Turn an outcome with nothing to report into a response.
-fn acknowledge(outcome: Result<(), String>) -> Response {
-    match outcome {
-        Ok(()) => Response::Ok,
-        Err(message) => Response::Error { message },
+/// Serve one client until it leaves.
+///
+/// # Errors
+///
+/// Returns [`IpcError`] if the client misbehaves or the connection breaks.
+pub async fn serve_connection<T: Transport>(
+    mut transport: T,
+    feed: Feed,
+    commands: mpsc::Sender<Command>,
+) -> Result<(), IpcError> {
+    let Some(hello) = receive(&mut transport).await? else {
+        return Ok(());
+    };
+    if let Err(message) = check_hello(&hello) {
+        return send(&mut transport, &Response::Error { message }).await;
+    }
+    let welcome = Response::Welcome(Welcome {
+        protocol: PROTOCOL,
+        version: crate::VERSION.to_owned(),
+        started_ms: feed.started_ms(),
+    });
+    send(&mut transport, &welcome).await?;
+
+    while let Some(frame) = receive(&mut transport).await? {
+        let response = match serde_json::from_slice(&frame) {
+            Ok(Request::Subscribe { history_secs }) => {
+                return stream(transport, &feed, history_secs).await;
+            }
+            Ok(request) => answer(request, &feed, &commands).await,
+            Err(error) => Response::Error {
+                message: format!("smartfansd {} does not know this: {error}", crate::VERSION),
+            },
+        };
+        send(&mut transport, &response).await?;
+    }
+    Ok(())
+}
+
+/// Check that a client's first message makes it one this daemon can talk to.
+fn check_hello(frame: &[u8]) -> Result<(), String> {
+    let ours = crate::VERSION;
+    let advice = "Install the same version of both, then restart smartfansd";
+    match serde_json::from_slice(frame) {
+        Ok(Request::Hello { protocol, .. }) if protocol == PROTOCOL => Ok(()),
+        Ok(Request::Hello { protocol, client }) => Err(format!(
+            "{client} speaks protocol {protocol}, but smartfansd {ours} speaks {PROTOCOL}. {advice}"
+        )),
+        _ => Err(format!(
+            "This client did not say hello, so it is not made for smartfansd {ours}. {advice}"
+        )),
     }
 }
 
-/// Serve one client connection: read requests until the peer disconnects.
-async fn serve_connection(
-    stream: UnixStream,
-    state: Arc<RwLock<DaemonState>>,
-    config_toml: Arc<RwLock<String>>,
-    commands: mpsc::Sender<Command>,
-    health: Health,
+/// Send a subscriber everything that happens until it leaves.
+///
+/// Health has its own channel because the control loop may be what is stuck. A
+/// client that reads slowly gets the newest state when it is ready, and misses
+/// those in between.
+async fn stream<T: Transport>(
+    mut transport: T,
+    feed: &Feed,
+    history_secs: u32,
 ) -> Result<(), IpcError> {
-    let mut transport = UnixTransport::with_limit(stream, MAX_REQUEST_SIZE);
+    let (mut states, mut reports) = (feed.subscribe(), feed.health().subscribe());
+    let mut update = Update::Snapshot {
+        state: Box::new(DaemonState::clone(&states.borrow_and_update())),
+        health: HealthReport::clone(&reports.borrow_and_update()),
+        history: feed.history(history_secs),
+    };
     loop {
-        let received = tokio::time::timeout(IDLE_TIMEOUT, transport.recv_frame());
-        let Ok(received) = received.await else {
-            return Ok(());
-        };
-        let frame = match received {
-            Ok(frame) => frame,
-            Err(IpcError::ConnectionClosed) => return Ok(()),
-            Err(err) => return Err(err),
-        };
-
-        let response = match serde_json::from_slice::<Request>(&frame) {
-            Ok(request) => handle_request(request, &state, &config_toml, &commands, &health).await,
-            Err(err) => Response::Error {
-                message: format!("malformed request: {err}"),
+        send(&mut transport, &update).await?;
+        update = tokio::select! {
+            Ok(()) = states.changed() => Update::Tick {
+                state: Box::new(DaemonState::clone(&states.borrow_and_update())),
             },
+            Ok(()) = reports.changed() => Update::Health {
+                health: HealthReport::clone(&reports.borrow_and_update()),
+            },
+            () = tokio::time::sleep(KEEP_ALIVE) => Update::Alive,
+            // It has nothing more to say, so it left or is confused.
+            _ = transport.recv_frame() => return Ok(()),
         };
-        let response = serde_json::to_vec(&response)?;
-        let sent = tokio::time::timeout(IDLE_TIMEOUT, transport.send_frame(&response));
-        match sent.await {
-            Ok(sent) => sent?,
-            Err(_) => return Ok(()),
+    }
+}
+
+/// The next message, or `None` if the client left or has been idle too long.
+async fn receive<T: Transport>(transport: &mut T) -> Result<Option<Vec<u8>>, IpcError> {
+    match tokio::time::timeout(IDLE_TIMEOUT, transport.recv_frame()).await {
+        Ok(Ok(frame)) => Ok(Some(frame)),
+        Ok(Err(IpcError::ConnectionClosed)) | Err(_) => Ok(None),
+        Ok(Err(error)) => Err(error),
+    }
+}
+
+/// Send a message, unless the client does not read it in time.
+async fn send<T: Transport>(transport: &mut T, message: &impl Serialize) -> Result<(), IpcError> {
+    let message = serde_json::to_vec(message)?;
+    let sent = tokio::time::timeout(IDLE_TIMEOUT, transport.send_frame(&message));
+    match sent.await {
+        // Leaving in the middle is normal.
+        Ok(Err(IpcError::Io(error))) if error.kind() == ErrorKind::BrokenPipe => {
+            Err(IpcError::ConnectionClosed)
         }
+        Ok(sent) => sent,
+        Err(_) => Err(IpcError::Silent),
     }
 }
 
@@ -350,82 +399,135 @@ fn chown_to_gid(path: &Path, gid: u32) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::GroupId;
+    use crate::health::Health;
+    use crate::ipc::{InMemoryTransport, IpcClient};
 
-    /// Handle one request, letting `answer` stand in for the control loop.
-    async fn handle(request: Request, answer: impl FnOnce(Command)) -> Response {
-        let mut state = DaemonState::default();
-        state.commands.insert(GroupId::from("front"), 0.5);
-        let (state, toml) = (RwLock::new(state), RwLock::new("active".to_owned()));
-        let (sender, mut commands) = mpsc::channel(1);
-        let control_loop = async {
-            if let Some(command) = commands.recv().await {
-                answer(command);
-            }
-        };
-        let handler = async {
-            let response =
-                handle_request(request, &state, &toml, &sender, &Health::default()).await;
-            drop(sender);
-            response
-        };
-        tokio::join!(handler, control_loop).0
+    /// A connection to a server with this feed, and the control loop's inbox.
+    fn connect(feed: &Feed) -> (InMemoryTransport, mpsc::Receiver<Command>) {
+        let (client, server) = InMemoryTransport::pair();
+        let (commands, inbox) = mpsc::channel(1);
+        tokio::spawn(serve_connection(server, feed.clone(), commands));
+        (client, inbox)
     }
 
-    fn unexpected(command: Command) {
-        panic!("the control loop was bothered with {command:?}");
+    fn feed() -> Feed {
+        Feed::new(Health::default(), "active")
+    }
+
+    fn tick(feed: &Feed, tick: u64) {
+        let state = DaemonState {
+            tick,
+            at_ms: tick * 1_000,
+            ..DaemonState::default()
+        };
+        feed.publish(state);
+    }
+
+    /// Say something first and return the answer.
+    async fn opening(message: &[u8]) -> String {
+        let (mut client, _inbox) = connect(&feed());
+        client.send_frame(message).await.expect("send");
+        let answer = client.recv_frame().await.expect("answer");
+        assert!(client.recv_frame().await.is_err(), "it hangs up");
+        String::from_utf8(answer).expect("text")
     }
 
     #[tokio::test]
-    async fn queries_are_answered_from_the_shared_state() {
-        let Response::State(state) = handle(Request::GetState, unexpected).await else {
-            panic!("expected the state");
-        };
-        assert!(state.commands.contains_key(&GroupId::from("front")));
-        assert_eq!(
-            handle(Request::GetConfig, unexpected).await,
-            Response::Config {
-                toml: "active".to_owned(),
-            },
+    async fn a_mismatch_names_both_versions_and_the_fix() {
+        let newer = br#"{"type":"hello","protocol":9,"client":"smartfansctl 7.0"}"#;
+        let answer = opening(newer).await;
+        for part in [
+            "smartfansctl 7.0 speaks protocol 9",
+            crate::VERSION,
+            "Install",
+        ] {
+            assert!(answer.contains(part), "{answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_from_before_versions_is_told_so() {
+        assert!(
+            opening(br#"{"type":"get_state"}"#)
+                .await
+                .contains("Install")
         );
-        assert!(matches!(
-            handle(Request::GetCharacterizationStatus, unexpected).await,
-            Response::CharacterizationStatus { running: false, .. },
-        ));
+    }
+
+    #[tokio::test]
+    async fn a_request_it_does_not_know_is_an_error_but_not_the_end() {
+        let (client, _inbox) = connect(&feed());
+        let mut transport = IpcClient::hello(client, "test")
+            .await
+            .expect("hello")
+            .into_inner();
+        for _ in 0..2 {
+            transport
+                .send_frame(br#"{"type":"dance"}"#)
+                .await
+                .expect("send");
+            let answer = transport.recv_frame().await.expect("answer");
+            assert!(String::from_utf8_lossy(&answer).contains("does not know"));
+        }
     }
 
     #[tokio::test]
     async fn a_reload_reports_what_the_control_loop_decided() {
-        let accepted = handle(Request::Reload, |command| {
-            let Command::Reload { source, reply } = command else {
-                panic!("expected a reload");
-            };
-            assert_eq!(source, ReloadSource::FromDisk);
-            reply.send(Ok(())).expect("reply");
+        let (client, mut inbox) = connect(&feed());
+        let mut client = IpcClient::hello(client, "test").await.expect("hello");
+        tokio::spawn(async move {
+            for outcome in [Ok(()), Err("no such sensor".to_owned())] {
+                let Some(Command::Reload { reply, .. }) = inbox.recv().await else {
+                    panic!("expected a reload");
+                };
+                reply.send(outcome).expect("reply");
+            }
         });
-        assert_eq!(accepted.await, Response::Ok);
-
-        let toml = "new".to_owned();
-        let rejected = handle(Request::SetConfig { toml }, |command| {
-            let Command::Reload { source, reply } = command else {
-                panic!("expected a reload");
-            };
-            assert_eq!(source, ReloadSource::Inline("new".to_owned()));
-            reply.send(Err("no such sensor".to_owned())).expect("reply");
-        });
+        client.reload().await.expect("accepted");
+        let rejected = client.set_config("new".to_owned()).await;
         assert_eq!(
-            rejected.await,
-            Response::Error {
-                message: "no such sensor".to_owned(),
-            },
+            rejected.expect_err("rejected").to_string(),
+            "no such sensor"
         );
+        assert!(client.reload().await.is_err(), "the loop is gone");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_subscriber_gets_everything_that_happens() {
+        let feed = feed();
+        tick(&feed, 1);
+        tick(&feed, 2);
+        let (client, _inbox) = connect(&feed);
+        let client = IpcClient::hello(client, "test").await.expect("hello");
+        let mut updates = client.subscribe(60).await.expect("subscribe");
+        let Update::Snapshot { state, history, .. } = updates.next().await.expect("first") else {
+            panic!("expected a snapshot");
+        };
+        assert_eq!((state.tick, history.times_ms), (2, vec![1_000, 2_000]));
+
+        tick(&feed, 3);
+        let next = updates.next().await.expect("tick");
+        assert!(matches!(next, Update::Tick { state } if state.tick == 3));
+
+        // The control loop hangs, but what the monitor finds still arrives.
+        feed.health()
+            .raise("k", Severity::Critical, "stuck", "wait");
+        let next = updates.next().await.expect("health");
+        assert!(matches!(next, Update::Health { health } if health.problems.len() == 1));
+        assert_eq!(updates.next().await.expect("alive"), Update::Alive);
     }
 
     #[tokio::test]
-    async fn a_control_loop_that_never_answers_is_an_error() {
-        assert!(matches!(
-            handle(Request::Reload, drop).await,
-            Response::Error { .. },
-        ));
+    async fn a_slow_subscriber_skips_ticks_and_delays_nobody() {
+        let feed = feed();
+        let (client, _inbox) = connect(&feed);
+        let client = IpcClient::hello(client, "test").await.expect("hello");
+        let mut updates = client.subscribe(0).await.expect("subscribe");
+        updates.next().await.expect("snapshot");
+        for n in 1..=1_000 {
+            tick(&feed, n);
+        }
+        let next = updates.next().await.expect("tick");
+        assert!(matches!(next, Update::Tick { state } if state.tick == 1_000));
     }
 }

@@ -1,15 +1,12 @@
-//! Telemetry subsystem: an in-memory ring buffer of recent control-loop data
-//! plus an optional rotating CSV log and Prometheus metrics on disk.
-//!
-//! The [`RingBuffer`] is the primary history source for the TUI's sparklines
-//! and the IPC state snapshot; the [`CsvWriter`] is an opt-in diagnostic aid.
+//! Readings over time: the last hour in memory for clients, and an optional
+//! CSV log and Prometheus metrics on disk.
 
 mod csv_writer;
 pub mod prometheus;
 mod ring;
 
 pub use csv_writer::CsvWriter;
-pub use ring::RingBuffer;
+pub use ring::{History, RingBuffer};
 
 use std::collections::HashMap;
 use std::path::PathBuf;

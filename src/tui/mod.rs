@@ -25,9 +25,11 @@ use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Tabs};
 use tokio::sync::mpsc;
 
-use crate::ipc::{DaemonState, IpcClient, IpcError, SafetyStatus, Transport, UnixTransport};
+use crate::health::HealthReport;
+use crate::ipc::{DaemonState, IpcClient, IpcError, Transport, UnixTransport};
+use crate::telemetry::History;
 
-use tabs::{DebugTab, RulesTab};
+use tabs::RulesTab;
 
 /// Errors raised by the terminal UI.
 #[derive(Debug, thiserror::Error)]
@@ -41,15 +43,13 @@ pub enum TuiError {
     Terminal(#[from] std::io::Error),
 }
 
-/// The three tabs of the TUI.
+/// The tabs of the TUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     /// Live sensor and fan-group monitor.
     Monitor,
     /// Configuration viewer and editor.
     Rules,
-    /// Controller internals for diagnosis.
-    Debug,
 }
 
 /// The outcome of handling one key event.
@@ -75,8 +75,10 @@ pub struct App<T: Transport> {
     client: IpcClient<T>,
     /// Rules-tab state.
     rules: RulesTab,
-    /// Debug-tab state.
-    debug: DebugTab,
+    /// What the daemon finds wrong.
+    health: HealthReport,
+    /// Readings since this opened.
+    history: History,
 }
 
 impl App<UnixTransport> {
@@ -86,7 +88,9 @@ impl App<UnixTransport> {
     ///
     /// Returns [`TuiError::Ipc`] if the daemon socket cannot be reached.
     pub async fn new(socket: &Path) -> Result<Self, TuiError> {
-        Ok(Self::with_client(IpcClient::connect(socket).await?))
+        Ok(Self::with_client(
+            IpcClient::connect(socket, "smartfans-tui").await?,
+        ))
     }
 }
 
@@ -100,7 +104,8 @@ impl<T: Transport> App<T> {
             last_error: None,
             client,
             rules: RulesTab::new(),
-            debug: DebugTab::new(),
+            health: HealthReport::default(),
+            history: History::default(),
         }
     }
 
@@ -109,8 +114,9 @@ impl<T: Transport> App<T> {
     /// On failure `last_error` is set and the cached state is left unchanged.
     pub async fn refresh(&mut self) {
         match self.client.get_state().await {
-            Ok(state) => {
-                self.debug.update(&state);
+            Ok((state, health)) => {
+                self.history.push(&state.frame());
+                self.health = health;
                 self.daemon_state = Some(state);
                 self.last_error = None;
             }
@@ -146,7 +152,6 @@ impl<T: Transport> App<T> {
                 self.current_tab = Tab::Monitor;
             }
             KeyCode::Char('2') | KeyCode::F(2) => self.current_tab = Tab::Rules,
-            KeyCode::Char('3') | KeyCode::F(3) => self.current_tab = Tab::Debug,
             KeyCode::Char('e') if self.current_tab == Tab::Rules => {
                 self.rules.begin_edit();
             }
@@ -166,14 +171,11 @@ impl<T: Transport> App<T> {
     fn health(&self) -> (String, Color) {
         match self.daemon_state.as_ref() {
             None => ("not connected".to_owned(), Color::Red),
-            Some(state) => match &state.safety_status {
-                SafetyStatus::Ok if state.observing => {
-                    ("observing; not in control".to_owned(), Color::Yellow)
-                }
-                SafetyStatus::Ok => ("all fans under control".to_owned(), Color::Green),
-                status @ SafetyStatus::Warning { .. } => (status.to_string(), Color::Yellow),
-                status @ SafetyStatus::FullSpeed { .. } => (status.to_string(), Color::Red),
-            },
+            Some(_) if !self.health.is_good() => (self.health.summary(), Color::Red),
+            Some(state) if state.observing => {
+                ("observing; not in control".to_owned(), Color::Yellow)
+            }
+            Some(_) => ("all fans under control".to_owned(), Color::Green),
         }
     }
 
@@ -189,7 +191,6 @@ impl<T: Transport> App<T> {
         let selected = match self.current_tab {
             Tab::Monitor => 0,
             Tab::Rules => 1,
-            Tab::Debug => 2,
         };
         let (health, colour) = self.health();
         let [tab_bar, health_area] = Layout::horizontal([
@@ -198,7 +199,7 @@ impl<T: Transport> App<T> {
         ])
         .areas(tab_bar);
         frame.render_widget(
-            Tabs::new(["1 Monitor", "2 Rules", "3 Debug"])
+            Tabs::new(["1 Monitor", "2 Rules"])
                 .select(selected)
                 .highlight_style(Style::default().add_modifier(Modifier::REVERSED)),
             tab_bar,
@@ -207,16 +208,15 @@ impl<T: Transport> App<T> {
 
         match self.current_tab {
             Tab::Monitor => {
-                tabs::render_monitor(frame, body, self.daemon_state.as_ref());
+                tabs::render_monitor(frame, body, self.daemon_state.as_ref(), &self.history);
             }
             Tab::Rules => self.rules.render(frame, body),
-            Tab::Debug => self.debug.render(frame, body),
         }
 
         let status_text = match &self.last_error {
             Some(err) => format!(" error: {err}"),
-            None if self.current_tab == Tab::Rules => " q quit · 1-3 tabs · e edit".to_owned(),
-            None => " q quit · 1-3 tabs".to_owned(),
+            None if self.current_tab == Tab::Rules => " q quit · 1-2 tabs · e edit".to_owned(),
+            None => " q quit · 1-2 tabs".to_owned(),
         };
         frame.render_widget(Paragraph::new(Line::raw(status_text)), status);
     }
@@ -301,8 +301,7 @@ async fn event_loop<T: Transport>(
 mod tests {
     use super::*;
     use crate::ipc::InMemoryTransport;
-    use crate::testkit::FakeDaemon;
-    use crate::types::{GroupId, SensorId};
+    use crate::testkit::{FakeDaemon, sample_state};
     use ratatui::backend::TestBackend;
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -310,28 +309,13 @@ mod tests {
     }
 
     /// Build an app whose client is wired to a `FakeDaemon`.
-    fn app_with_fake(state: DaemonState) -> App<InMemoryTransport> {
-        let (client_side, server_side) = InMemoryTransport::pair();
-        tokio::spawn(
-            FakeDaemon::new(state)
-                .with_config("# fake config\n".to_owned())
-                .serve(server_side),
-        );
-        App::with_client(IpcClient::new(client_side))
+    async fn app_with_fake(state: DaemonState) -> App<InMemoryTransport> {
+        App::with_client(FakeDaemon::new(state).client().await)
     }
 
     #[tokio::test]
     async fn refresh_populates_state_from_the_daemon() {
-        let mut state = DaemonState::default();
-        state.commands.insert(GroupId::from("front"), 0.5);
-        state.sensors.insert(
-            SensorId::from("k10temp:Tctl"),
-            crate::ipc::SensorSnapshot {
-                value: 70.0,
-                timestamp_ms: 0,
-            },
-        );
-        let mut app = app_with_fake(state);
+        let mut app = app_with_fake(sample_state()).await;
 
         app.refresh().await;
         assert!(app.daemon_state.is_some());
@@ -340,19 +324,17 @@ mod tests {
 
     #[tokio::test]
     async fn number_keys_switch_tabs() {
-        let mut app = app_with_fake(DaemonState::default());
+        let mut app = app_with_fake(DaemonState::default()).await;
         assert_eq!(app.current_tab, Tab::Monitor);
         app.handle_key(key(KeyCode::Char('2')));
         assert_eq!(app.current_tab, Tab::Rules);
-        app.handle_key(key(KeyCode::Char('3')));
-        assert_eq!(app.current_tab, Tab::Debug);
         app.handle_key(key(KeyCode::Char('1')));
         assert_eq!(app.current_tab, Tab::Monitor);
     }
 
     #[tokio::test]
     async fn q_quits_and_ctrl_c_quits() {
-        let mut app = app_with_fake(DaemonState::default());
+        let mut app = app_with_fake(DaemonState::default()).await;
         assert_eq!(app.handle_key(key(KeyCode::Char('q'))), EventOutcome::Quit);
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert_eq!(app.handle_key(ctrl_c), EventOutcome::Quit);
@@ -360,7 +342,7 @@ mod tests {
 
     #[tokio::test]
     async fn editing_the_rules_tab_captures_keys() {
-        let mut app = app_with_fake(DaemonState::default());
+        let mut app = app_with_fake(DaemonState::default()).await;
         app.refresh().await;
         app.handle_key(key(KeyCode::Char('2'))); // Rules tab
         app.handle_key(key(KeyCode::Char('e'))); // begin edit
@@ -374,13 +356,8 @@ mod tests {
 
     #[tokio::test]
     async fn submit_records_a_daemon_validation_error() {
-        let (client_side, server_side) = InMemoryTransport::pair();
-        tokio::spawn(
-            FakeDaemon::new(DaemonState::default())
-                .with_set_config_error("bad config".to_owned())
-                .serve(server_side),
-        );
-        let mut app = App::with_client(IpcClient::new(client_side));
+        let daemon = FakeDaemon::new(DaemonState::default()).refusing("bad config");
+        let mut app = App::with_client(daemon.client().await);
         app.handle_key(key(KeyCode::Char('2')));
         app.handle_key(key(KeyCode::Char('e')));
         app.submit_config().await;
@@ -390,9 +367,7 @@ mod tests {
 
     #[tokio::test]
     async fn draw_renders_without_panicking() {
-        let mut state = DaemonState::default();
-        state.commands.insert(GroupId::from("front"), 0.5);
-        let mut app = app_with_fake(state);
+        let mut app = app_with_fake(sample_state()).await;
         app.refresh().await;
 
         let backend = TestBackend::new(100, 30);
@@ -405,17 +380,12 @@ mod tests {
 
     #[tokio::test]
     async fn every_tab_renders() {
-        let mut state = DaemonState::default();
-        state.commands.insert(GroupId::from("front"), 0.5);
-        state
-            .binding_rules
-            .insert(GroupId::from("front"), "cpu".to_owned());
-        let mut app = app_with_fake(state);
+        let mut app = app_with_fake(sample_state()).await;
         app.refresh().await;
 
         let backend = TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).expect("terminal");
-        for tab in [Tab::Monitor, Tab::Rules, Tab::Debug] {
+        for tab in [Tab::Monitor, Tab::Rules] {
             app.current_tab = tab;
             terminal.draw(|frame| app.draw(frame)).expect("draw");
         }

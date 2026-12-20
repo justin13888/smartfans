@@ -1,0 +1,205 @@
+//! Every message of protocol 1 as it was first released.
+//!
+//! If this fails, clients and daemons of different versions no longer understand
+//! each other. Raise [`PROTOCOL`], or make the change additive: a new field
+//! needs `#[serde(default)]`. After an additive change, run with `BLESS=1` to
+//! record the new messages. The old ones must still parse first.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use smartfans::health::{Health, HealthReport, Severity};
+use smartfans::ipc::{CharacterizationSnapshot, PROTOCOL, Request, Response, Update, Welcome};
+use smartfans::telemetry::History;
+use smartfans::testkit::sample_state;
+use smartfans::types::GroupId;
+
+/// A report with one problem, at fixed times.
+fn health() -> HealthReport {
+    let health = Health::default();
+    health.raise("sensor-lost:x", Severity::Warning, "No reading", "Look");
+    let mut report = HealthReport::clone(&health.report());
+    report.problems[0].since_ms = 1_700_000_000_000;
+    report.events[0].at_ms = 1_700_000_000_000;
+    report
+}
+
+fn requests() -> Vec<(&'static str, Request)> {
+    let front = || GroupId::from("front");
+    vec![
+        (
+            "hello",
+            Request::Hello {
+                protocol: PROTOCOL,
+                client: "smartfansctl 1.0".to_owned(),
+            },
+        ),
+        ("get_state", Request::GetState),
+        (
+            "subscribe",
+            Request::Subscribe {
+                history_secs: 3_600,
+            },
+        ),
+        ("get_config", Request::GetConfig),
+        (
+            "set_config",
+            Request::SetConfig {
+                toml: "[sensors]".to_owned(),
+            },
+        ),
+        ("reload", Request::Reload),
+        (
+            "override",
+            Request::Override {
+                group: front(),
+                duty_fraction: Some(0.5),
+                timeout_secs: Some(60),
+            },
+        ),
+        (
+            "start_characterization",
+            Request::StartCharacterization {
+                groups: vec![front()],
+                duty_steps: vec![0.25, 0.5],
+                hold_secs: 180,
+                abort_on_sensor_c: None,
+            },
+        ),
+        ("cancel_characterization", Request::CancelCharacterization),
+    ]
+}
+
+fn responses() -> Vec<(&'static str, Response)> {
+    vec![
+        (
+            "welcome",
+            Response::Welcome(Welcome {
+                protocol: PROTOCOL,
+                version: "1.0".to_owned(),
+                started_ms: 1_700_000_000_000,
+            }),
+        ),
+        (
+            "state",
+            Response::State {
+                state: Box::new(sample_state()),
+                health: health(),
+            },
+        ),
+        (
+            "config",
+            Response::Config {
+                toml: "[sensors]".to_owned(),
+            },
+        ),
+        ("ok", Response::Ok),
+        (
+            "error",
+            Response::Error {
+                message: "no such group".to_owned(),
+            },
+        ),
+        (
+            "characterization_started",
+            Response::CharacterizationStarted {
+                csv_path: PathBuf::from("/tmp/x.csv"),
+                total_secs: 600,
+            },
+        ),
+    ]
+}
+
+fn updates() -> Vec<(&'static str, Update)> {
+    let mut sweeping = sample_state();
+    let mut history = History::default();
+    history.push(&sweeping.frame());
+    sweeping.characterization = Some(CharacterizationSnapshot {
+        groups: vec![GroupId::from("front")],
+        current_step: 1,
+        total_steps: 5,
+        current_duty_fraction: 0.5,
+        seconds_remaining_in_step: 90,
+        csv_path: PathBuf::from("/tmp/x.csv"),
+    });
+    vec![
+        (
+            "snapshot",
+            Update::Snapshot {
+                state: Box::new(sample_state()),
+                health: health(),
+                history,
+            },
+        ),
+        (
+            "tick",
+            Update::Tick {
+                state: Box::new(sweeping),
+            },
+        ),
+        ("health", Update::Health { health: health() }),
+        ("alive", Update::Alive),
+    ]
+}
+
+/// Compare messages with the recorded ones, both ways.
+fn check<T>(kind: &str, messages: Vec<(&str, T)>)
+where
+    T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
+{
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("tests/fixtures/ipc/v{PROTOCOL}-{kind}.json"));
+    let current: BTreeMap<&str, Value> = messages
+        .iter()
+        .map(|(name, message)| (*name, serde_json::to_value(message).expect("serialize")))
+        .collect();
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let recorded: BTreeMap<String, Value> = serde_json::from_str(&text).expect("recorded");
+        for (name, message) in &messages {
+            let Some(old) = recorded.get(*name) else {
+                continue;
+            };
+            let parsed: T = serde_json::from_value(old.clone())
+                .unwrap_or_else(|error| panic!("an old {kind} {name} no longer parses: {error}"));
+            assert_eq!(&parsed, message, "{kind} {name} changed its meaning");
+        }
+    }
+    if std::env::var_os("BLESS").is_some() {
+        let text = serde_json::to_string_pretty(&current).expect("serialize") + "\n";
+        std::fs::write(&path, text).expect("record");
+    }
+    let recorded: BTreeMap<String, Value> =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("a recording")).expect("JSON");
+    for (name, message) in current {
+        assert_eq!(recorded.get(name), Some(&message), "{kind} {name} changed");
+    }
+}
+
+#[test]
+fn requests_are_as_released() {
+    check("requests", requests());
+}
+
+#[test]
+fn responses_are_as_released() {
+    check("responses", responses());
+}
+
+#[test]
+fn updates_are_as_released() {
+    check("updates", updates());
+}
+
+#[test]
+fn fields_a_newer_version_adds_are_ignored() {
+    let mut tick = serde_json::to_value(&updates()[1].1).expect("serialize");
+    tick["mood"] = "good".into();
+    tick["state"]["groups"][0]["colour"] = "red".into();
+    assert_eq!(
+        serde_json::from_value::<Update>(tick).expect("parses"),
+        updates()[1].1,
+    );
+}

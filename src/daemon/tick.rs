@@ -3,16 +3,19 @@
 //! The ordering matters: sensors are read, the controller computes commands,
 //! a heartbeat is sent to the safety monitor *before* the duties are written
 //! (so the monitor reflects this tick's intent), then the duties are written,
-//! telemetry recorded, and the shared [`DaemonState`] snapshot updated.
+//! telemetry recorded, and the result published to clients.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use crate::config::{Config, FanGroupConfig};
-use crate::health::{HealthReport, Severity};
-use crate::ipc::{DaemonState, SensorSnapshot};
+use crate::config::{Config, Cooling, FanGroupConfig};
+use crate::control::Ramp;
+use crate::health::Severity;
+use crate::ipc::{
+    CoolingState, DaemonState, DecidedBy, GroupState, Motion, PinnedState, SensorState,
+};
 use crate::safety::Heartbeat;
-use crate::telemetry::TelemetryFrame;
 use crate::types::{
     DutyCycle, FanCommands, GroupId, Rpm, SensorId, SensorReadings, unix_millis_now,
 };
@@ -20,14 +23,6 @@ use crate::types::{
 use super::ControlLoopError;
 use super::characterize::{JobTickOutcome, Termination};
 use super::loopctx::{ActiveOverride, LoopCtx};
-
-/// Number of recent telemetry frames included in a [`DaemonState`] snapshot.
-///
-/// Chosen to cover five minutes at the default 1 Hz poll interval — long
-/// enough for the TUI's `(dPWM, dT)` correlation view to find meaningful
-/// transitions but short enough to stay live (changes within a minute of a
-/// config tweak still show up).
-const HISTORY_FRAMES: usize = 300;
 
 /// How long a channel must behave before its trouble counts as over.
 const CALM: Duration = Duration::from_secs(60);
@@ -38,7 +33,7 @@ const CALM: Duration = Duration::from_secs(60);
 ///
 /// Returns [`ControlLoopError`] if the sensors cannot be read, the safety
 /// monitor is gone, or every actuator write fails.
-pub async fn control_tick(ctx: &mut LoopCtx, now: Instant) -> Result<(), ControlLoopError> {
+pub fn control_tick(ctx: &mut LoopCtx, now: Instant) -> Result<(), ControlLoopError> {
     let readings = ctx.sensor.read(now)?;
     update_miss_counts(&mut ctx.miss_counts, &ctx.config, &readings);
 
@@ -79,14 +74,16 @@ pub async fn control_tick(ctx: &mut LoopCtx, now: Instant) -> Result<(), Control
     let tachs = read_tachs(ctx);
     ctx.last_tachs.clone_from(&tachs);
 
+    let swept: Vec<GroupId> = job_outcome
+        .iter()
+        .flat_map(|outcome| outcome.overrides.keys().cloned())
+        .collect();
     finish_characterization(ctx, job_outcome, &readings, &commands, &tachs);
 
-    let frame = build_frame(&readings, &commands, &tachs);
-    ctx.ring.push(frame.clone());
-
-    let snapshot = build_daemon_state(ctx, &readings, &commands, &tachs, now);
-    ctx.outputs.record(&frame, &snapshot, now);
-    *ctx.state.write().await = snapshot;
+    ctx.tick += 1;
+    let state = describe(ctx, &readings, &commands, &tachs, &swept, now);
+    ctx.outputs.record(&state, now);
+    ctx.feed.publish(state);
     Ok(())
 }
 
@@ -296,90 +293,127 @@ fn build_heartbeat(
     }
 }
 
-/// Assemble a telemetry frame for this tick.
-fn build_frame(
-    readings: &SensorReadings,
-    commands: &FanCommands,
-    tachs: &HashMap<GroupId, Option<Rpm>>,
-) -> TelemetryFrame {
-    TelemetryFrame {
-        timestamp_ms: unix_millis_now(),
-        sensors: readings
-            .iter()
-            .map(|(id, reading)| (id.0.clone(), reading.value.0))
-            .collect(),
-        commands: commands
-            .iter()
-            .map(|(group, duty)| (group.0.clone(), duty.as_fraction()))
-            .collect(),
-        tachs: tachs
-            .iter()
-            .map(|(group, tach)| (group.0.clone(), tach.map(|rpm| rpm.0)))
-            .collect(),
-    }
-}
-
-/// Assemble the shared daemon-state snapshot.
-fn build_daemon_state(
+/// Describe this tick for clients.
+fn describe(
     ctx: &LoopCtx,
     readings: &SensorReadings,
     commands: &FanCommands,
     tachs: &HashMap<GroupId, Option<Rpm>>,
+    swept: &[GroupId],
     now: Instant,
 ) -> DaemonState {
+    let sensors = ctx.config.cooled_sensors().map(|(name, sensor)| {
+        let id = &sensor.spec.id;
+        let thresholds = sensor.thresholds();
+        let reading = readings.get(id);
+        SensorState {
+            name: name.clone(),
+            id: id.clone(),
+            value: reading.map(|reading| reading.value.0),
+            steady: ctx.ctrl_state.smoothed.get(id).map(|steady| steady.0),
+            target: thresholds.target.0,
+            ceiling: thresholds.ceiling.0,
+            limit: thresholds.limit.0,
+            misses: ctx.miss_counts.get(id).copied().unwrap_or(0),
+            read_at_ms: reading.map(|reading| reading.timestamp_ms),
+        }
+    });
+    let groups = ctx.config.fan_groups.iter().map(|(id, group)| {
+        let duty = commands.get(id).copied().unwrap_or(group.floor);
+        describe_group(ctx, readings, (id, group), duty, tachs, swept, now)
+    });
     DaemonState {
+        tick: ctx.tick,
+        at_ms: unix_millis_now(),
+        interval_ms: ctx.config.daemon.poll_interval_ms,
         observing: ctx.actuator.observes_only(),
-        timestamp_ms: unix_millis_now(),
-        sensor_misses: ctx.miss_counts.clone(),
-        last_reload: ctx.last_reload,
-        sensors: readings
-            .iter()
-            .map(|(id, reading)| {
-                (
-                    id.clone(),
-                    SensorSnapshot {
-                        value: reading.value.0,
-                        timestamp_ms: reading.timestamp_ms,
-                    },
-                )
-            })
-            .collect(),
-        smoothed_sensors: ctx
-            .ctrl_state
-            .smoothed
-            .iter()
-            .map(|(id, temp)| (id.clone(), temp.0))
-            .collect(),
-        commands: commands
-            .iter()
-            .map(|(group, duty)| (group.clone(), duty.as_fraction()))
-            .collect(),
-        tachs: tachs
-            .iter()
-            .map(|(group, tach)| (group.clone(), tach.map(|rpm| rpm.0)))
-            .collect(),
-        // At its floor, a group follows nothing.
-        binding_rules: ctx
-            .ctrl_state
-            .demands
-            .iter()
-            .filter_map(|(id, demands)| {
-                let (group, highest) = (ctx.config.fan_groups.get(id)?, demands.first()?);
-                (highest.duty > group.floor).then(|| (id.clone(), highest.sensor.clone()))
-            })
-            .collect(),
-        health: HealthReport::clone(&ctx.health.report()),
-        safety_status: ctx.safety_verdict.borrow().status(),
-        overrides: ctx
-            .overrides
-            .iter()
-            .map(|(group, over)| {
-                let left = over.expires_at.saturating_duration_since(now);
-                (group.clone(), left.as_secs())
-            })
-            .collect(),
-        history: ctx.ring.recent(HISTORY_FRAMES).cloned().collect(),
+        sensors: sensors.collect(),
+        groups: groups.collect(),
         characterization: ctx.characterization.as_ref().map(|job| job.snapshot(now)),
+        config_in_file: ctx.config_in_file,
+        last_reload: ctx.last_reload,
+        csv_path: ctx.config.telemetry.csv_path.clone(),
+    }
+}
+
+/// Describe one fan group for clients.
+fn describe_group(
+    ctx: &LoopCtx,
+    readings: &SensorReadings,
+    (id, group): (&GroupId, &FanGroupConfig),
+    duty: DutyCycle,
+    tachs: &HashMap<GroupId, Option<Rpm>>,
+    swept: &[GroupId],
+    now: Instant,
+) -> GroupState {
+    let demands = ctx
+        .ctrl_state
+        .demands
+        .get(id)
+        .map_or(&[][..], Vec::as_slice);
+    let demand_of = |sensor: &str| demands.iter().find(|demand| demand.sensor == sensor);
+    let mut cools: Vec<_> = group
+        .cools
+        .iter()
+        .map(|Cooling { sensor, weight }| {
+            let demand = demand_of(sensor);
+            CoolingState {
+                sensor: sensor.clone(),
+                weight: *weight,
+                demand: demand.map(|demand| demand.duty.as_fraction()),
+                urgent: demand.is_some_and(|demand| demand.emergency),
+            }
+        })
+        .collect();
+    cools.sort_by(|a, b| b.demand.unwrap_or(0.0).total_cmp(&a.demand.unwrap_or(0.0)));
+
+    let pinned = ctx.overrides.get(id).map(|pinned| PinnedState {
+        duty: pinned.fraction,
+        secs_left: pinned.expires_at.saturating_duration_since(now).as_secs(),
+        suspended: too_hot_to_override(group, &ctx.config, readings),
+    });
+    let decided_by = if ctx.safety_verdict.borrow().latched.is_some() {
+        DecidedBy::Fault
+    } else if swept.contains(id) {
+        DecidedBy::Characterization
+    } else if pinned.as_ref().is_some_and(|pinned| !pinned.suspended) {
+        DecidedBy::Pin
+    } else {
+        DecidedBy::Controller
+    };
+    // At its floor, a group follows nothing.
+    let highest = demands
+        .first()
+        .filter(|demand| decided_by == DecidedBy::Controller && demand.duty > group.floor);
+    let goal = match decided_by {
+        DecidedBy::Controller => highest.map_or(group.floor, |demand| demand.duty),
+        _ => duty,
+    };
+    let ramp = ctx.ctrl_state.ramps.get(id);
+    let motion = match ramp.map(Ramp::direction) {
+        _ if decided_by != DecidedBy::Controller => Motion::Resting,
+        Some(Ordering::Greater) => Motion::Rising,
+        Some(Ordering::Less) => Motion::Falling,
+        _ => Motion::Resting,
+    };
+    let dwell = Duration::from_secs(group.dwell_secs.into());
+    let rest = ramp.map_or(Duration::ZERO, |ramp| ramp.rest_left(dwell, now));
+    let resolved = ctx.resolved.groups.get(id);
+    GroupState {
+        id: id.clone(),
+        duty: duty.as_fraction(),
+        goal: goal.as_fraction(),
+        decided_by,
+        follows: highest.map(|demand| demand.sensor.clone()),
+        cools,
+        motion,
+        rest_secs: rest.as_secs_f32().ceil() as u32,
+        floor: group.floor.as_fraction(),
+        ceiling: group.ceiling.as_fraction(),
+        rpm: tachs.get(id).copied().flatten().map(|rpm| rpm.0),
+        has_tach: group.tach_channel.is_some(),
+        simulated: resolved.is_none_or(|found| found.channels.is_empty()),
+        pinned,
     }
 }
 
@@ -469,14 +503,12 @@ cools = ["cpu"]
         use std::sync::Arc;
         use std::time::{Duration, Instant};
 
-        use tokio::sync::RwLock;
-
         use crate::actuator::{Actuator, MockActuator, Patience, RealHwmonActuator};
         use crate::config;
         use crate::daemon::control_tick;
         use crate::daemon::loopctx::{ActiveOverride, LoopCtx};
         use crate::health::Health;
-        use crate::ipc::DaemonState;
+        use crate::ipc::{DecidedBy, Feed, Motion};
         use crate::safety::{self, Fault, SafetyConfig};
         use crate::sensor::{MockHwmonSource, SensorSource};
         use crate::testkit::{FakeSysfs, Nct6687};
@@ -485,12 +517,7 @@ cools = ["cpu"]
         /// Build a loop context wired to a mock sensor and actuator.
         fn loop_ctx(
             readings: &[(&str, f32)],
-        ) -> (
-            LoopCtx,
-            Arc<MockActuator>,
-            Arc<RwLock<DaemonState>>,
-            tempfile::TempDir,
-        ) {
+        ) -> (LoopCtx, Arc<MockActuator>, Feed, tempfile::TempDir) {
             let dir = tempfile::tempdir().expect("tempdir");
             let mut tree = FakeSysfs::create(dir.path()).expect("tree");
             let chip = tree.add_chip("nct6798").expect("chip");
@@ -501,7 +528,7 @@ cools = ["cpu"]
             let sensor: Arc<dyn SensorSource> = Arc::new(MockHwmonSource::from_static(readings));
             let mock = Arc::new(MockActuator::empty());
             let actuator: Arc<dyn Actuator> = mock.clone();
-            let state = Arc::new(RwLock::new(DaemonState::default()));
+            let feed = Feed::new(Health::default(), "");
 
             let (watchdog, safety_verdict, _thread) = safety::spawn(
                 SafetyConfig::default(),
@@ -515,23 +542,22 @@ cools = ["cpu"]
                 dir.path(),
                 sensor,
                 actuator,
-                Arc::clone(&state),
-                Health::default(),
+                feed.clone(),
                 watchdog,
                 safety_verdict,
             )
             .expect("build loop context");
-            (ctx, mock, state, dir)
+            (ctx, mock, feed, dir)
         }
 
         #[tokio::test]
         async fn tick_writes_duty_and_publishes_state() {
-            let (mut ctx, mock, state, _dir) = loop_ctx(&[("k10temp:Tctl", 85.0)]);
+            let (mut ctx, mock, feed, _dir) = loop_ctx(&[("k10temp:Tctl", 85.0)]);
 
             let mut now = Instant::now();
             for _ in 0..20 {
                 now += Duration::from_secs(1);
-                control_tick(&mut ctx, now).await.expect("tick");
+                control_tick(&mut ctx, now).expect("tick");
             }
 
             // A hot CPU drives the group above its floor of 60.
@@ -539,18 +565,22 @@ cools = ["cpu"]
                 mock.duty_log().values().any(|duty| *duty > DutyCycle(60)),
                 "expected the group to ramp above its floor",
             );
-            let snapshot = state.read().await;
-            assert!(snapshot.commands.contains_key(&GroupId::from("front")));
+            let state = feed.state();
+            assert_eq!((state.tick, state.sensors[0].name.as_str()), (20, "cpu"));
+            let front = &state.groups[0];
+            assert_eq!(front.motion, Motion::Rising);
+            assert_eq!(front.follows.as_deref(), Some("cpu"));
+            assert!(front.goal > front.duty && front.duty > front.floor);
             assert!(
-                snapshot
-                    .sensors
-                    .contains_key(&crate::types::SensorId::from("k10temp:Tctl"))
+                front.reason().starts_with("rising to"),
+                "{}",
+                front.reason()
             );
         }
 
         #[tokio::test]
         async fn an_override_pins_the_group_duty() {
-            let (mut ctx, mock, _state, _dir) = loop_ctx(&[("k10temp:Tctl", 60.0)]);
+            let (mut ctx, mock, feed, _dir) = loop_ctx(&[("k10temp:Tctl", 60.0)]);
             ctx.overrides.insert(
                 GroupId::from("front"),
                 ActiveOverride {
@@ -559,12 +589,13 @@ cools = ["cpu"]
                 },
             );
 
-            control_tick(&mut ctx, Instant::now()).await.expect("tick");
+            control_tick(&mut ctx, Instant::now()).expect("tick");
             // 0.8 of full scale is 204, within the [60, 255] band.
             assert!(
                 mock.duty_log().values().any(|duty| *duty == DutyCycle(204)),
                 "expected the override duty to be written",
             );
+            assert_eq!(feed.state().groups[0].decided_by, DecidedBy::Pin);
         }
 
         #[tokio::test]
@@ -578,7 +609,7 @@ cools = ["cpu"]
                 },
             );
 
-            control_tick(&mut ctx, Instant::now()).await.expect("tick");
+            control_tick(&mut ctx, Instant::now()).expect("tick");
             assert!(ctx.overrides.is_empty(), "expired override should be gone");
         }
 
@@ -594,7 +625,7 @@ cools = ["cpu"]
             let mut duties = Vec::new();
             for second in 0..5 {
                 let now = start + Duration::from_secs(second);
-                control_tick(&mut ctx, now).await.expect("tick");
+                control_tick(&mut ctx, now).expect("tick");
                 duties.extend(mock.duty_log().values().map(|duty| duty.0));
             }
             assert_eq!(duties, [204, 204, 202, 200, 198]);
@@ -640,20 +671,19 @@ cools = ["cpu"]
                 dir.path(),
                 Arc::new(MockHwmonSource::from_static(&[("k10temp:Tctl", cpu)])),
                 actuator,
-                Arc::default(),
-                health.clone(),
+                Feed::new(health.clone(), ""),
                 watchdog,
                 verdict.clone(),
             )
             .expect("build loop context");
             for _ in 0..200 {
-                control_tick(&mut ctx, Instant::now()).await.expect("tick");
+                control_tick(&mut ctx, Instant::now()).expect("tick");
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 let latched = verdict.borrow().latched.clone();
                 if let Some(fault) = latched {
                     // Further ticks must not undo it.
                     for _ in 0..5 {
-                        control_tick(&mut ctx, Instant::now()).await.expect("tick");
+                        control_tick(&mut ctx, Instant::now()).expect("tick");
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                     return (chip, channel, fault, health);

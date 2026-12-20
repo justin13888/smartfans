@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use smartfans::health::HealthReport;
 use smartfans::ipc::{DaemonState, IpcClient, IpcError};
 use smartfans::types::GroupId;
 
@@ -139,7 +140,7 @@ async fn run() -> Result<(), String> {
         return Ok(());
     }
     let socket = cli.socket.unwrap_or_else(smartfans::ipc::default_socket);
-    let mut client = IpcClient::connect(&socket)
+    let mut client = IpcClient::connect(&socket, "smartfansctl")
         .await
         .map_err(|err| describe_ipc_error(&err, &socket))?;
     let map_err = |err: IpcError| describe_ipc_error(&err, &socket);
@@ -147,12 +148,13 @@ async fn run() -> Result<(), String> {
     match cli.command {
         CliCommand::Sensors { .. } => {}
         CliCommand::Status => {
-            let state = client.get_state().await.map_err(map_err)?;
+            let (state, health) = client.get_state().await.map_err(map_err)?;
             if cli.json {
-                let json = serde_json::to_string_pretty(&state).map_err(|err| err.to_string())?;
+                let both = serde_json::json!({ "state": state, "health": health });
+                let json = serde_json::to_string_pretty(&both).map_err(|err| err.to_string())?;
                 println!("{json}");
             } else {
-                print!("{}", render_status(&state));
+                print!("{}", render_status(&state, &health));
             }
         }
         CliCommand::Config {
@@ -216,30 +218,19 @@ async fn run() -> Result<(), String> {
                 );
             }
             CharacterizeAction::Status => {
-                let report = client
-                    .get_characterization_status()
-                    .await
-                    .map_err(map_err)?;
+                let (state, _) = client.get_state().await.map_err(map_err)?;
+                let job = state.characterization;
                 if cli.json {
-                    let json = serde_json::to_string_pretty(&serde_json::json!({
-                        "running": report.running,
-                        "current_step": report.current_step,
-                        "current_duty_fraction": report.current_duty_fraction,
-                        "seconds_remaining_in_step": report.seconds_remaining_in_step,
-                        "csv_path": report.csv_path,
-                    }))
-                    .map_err(|err| err.to_string())?;
+                    let json = serde_json::to_string_pretty(&job).map_err(|err| err.to_string())?;
                     println!("{json}");
-                } else if report.running {
+                } else if let Some(job) = job {
                     println!(
-                        "step {} duty {:.0}% — {}s remaining — {}",
-                        report.current_step.unwrap_or(0),
-                        report.current_duty_fraction.unwrap_or(0.0) * 100.0,
-                        report.seconds_remaining_in_step.unwrap_or(0),
-                        report.csv_path.as_ref().map_or_else(
-                            || "(unknown CSV)".to_owned(),
-                            |p| p.display().to_string()
-                        ),
+                        "step {} of {}: duty {:.0} %, {} s left; writing to {}",
+                        job.current_step + 1,
+                        job.total_steps,
+                        job.current_duty_fraction * 100.0,
+                        job.seconds_remaining_in_step,
+                        job.csv_path.display(),
                     );
                 } else {
                     println!("no characterization in progress");
@@ -274,57 +265,52 @@ fn describe_ipc_error(err: &IpcError, socket: &Path) -> String {
 }
 
 /// Render the human-readable `status` output.
-fn render_status(state: &DaemonState) -> String {
+fn render_status(state: &DaemonState, health: &HealthReport) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
+    if state.tick == 0 {
+        let _ = writeln!(out, "The daemon is starting.");
+    }
+    let names = state.sensors.iter().map(|sensor| sensor.name.len());
+    let names = names.chain(state.groups.iter().map(|group| group.id.0.len()));
+    let width = names.max().unwrap_or(0);
 
-    let mut sensors: Vec<_> = state.sensors.iter().collect();
-    sensors.sort_by(|a, b| a.0.cmp(b.0));
-
-    let names = state.sensors.keys().map(|id| id.0.len());
-    let width = names
-        .chain(state.commands.keys().map(|id| id.0.len()))
-        .max()
-        .unwrap_or(0);
-
-    let _ = writeln!(out, "Sensors");
-    for (id, snapshot) in sensors {
-        let smoothed = state
-            .smoothed_sensors
-            .get(id)
-            .copied()
-            .unwrap_or(snapshot.value);
+    let _ = writeln!(out, "Temperatures");
+    for sensor in &state.sensors {
+        let value = sensor
+            .value
+            .map_or_else(|| "failed".to_owned(), |value| format!("{value:.1} °C"));
+        let cooled_by = state.cooled_by(&sensor.name);
+        let cooled_by: Vec<_> = cooled_by.iter().map(|group| group.id.0.as_str()).collect();
         let _ = writeln!(
             out,
-            "  {:<width$} {:>6.1}°C  (smoothed {smoothed:.1}°C)",
-            id.0, snapshot.value,
+            "  {:<width$}  {value:>8}  limit {:.0} °C, cooled by {}",
+            sensor.name,
+            sensor.limit,
+            cooled_by.join(", "),
         );
     }
-
-    let _ = writeln!(out, "\nFan Groups");
-    let mut groups: Vec<_> = state.commands.iter().collect();
-    groups.sort_by(|a, b| a.0.cmp(b.0));
-    for (id, fraction) in groups {
-        let tach = state.tachs.get(id).copied().flatten();
-        let tach_text = tach.map_or_else(|| "—".to_owned(), |rpm| format!("{rpm} RPM"));
-        let binding = state.binding_rules.get(id).map_or("—", String::as_str);
+    let _ = writeln!(out, "\nFans");
+    for group in &state.groups {
+        let speed = match group.rpm {
+            Some(rpm) => format!("{rpm} RPM"),
+            None if group.has_tach => "no RPM".to_owned(),
+            None => String::new(),
+        };
         let _ = writeln!(
             out,
-            "  {:<width$} {:>5.1}%  {tach_text:>10}  binding {binding}",
-            id.0,
-            fraction * 100.0,
+            "  {:<width$}  {:>6.0} %  {speed:>8}  {}",
+            group.id.0,
+            group.duty * 100.0,
+            group.reason(),
         );
     }
-
-    let _ = writeln!(out, "\nSafety: {}", state.safety_status);
-    if !state.health.problems.is_empty() {
-        let _ = writeln!(out, "\nProblems:");
-        for problem in &state.health.problems {
-            let _ = writeln!(out, "  {}\n    {}", problem.message, problem.remedy);
-        }
+    let _ = writeln!(out, "\n{}", health.summary());
+    for problem in &health.problems {
+        let _ = writeln!(out, "  {}\n    {}", problem.message, problem.remedy);
     }
     if state.observing {
-        let _ = writeln!(out, "Mode: observing; the firmware controls the fans");
+        let _ = writeln!(out, "Only observing: the firmware controls the fans");
     }
     out
 }
@@ -332,8 +318,8 @@ fn render_status(state: &DaemonState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use smartfans::ipc::{SafetyStatus, SensorSnapshot};
-    use smartfans::types::SensorId;
+    use smartfans::health::Severity;
+    use smartfans::testkit::sample_state;
 
     #[test]
     fn status_command_parses() {
@@ -379,22 +365,24 @@ mod tests {
     }
 
     #[test]
-    fn render_status_lists_sensors_and_groups() {
-        let mut state = DaemonState::default();
-        state.sensors.insert(
-            SensorId::from("k10temp:Tctl"),
-            SensorSnapshot {
-                value: 72.5,
-                timestamp_ms: 0,
-            },
-        );
-        state.commands.insert(GroupId::from("front"), 0.5);
-        state.safety_status = SafetyStatus::Ok;
+    fn status_shows_every_sensor_and_why_each_fan_runs() {
+        let health = smartfans::Health::default();
+        health.raise("k", Severity::Warning, "A disk failed", "Replace it");
+        assert_eq!(
+            render_status(&sample_state(), &health.report()),
+            "\
+Temperatures
+  cpu     81.5 °C  limit 95 °C, cooled by front, rear
+  disk     failed  limit 83 °C, cooled by front
 
-        let text = render_status(&state);
-        assert!(text.contains("k10temp:Tctl"));
-        assert!(text.contains("72.5°C"));
-        assert!(text.contains("front"));
-        assert!(text.contains("Safety: OK"));
+Fans
+  front      50 %   900 RPM  rising to 63 % for cpu
+  rear       25 %            pinned for 10 more min
+
+A disk failed
+  A disk failed
+    Replace it
+"
+        );
     }
 }

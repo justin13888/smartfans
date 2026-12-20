@@ -2,13 +2,12 @@
 
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
-use crate::health::{Health, Severity};
-use crate::ipc::{Command, ReloadSource};
+use crate::health::Severity;
+use crate::ipc::{Command, Feed, ReloadSource};
 
 /// How often to look. A change must also hold still for this long, so that a
 /// half-written file is not loaded.
@@ -23,13 +22,9 @@ type Fingerprint = Option<(u64, i64, i64, u64)>;
 
 /// Request a reload whenever the file's content differs from the active
 /// configuration after a change. Runs until the daemon stops listening.
-pub(super) async fn watch(
-    path: PathBuf,
-    active: Arc<RwLock<String>>,
-    commands: mpsc::Sender<Command>,
-    health: Health,
-) {
+pub(super) async fn watch(path: PathBuf, feed: Feed, commands: mpsc::Sender<Command>) {
     // The file may have changed since start-up read it, so treat it as unseen.
+    let health = feed.health().clone();
     let mut settled = None;
     let mut previous = None;
     while !commands.is_closed() {
@@ -44,7 +39,7 @@ pub(super) async fn watch(
         settled = Some(current);
         // Saving without changes, or a file that was removed, is not a reload.
         match std::fs::read_to_string(&path) {
-            Ok(text) if text != *active.read().await => {
+            Ok(text) if *text != *feed.config() => {
                 let (reply, _) = oneshot::channel();
                 let source = ReloadSource::FromDisk;
                 health.clear(PROBLEM);
@@ -84,6 +79,7 @@ fn fingerprint(path: &Path) -> Fingerprint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::health::Health;
 
     #[tokio::test(start_paused = true)]
     async fn an_edit_by_rename_is_noticed_once() {
@@ -91,8 +87,8 @@ mod tests {
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "old").expect("write");
         let (sender, mut commands) = mpsc::channel(4);
-        let active = Arc::new(RwLock::new("old".to_owned()));
-        tokio::spawn(watch(path.clone(), active, sender, Health::default()));
+        let feed = Feed::new(Health::default(), "old");
+        tokio::spawn(watch(path.clone(), feed, sender));
         tokio::time::sleep(POLL * 4).await;
         assert!(commands.try_recv().is_err(), "nothing has changed yet");
 

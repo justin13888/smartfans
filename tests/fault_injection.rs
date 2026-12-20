@@ -116,7 +116,7 @@ impl Rig {
     /// Wait for the first control tick, after which start-up is over.
     fn wait_for_control(&self) {
         let deadline = Instant::now() + PATIENCE;
-        while !self.status().contains("k10temp:Tctl") {
+        while !self.status().contains("limit 95 °C") {
             assert!(Instant::now() < deadline, "the daemon never started");
             thread::sleep(Duration::from_millis(20));
         }
@@ -445,7 +445,7 @@ fn an_unclean_stop_is_on_record() {
     let mut rig = Rig::start();
     rig.kill();
     rig.restart();
-    rig.wait_for_status("Safety: OK");
+    rig.wait_for_status("Everything works");
     let events = fs::read_to_string(rig.dir.path().join("state/events.jsonl")).expect("events");
     assert!(events.contains("did not stop cleanly"), "{events}");
 }
@@ -505,12 +505,14 @@ fn observe_mode_never_writes_to_the_hardware() {
         .replace("\"case\"", "\"absent\"")
         .replace("nct6798", "nct0000");
     fs::write(dir.path().join("config.toml"), format!("{CONFIG}{absent}")).expect("config");
-    let mut daemon = smartfansd(dir.path())
-        .arg("--observe")
-        .arg("--socket")
-        .arg(dir.path().join("sock"))
-        .spawn()
-        .expect("spawn smartfansd");
+    let mut daemon = KillOnDrop(
+        smartfansd(dir.path())
+            .arg("--observe")
+            .arg("--socket")
+            .arg(dir.path().join("sock"))
+            .spawn()
+            .expect("spawn smartfansd"),
+    );
     let wait_for_status = |wanted: &str| {
         let deadline = Instant::now() + PATIENCE;
         while !status(dir.path()).contains(wanted) {
@@ -522,10 +524,21 @@ fn observe_mode_never_writes_to_the_hardware() {
             thread::sleep(Duration::from_millis(50));
         }
     };
-    wait_for_status("Mode: observing");
+    wait_for_status("Only observing");
     cpu.add_temp(1, Some("Tctl"), 96_000).expect("overheat");
-    wait_for_status("FULL SPEED");
-    daemon.kill().expect("kill");
-    daemon.wait().expect("reap");
+    wait_for_status("would be at full speed until a restart");
+    daemon.0.kill().expect("kill");
+    daemon.0.wait().expect("reap");
     assert_eq!(snapshot(), before);
+}
+
+/// A daemon that does not outlive a failed test.
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        // It may have exited already.
+        drop(self.0.kill());
+        drop(self.0.wait());
+    }
 }

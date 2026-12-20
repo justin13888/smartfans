@@ -7,12 +7,11 @@ use smartfans::actuator::{Actuator, MockActuator};
 use smartfans::config;
 use smartfans::daemon::{LoopCtx, control_tick};
 use smartfans::health::Health;
-use smartfans::ipc::DaemonState;
+use smartfans::ipc::Feed;
 use smartfans::safety::{self, SafetyConfig};
 use smartfans::sensor::{MockHwmonSource, SensorSource};
 use smartfans::testkit::FakeSysfs;
 use smartfans::types::GroupId;
-use tokio::sync::RwLock;
 
 const CONFIG_ONE_GROUP: &str = r#"
 [sensors]
@@ -68,13 +67,13 @@ fn build_ctx(
     config_toml: &str,
     hwmon_root: &std::path::Path,
     cpu_temp: f32,
-) -> (LoopCtx, Arc<MockActuator>, Arc<RwLock<DaemonState>>) {
+) -> (LoopCtx, Arc<MockActuator>, Feed) {
     let config = Arc::new(config::parse(config_toml).expect("config"));
     let sensor: Arc<dyn SensorSource> =
         Arc::new(MockHwmonSource::from_static(&[("k10temp:Tctl", cpu_temp)]));
     let mock = Arc::new(MockActuator::empty());
     let actuator: Arc<dyn Actuator> = mock.clone();
-    let state = Arc::new(RwLock::new(DaemonState::default()));
+    let feed = Feed::new(Health::default(), "");
 
     let (watchdog, safety_verdict, _thread) = safety::spawn(
         SafetyConfig::default(),
@@ -88,24 +87,23 @@ fn build_ctx(
         hwmon_root,
         sensor,
         actuator,
-        Arc::clone(&state),
-        Health::default(),
+        feed.clone(),
         watchdog,
         safety_verdict,
     )
     .expect("build loop context");
-    (ctx, mock, state)
+    (ctx, mock, feed)
 }
 
-#[tokio::test]
-async fn a_hot_sensor_ramps_the_group_and_fills_the_snapshot() {
+#[test]
+fn a_hot_sensor_ramps_the_group_and_fills_the_snapshot() {
     let dir = fake_tree();
-    let (mut ctx, mock, state) = build_ctx(CONFIG_ONE_GROUP, dir.path(), 85.0);
+    let (mut ctx, mock, feed) = build_ctx(CONFIG_ONE_GROUP, dir.path(), 85.0);
 
     let mut now = Instant::now();
     for _ in 0..30 {
         now += Duration::from_secs(1);
-        control_tick(&mut ctx, now).await.expect("control tick");
+        control_tick(&mut ctx, now).expect("control tick");
     }
 
     // The 85°C CPU (target 70, ceiling 90) drives the fan above its floor.
@@ -114,23 +112,19 @@ async fn a_hot_sensor_ramps_the_group_and_fills_the_snapshot() {
         "the group should ramp above its floor",
     );
 
-    let snapshot = state.read().await;
-    assert!(snapshot.commands.contains_key(&GroupId::from("front")));
-    assert!(
-        !snapshot.history.is_empty(),
-        "telemetry history is recorded"
-    );
+    assert_eq!(feed.state().groups[0].id, GroupId::from("front"));
+    assert!(!feed.history(60).times_ms.is_empty());
 }
 
-#[tokio::test]
-async fn reloading_adds_a_group_and_keeps_running() {
+#[test]
+fn reloading_adds_a_group_and_keeps_running() {
     let dir = fake_tree();
-    let (mut ctx, _mock, state) = build_ctx(CONFIG_ONE_GROUP, dir.path(), 80.0);
+    let (mut ctx, _mock, feed) = build_ctx(CONFIG_ONE_GROUP, dir.path(), 80.0);
 
     let mut now = Instant::now();
     for _ in 0..5 {
         now += Duration::from_secs(1);
-        control_tick(&mut ctx, now).await.expect("tick");
+        control_tick(&mut ctx, now).expect("tick");
     }
 
     // Reload into a two-group config.
@@ -140,15 +134,10 @@ async fn reloading_adds_a_group_and_keeps_running() {
 
     for _ in 0..5 {
         now += Duration::from_secs(1);
-        control_tick(&mut ctx, now)
-            .await
-            .expect("tick after reload");
+        control_tick(&mut ctx, now).expect("tick after reload");
     }
 
-    let snapshot = state.read().await;
-    assert!(snapshot.commands.contains_key(&GroupId::from("front")));
-    assert!(
-        snapshot.commands.contains_key(&GroupId::from("rear")),
-        "the reloaded group should now be controlled",
-    );
+    let state = feed.state();
+    let groups: Vec<_> = state.groups.iter().map(|group| &*group.id.0).collect();
+    assert_eq!(groups, ["front", "rear"]);
 }

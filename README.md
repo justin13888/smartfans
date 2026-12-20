@@ -98,6 +98,7 @@ temperatures, so there the drives
 
 - [How it works](docs/architecture.md), including metrics and Nuvoton boards
 - [What happens when something fails](docs/safety.md)
+- [How clients and the daemon talk](docs/protocol.md)
 
 To work on it, install [mise](https://mise.jdx.dev), then run `mise run setup`
 and `mise run ci`.

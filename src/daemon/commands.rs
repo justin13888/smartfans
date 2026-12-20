@@ -4,8 +4,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::RwLock;
-
 use crate::config::{self, Config, SensorConfig};
 use crate::health::{Health, Severity};
 use crate::ipc::{Command, ReloadOutcome, ReloadSource, Reply};
@@ -27,20 +25,21 @@ pub(super) struct ConfigSource {
     pub hwmon_root: PathBuf,
     /// Where characterization results go.
     pub state_dir: PathBuf,
-    /// Text of the configuration in force, shared with the IPC server.
-    pub active: Arc<RwLock<String>>,
 }
 
 /// Apply one command and answer whoever sent it.
-pub(super) async fn apply(ctx: &mut LoopCtx, command: Command, source: &ConfigSource) {
+pub(super) fn apply(ctx: &mut LoopCtx, command: Command, source: &ConfigSource) {
     match command {
         Command::Reload {
             source: from,
             reply,
         } => {
             let from_file = from == ReloadSource::FromDisk;
-            let outcome = reload(ctx, from, source).await;
+            let outcome = reload(ctx, from, source);
             report_reload(&ctx.health, &outcome, from_file);
+            if outcome.is_ok() {
+                ctx.config_in_file = from_file;
+            }
             ctx.last_reload = Some(ReloadOutcome {
                 accepted: outcome.is_ok(),
                 timestamp_ms: unix_millis_now(),
@@ -182,11 +181,7 @@ fn check_client_config(active: &Config, proposed: &Config) -> Result<(), String>
 }
 
 /// Replace the configuration, or explain why not and leave everything alone.
-async fn reload(
-    ctx: &mut LoopCtx,
-    from: ReloadSource,
-    source: &ConfigSource,
-) -> Result<(), String> {
+fn reload(ctx: &mut LoopCtx, from: ReloadSource, source: &ConfigSource) -> Result<(), String> {
     if ctx.characterization.is_some() {
         return Err("cannot reload while a characterization is running".to_owned());
     }
@@ -212,7 +207,7 @@ async fn reload(
     }
     ctx.rebuild_for_config(Arc::new(config), &source.hwmon_root)
         .map_err(|error| error.to_string())?;
-    *source.active.write().await = text;
+    ctx.feed.set_config(&text);
     Ok(())
 }
 

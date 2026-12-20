@@ -8,7 +8,7 @@ use std::time::Instant;
 use tokio::sync::watch;
 
 use crate::actuator::Actuator;
-use crate::health::{Health, Severity};
+use crate::health::{FULL_SPEED, Health, Severity};
 
 use super::{Assessor, Fault, Heartbeat, SafetyConfig, Verdict};
 
@@ -155,7 +155,7 @@ fn act(
             "Every fan is at full speed until a restart"
         };
         health.raise(
-            "full-speed",
+            FULL_SPEED,
             Severity::Critical,
             format!("{what}: {fault}"),
             "Fix the cause, then: sudo systemctl restart smartfansd",
@@ -233,11 +233,8 @@ mod tests {
         handle.ping(blind).expect("ping");
         let seen =
             status.wait_for(|verdict| matches!(verdict.faults[..], [Fault::TachLost { .. }]));
-        let reported = seen.await.expect("status").status().to_string();
-        assert!(
-            reported.contains("hard limit") && reported.contains("tachometer"),
-            "{reported}"
-        );
+        let verdict = seen.await.expect("status").clone();
+        assert!(matches!(verdict.latched, Some(Fault::HardLimit { .. })));
     }
 
     #[tokio::test]

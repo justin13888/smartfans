@@ -29,13 +29,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::actuator::Actuator;
 use crate::config::{self, Config};
-use crate::health::{Health, Severity};
-use crate::ipc::{Command, DaemonState, IpcServer};
+use crate::health::Severity;
+use crate::ipc::{Command, Feed, IpcServer};
 use crate::safety;
 use crate::sensor::SensorSource;
 
@@ -111,21 +111,18 @@ pub struct Paths {
 ///
 /// Returns [`DaemonError`] if startup fails or the control loop fails past the
 /// configured retry limit.
-#[allow(clippy::too_many_arguments)] // the daemon's single wiring entry point
 pub async fn run(
     config: Config,
-    config_toml: String,
     paths: Paths,
     sensor: Arc<dyn SensorSource>,
     actuator: Arc<dyn Actuator>,
-    state: Arc<RwLock<DaemonState>>,
-    health: Health,
+    feed: Feed,
     shutdown: CancellationToken,
 ) -> Result<(), DaemonError> {
     let mut config = config;
     config.adopt_reported_limits(&sensor.discover()?)?;
     let config = Arc::new(config);
-    let shared_toml = Arc::new(RwLock::new(config_toml));
+    let health = feed.health().clone();
 
     let (commands, mut inbox) = mpsc::channel::<Command>(32);
 
@@ -139,18 +136,15 @@ pub async fn run(
     // IPC server on its own task.
     let ipc = IpcServer::new(
         config.daemon.ipc_socket_path.clone(),
-        Arc::clone(&state),
-        Arc::clone(&shared_toml),
+        feed.clone(),
         commands.clone(),
-        health.clone(),
     );
     tokio::spawn(ipc.run(shutdown.clone()));
 
     tokio::spawn(watch::watch(
         paths.config.clone(),
-        Arc::clone(&shared_toml),
+        feed.clone(),
         commands.clone(),
-        health.clone(),
     ));
     signals::install(shutdown.clone(), commands)?;
 
@@ -159,8 +153,7 @@ pub async fn run(
         &paths.hwmon,
         sensor,
         Arc::clone(&actuator),
-        Arc::clone(&state),
-        health.clone(),
+        feed,
         watchdog,
         safety_verdict,
     )?;
@@ -169,7 +162,6 @@ pub async fn run(
         path: paths.config,
         hwmon_root: paths.hwmon,
         state_dir: paths.state,
-        active: shared_toml,
     };
     let mut failures = 0_u32;
     let mut ready = false;
@@ -177,7 +169,7 @@ pub async fn run(
     let mut interval = ticker(period);
     let outcome = loop {
         tokio::select! {
-            _ = interval.tick() => match control_tick(&mut ctx, Instant::now()).await {
+            _ = interval.tick() => match control_tick(&mut ctx, Instant::now()) {
                 Ok(()) => {
                     failures = 0;
                     health.clear("control-loop");
@@ -204,7 +196,7 @@ pub async fn run(
             },
             () = shutdown.cancelled() => break Ok(()),
             Some(command) = inbox.recv() => {
-                commands::apply(&mut ctx, command, &source).await;
+                commands::apply(&mut ctx, command, &source);
                 if ctx.config.daemon.poll_interval_ms != period {
                     period = ctx.config.daemon.poll_interval_ms;
                     interval = ticker(period);

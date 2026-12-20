@@ -16,22 +16,13 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::style::{Color, Modifier};
-use smartfans::ipc::{DaemonState, InMemoryTransport, IpcClient, SensorSnapshot};
-use smartfans::telemetry::TelemetryFrame;
-use smartfans::testkit::FakeDaemon;
+use smartfans::testkit::{FakeDaemon, sample_state};
 use smartfans::tui::{App, run_app};
-use smartfans::types::{GroupId, SensorId};
 
 #[tokio::main]
 async fn main() -> eyre::Result<()> {
-    let (client_side, server_side) = InMemoryTransport::pair();
-    let config = include_str!("../dist/config.example.toml").to_owned();
-    tokio::spawn(
-        FakeDaemon::new(state())
-            .with_config(config)
-            .serve(server_side),
-    );
-    let mut app = App::with_client(IpcClient::new(client_side));
+    let daemon = FakeDaemon::new(sample_state());
+    let mut app = App::with_client(daemon.client().await);
     let Some(path) = std::env::args().nth(1) else {
         return Ok(run_app(app).await?);
     };
@@ -40,53 +31,6 @@ async fn main() -> eyre::Result<()> {
     terminal.draw(|frame| app.draw(frame))?;
     std::fs::write(path, svg(terminal.backend().buffer()))?;
     Ok(())
-}
-
-/// A workload arriving: the CPU heats up and the fans ease after it.
-fn state() -> DaemonState {
-    const TICKS: usize = 300;
-    let sensors: [(&str, f32, f32, f32); 4] = [
-        ("k10temp:Tctl", 46.0, 33.0, 18.0),
-        ("amdgpu:junction", 44.0, 18.0, 40.0),
-        ("nvme:Composite", 41.0, 9.0, 90.0),
-        ("drivetemp:temp1", 34.0, 3.0, 200.0),
-    ];
-    let mut state = DaemonState::default();
-    for tick in 0..TICKS {
-        let mut frame = TelemetryFrame::new(tick as u64 * 1_000);
-        for (index, (id, idle, rise, lag)) in sensors.iter().enumerate() {
-            let since = tick as f32 - 262.0;
-            let load = if since > 0.0 {
-                1.0 - (-since / lag).exp()
-            } else {
-                0.0
-            };
-            let wobble = (tick as f32 * (0.9 + index as f32 * 0.37)).sin();
-            let value = idle + rise * load + wobble * 0.04 * rise;
-            frame.sensors.insert((*id).to_owned(), value);
-        }
-        state.history.push(frame);
-    }
-    if let Some(last) = state.history.last() {
-        for (id, value) in &last.sensors {
-            let snapshot = SensorSnapshot {
-                value: *value,
-                timestamp_ms: last.timestamp_ms,
-            };
-            state.sensors.insert(SensorId::from(id.as_str()), snapshot);
-        }
-    }
-    for (group, duty, rpm, sensor) in [
-        ("front_intake", 0.42, 870, "cpu"),
-        ("drive_bay", 0.31, 640, "disk"),
-        ("top_exhaust", 0.36, 790, "gpu"),
-    ] {
-        let group = GroupId::from(group);
-        state.commands.insert(group.clone(), duty);
-        state.tachs.insert(group.clone(), Some(rpm));
-        state.binding_rules.insert(group, sensor.to_owned());
-    }
-    state
 }
 
 /// Cell size in the drawing.

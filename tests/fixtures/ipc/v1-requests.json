@@ -1,0 +1,45 @@
+{
+  "cancel_characterization": {
+    "type": "cancel_characterization"
+  },
+  "get_config": {
+    "type": "get_config"
+  },
+  "get_state": {
+    "type": "get_state"
+  },
+  "hello": {
+    "client": "smartfansctl 1.0",
+    "protocol": 1,
+    "type": "hello"
+  },
+  "override": {
+    "duty_fraction": 0.5,
+    "group": "front",
+    "timeout_secs": 60,
+    "type": "override"
+  },
+  "reload": {
+    "type": "reload"
+  },
+  "set_config": {
+    "toml": "[sensors]",
+    "type": "set_config"
+  },
+  "start_characterization": {
+    "abort_on_sensor_c": null,
+    "duty_steps": [
+      0.25,
+      0.5
+    ],
+    "groups": [
+      "front"
+    ],
+    "hold_secs": 180,
+    "type": "start_characterization"
+  },
+  "subscribe": {
+    "history_secs": 3600,
+    "type": "subscribe"
+  }
+}

@@ -8,8 +8,10 @@
 
 mod fake_daemon;
 mod nct6687;
+mod sample;
 mod sysfs;
 
 pub use fake_daemon::FakeDaemon;
 pub use nct6687::Nct6687;
+pub use sample::sample_state;
 pub use sysfs::{FakeChip, FakeSysfs};

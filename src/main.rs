@@ -14,9 +14,8 @@ use smartfans::actuator::{Actuator, ObservingActuator, RealHwmonActuator};
 use smartfans::config;
 use smartfans::daemon;
 use smartfans::health::{Health, Severity};
-use smartfans::ipc::DaemonState;
+use smartfans::ipc::Feed;
 use smartfans::sensor::{RealHwmonSource, SensorSource};
-use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
@@ -193,7 +192,6 @@ async fn serve(args: Args, actuator: Arc<dyn Actuator>, health: &Health) -> eyre
 
     daemon::run(
         config,
-        config_toml,
         daemon::Paths {
             config: args.config,
             hwmon: args.hwmon_root,
@@ -201,8 +199,7 @@ async fn serve(args: Args, actuator: Arc<dyn Actuator>, health: &Health) -> eyre
         },
         sensor,
         actuator,
-        Arc::new(RwLock::new(DaemonState::default())),
-        health.clone(),
+        Feed::new(health.clone(), &config_toml),
         CancellationToken::new(),
     )
     .await

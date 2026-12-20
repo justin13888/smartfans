@@ -11,14 +11,14 @@ use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
-use crate::health::Severity;
-use crate::ipc::{DaemonState, SafetyStatus};
+use crate::health::{HealthReport, Severity};
+use crate::ipc::DaemonState;
 
 use super::TelemetryError;
 
 /// Render the daemon's state in the Prometheus text format.
 #[must_use]
-pub fn render(state: &DaemonState) -> String {
+pub fn render(state: &DaemonState, health: &HealthReport) -> String {
     let mut page = Page::default();
     page.metric("build_info", "Version of the running daemon.")
         .sample(&[("version", crate::VERSION)], 1);
@@ -26,16 +26,16 @@ pub fn render(state: &DaemonState) -> String {
         "last_tick_timestamp_seconds",
         "When the control loop last ran. Old means the daemon is not working.",
     )
-    .sample(&[], seconds(state.timestamp_ms));
+    .sample(&[], seconds(state.at_ms));
     page.metric(
         "observing",
         "Whether the daemon leaves the fans to the firmware.",
     )
     .sample(&[], u8::from(state.observing));
-    let level = match state.safety_status {
-        SafetyStatus::Ok => 0,
-        SafetyStatus::Warning { .. } => 1,
-        SafetyStatus::FullSpeed { .. } => 2,
+    let level = match health.worst() {
+        _ if health.full_speed().is_some() => 2,
+        Some(Severity::Warning | Severity::Critical) => 1,
+        _ => 0,
     };
     page.metric(
         "safety_level",
@@ -43,7 +43,7 @@ pub fn render(state: &DaemonState) -> String {
     )
     .sample(&[], level);
     let count = |severity| {
-        let problems = state.health.problems.iter();
+        let problems = health.problems.iter();
         problems.filter(|known| known.severity == severity).count()
     };
     page.metric("problems", "Things that are wrong now, by severity.")
@@ -63,49 +63,49 @@ pub fn render(state: &DaemonState) -> String {
         .sample(&[], seconds(reload.timestamp_ms));
     }
 
-    let sensors = sorted(state.sensors.iter().map(|(id, s)| (&id.0, s)));
+    let sensors = || state.sensors.iter();
     page.metric("sensor_temperature_celsius", "Last reading of a sensor.")
-        .samples("sensor", sensors.iter().map(|(id, s)| (*id, s.value)));
+        .samples(
+            "sensor",
+            sensors().filter_map(|s| Some((&s.id.0, s.value?))),
+        );
+    page.metric(
+        "sensor_limit_celsius",
+        "Temperature that forces full speed until a restart.",
+    )
+    .samples("sensor", sensors().map(|s| (&s.id.0, s.limit)));
     page.metric(
         "sensor_last_read_timestamp_seconds",
         "When a sensor was last read.",
     )
     .samples(
         "sensor",
-        sensors.iter().map(|(id, s)| (*id, seconds(s.timestamp_ms))),
+        sensors().filter_map(|s| Some((&s.id.0, seconds(s.read_at_ms?)))),
     );
-    let misses = sorted(state.sensor_misses.iter().map(|(id, n)| (&id.0, n)));
     page.metric(
         "sensor_misses",
         "Consecutive failed reads of a sensor. Too many force full speed.",
     )
-    .samples("sensor", misses);
+    .samples("sensor", sensors().map(|s| (&s.id.0, s.misses)));
 
-    let duties = sorted(state.commands.iter().map(|(id, duty)| (&id.0, duty)));
+    let groups = || state.groups.iter();
     page.metric(
         "group_duty_ratio",
         "Commanded duty of a fan group, from 0 to 1.",
     )
-    .samples("group", duties.iter().copied());
-    let speeds = state
-        .tachs
-        .iter()
-        .filter_map(|(id, rpm)| Some((&id.0, (*rpm)?)));
+    .samples("group", groups().map(|g| (&g.id.0, g.duty)));
     page.metric(
         "group_fan_rpm",
         "Speed of a fan group, where it has a tachometer.",
     )
-    .samples("group", sorted(speeds));
+    .samples("group", groups().filter_map(|g| Some((&g.id.0, g.rpm?))));
     page.metric(
         "group_override_active",
         "Whether someone has pinned a fan group's duty.",
     )
     .samples(
         "group",
-        duties.iter().map(|(id, _)| {
-            let pinned = state.overrides.keys().any(|group| group.0 == **id);
-            (*id, u8::from(pinned))
-        }),
+        groups().map(|g| (&g.id.0, u8::from(g.pinned.is_some()))),
     );
     page.0
 }
@@ -178,13 +178,6 @@ impl Metric<'_> {
     }
 }
 
-/// Order samples by label, so that output does not depend on hashing.
-fn sorted<'a, V>(samples: impl Iterator<Item = (&'a String, V)>) -> Vec<(&'a String, V)> {
-    let mut samples: Vec<_> = samples.collect();
-    samples.sort_by_key(|(id, _)| *id);
-    samples
-}
-
 /// Milliseconds as Prometheus's seconds.
 fn seconds(ms: u64) -> String {
     format!("{}.{:03}", ms / 1_000, ms % 1_000)
@@ -201,44 +194,16 @@ fn escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ipc::{ReloadOutcome, SensorSnapshot};
-    use crate::types::{GroupId, SensorId};
-
-    fn state() -> DaemonState {
-        let cpu = SensorId::from("k10temp:Tctl");
-        let disk = SensorId::from("nvme@S\"1\":Composite");
-        let reading = |value, timestamp_ms| SensorSnapshot {
-            value,
-            timestamp_ms,
-        };
-        let (front, rear) = (GroupId::from("front"), GroupId::from("rear"));
-        DaemonState {
-            timestamp_ms: 1_700_000_000_250,
-            sensors: [
-                (cpu.clone(), reading(61.5, 1_700_000_000_250)),
-                (disk.clone(), reading(40.0, 1_699_999_990_000)),
-            ]
-            .into(),
-            sensor_misses: [(cpu, 0), (disk, 2)].into(),
-            commands: [(front.clone(), 0.5), (rear.clone(), 0.25)].into(),
-            tachs: [(front.clone(), Some(900)), (rear, None)].into(),
-            overrides: [(front, 60)].into(),
-            safety_status: SafetyStatus::Warning {
-                message: "stalled".to_owned(),
-            },
-            last_reload: Some(ReloadOutcome {
-                accepted: true,
-                timestamp_ms: 1_699_999_000_000,
-            }),
-            ..DaemonState::default()
-        }
-    }
+    use crate::health::Health;
+    use crate::testkit::sample_state;
 
     #[test]
     fn renders_the_expected_page() {
         let golden = include_str!("../../tests/fixtures/metrics.prom");
-        let page = render(&state()).replace(crate::VERSION, "VERSION");
-        assert_eq!(page, golden);
+        let health = Health::default();
+        health.raise("fault:stalled", Severity::Warning, "stalled", "look");
+        let page = render(&sample_state(), &health.report()).replace(crate::VERSION, "VERSION");
+        assert_eq!(page, golden, "{page}");
     }
 
     #[test]

@@ -1,105 +1,71 @@
-//! [`FakeDaemon`] — serves canned IPC responses for client and TUI tests.
+//! [`FakeDaemon`] — the real server with nothing behind it, for client tests.
 
 use std::path::PathBuf;
 
-use crate::ipc::{DaemonState, InMemoryTransport, Request, Response, Transport};
+use tokio::sync::mpsc;
 
-/// A stand-in daemon that answers IPC requests with canned data.
-///
-/// Pair an [`InMemoryTransport`] with a [`crate::ipc::IpcClient`], spawn
-/// [`serve`](FakeDaemon::serve) on the server end, and drive the client as if
-/// a real daemon were running.
+use crate::health::Health;
+use crate::ipc::{
+    CharacterizationStartResult, Command, DaemonState, Feed, InMemoryTransport, IpcClient,
+    serve_connection,
+};
+
+/// A daemon without a control loop. It accepts every command and does nothing.
 pub struct FakeDaemon {
-    /// State returned for [`Request::GetState`].
-    state: DaemonState,
-    /// TOML returned for [`Request::GetConfig`].
-    config_toml: String,
-    /// Response returned for [`Request::SetConfig`].
-    set_config_response: Response,
-    /// Response returned for [`Request::StartCharacterization`].
-    start_characterization_response: Response,
+    /// What clients are told. Publish to it to make something happen.
+    pub feed: Feed,
+    /// Why every command is refused, if it is.
+    refusal: Option<String>,
 }
 
 impl FakeDaemon {
-    /// Create a fake daemon that serves `state` and accepts every command.
+    /// A daemon that has just published `state`.
     #[must_use]
     pub fn new(state: DaemonState) -> Self {
+        let feed = Feed::new(Health::default(), "# fake config\n");
+        feed.publish(state);
         Self {
-            state,
-            config_toml: String::new(),
-            set_config_response: Response::Ok,
-            start_characterization_response: Response::CharacterizationStarted {
-                csv_path: PathBuf::from("/tmp/characterize.csv"),
-                total_secs: 0,
-            },
+            feed,
+            refusal: None,
         }
     }
 
-    /// Set the TOML text returned for [`Request::GetConfig`].
+    /// Refuse every command for this reason.
     #[must_use]
-    pub fn with_config(mut self, toml: String) -> Self {
-        self.config_toml = toml;
+    pub fn refusing(mut self, reason: &str) -> Self {
+        self.refusal = Some(reason.to_owned());
         self
     }
 
-    /// Make [`Request::SetConfig`] fail with the given error message.
-    #[must_use]
-    pub fn with_set_config_error(mut self, message: String) -> Self {
-        self.set_config_response = Response::Error { message };
-        self
-    }
-
-    /// Make [`Request::StartCharacterization`] fail with the given error.
-    #[must_use]
-    pub fn with_start_characterization_error(mut self, message: String) -> Self {
-        self.start_characterization_response = Response::Error { message };
-        self
-    }
-
-    /// Set the response returned for [`Request::StartCharacterization`].
-    #[must_use]
-    pub fn with_start_characterization_response(mut self, response: Response) -> Self {
-        self.start_characterization_response = response;
-        self
-    }
-
-    /// Serve requests on `transport` until the peer disconnects.
+    /// A connected client.
     ///
-    /// Intended to be spawned as a Tokio task.
-    pub async fn serve(self, mut transport: InMemoryTransport) {
-        while let Ok(frame) = transport.recv_frame().await {
-            let response = match serde_json::from_slice::<Request>(&frame) {
-                Ok(Request::GetState) => Response::State(Box::new(self.state.clone())),
-                Ok(Request::GetConfig) => Response::Config {
-                    toml: self.config_toml.clone(),
-                },
-                Ok(Request::SetConfig { .. }) => self.set_config_response.clone(),
-                Ok(
-                    Request::Reload | Request::Override { .. } | Request::CancelCharacterization,
-                ) => Response::Ok,
-                Ok(Request::StartCharacterization { .. }) => {
-                    self.start_characterization_response.clone()
-                }
-                Ok(Request::GetCharacterizationStatus) => {
-                    let snap = self.state.characterization.as_ref();
-                    Response::CharacterizationStatus {
-                        running: snap.is_some(),
-                        current_step: snap.map(|s| s.current_step),
-                        current_duty_fraction: snap.map(|s| s.current_duty_fraction),
-                        seconds_remaining_in_step: snap.map(|s| s.seconds_remaining_in_step),
-                        csv_path: snap.map(|s| s.csv_path.clone()),
+    /// # Panics
+    ///
+    /// Panics if the two do not understand each other.
+    pub async fn client(&self) -> IpcClient<InMemoryTransport> {
+        let (client, server) = InMemoryTransport::pair();
+        let (commands, mut inbox) = mpsc::channel(4);
+        tokio::spawn(serve_connection(server, self.feed.clone(), commands));
+        let refusal = self.refusal.clone();
+        tokio::spawn(async move {
+            while let Some(command) = inbox.recv().await {
+                let outcome = refusal.clone().map_or(Ok(()), Err);
+                // A client that left does not care.
+                match command {
+                    Command::Reload { reply, .. } | Command::Override { reply, .. } => {
+                        drop(reply.send(outcome));
                     }
+                    Command::StartCharacterization { reply, .. } => {
+                        drop(reply.send(outcome.map(|()| CharacterizationStartResult {
+                            csv_path: PathBuf::from("/tmp/characterize.csv"),
+                            total_secs: 600,
+                        })));
+                    }
+                    Command::CancelCharacterization => {}
                 }
-                Err(err) => Response::Error {
-                    message: format!("malformed request: {err}"),
-                },
-            };
-            let Ok(payload) = serde_json::to_vec(&response) else {
-                break;
-            };
-            if transport.send_frame(&payload).await.is_err() {
-                break;
             }
-        }
+        });
+        let client = IpcClient::hello(client, "test").await;
+        client.expect("a client of the same version")
     }
 }

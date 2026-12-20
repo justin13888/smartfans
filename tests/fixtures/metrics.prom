@@ -13,7 +13,7 @@ smartfans_safety_level 1
 # HELP smartfans_problems Things that are wrong now, by severity.
 # TYPE smartfans_problems gauge
 smartfans_problems{severity="notice"} 0
-smartfans_problems{severity="warning"} 0
+smartfans_problems{severity="warning"} 1
 smartfans_problems{severity="critical"} 0
 # HELP smartfans_config_last_reload_successful Whether the last reload was accepted.
 # TYPE smartfans_config_last_reload_successful gauge
@@ -23,12 +23,14 @@ smartfans_config_last_reload_successful 1
 smartfans_config_last_reload_timestamp_seconds 1699999000.000
 # HELP smartfans_sensor_temperature_celsius Last reading of a sensor.
 # TYPE smartfans_sensor_temperature_celsius gauge
-smartfans_sensor_temperature_celsius{sensor="k10temp:Tctl"} 61.5
-smartfans_sensor_temperature_celsius{sensor="nvme@S\"1\":Composite"} 40
+smartfans_sensor_temperature_celsius{sensor="k10temp:Tctl"} 81.5
+# HELP smartfans_sensor_limit_celsius Temperature that forces full speed until a restart.
+# TYPE smartfans_sensor_limit_celsius gauge
+smartfans_sensor_limit_celsius{sensor="k10temp:Tctl"} 95
+smartfans_sensor_limit_celsius{sensor="nvme@S\"1\":Composite"} 83
 # HELP smartfans_sensor_last_read_timestamp_seconds When a sensor was last read.
 # TYPE smartfans_sensor_last_read_timestamp_seconds gauge
 smartfans_sensor_last_read_timestamp_seconds{sensor="k10temp:Tctl"} 1700000000.250
-smartfans_sensor_last_read_timestamp_seconds{sensor="nvme@S\"1\":Composite"} 1699999990.000
 # HELP smartfans_sensor_misses Consecutive failed reads of a sensor. Too many force full speed.
 # TYPE smartfans_sensor_misses gauge
 smartfans_sensor_misses{sensor="k10temp:Tctl"} 0
@@ -42,5 +44,5 @@ smartfans_group_duty_ratio{group="rear"} 0.25
 smartfans_group_fan_rpm{group="front"} 900
 # HELP smartfans_group_override_active Whether someone has pinned a fan group's duty.
 # TYPE smartfans_group_override_active gauge
-smartfans_group_override_active{group="front"} 1
-smartfans_group_override_active{group="rear"} 0
+smartfans_group_override_active{group="front"} 0
+smartfans_group_override_active{group="rear"} 1

@@ -14,7 +14,6 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::health::Severity;
-use crate::ipc::SafetyStatus;
 use crate::types::{Celsius, DutyCycle, GroupId, PwmChannel, Rpm, SensorId};
 
 /// What the monitor found wrong.
@@ -144,32 +143,6 @@ pub struct Verdict {
     pub latched: Option<Fault>,
     /// Everything wrong right now, most serious first.
     pub faults: Vec<Fault>,
-}
-
-impl Verdict {
-    /// The same for clients.
-    #[must_use]
-    pub fn status(&self) -> SafetyStatus {
-        let others = self
-            .faults
-            .iter()
-            .filter(|fault| self.latched.as_ref().map(Fault::key) != Some(fault.key()));
-        let all: Vec<_> = self
-            .latched
-            .iter()
-            .chain(others)
-            .map(ToString::to_string)
-            .collect();
-        match (&self.latched, all.is_empty()) {
-            (Some(_), _) => SafetyStatus::FullSpeed {
-                reason: all.join("; "),
-            },
-            (None, false) => SafetyStatus::Warning {
-                message: all.join("; "),
-            },
-            (None, true) => SafetyStatus::Ok,
-        }
-    }
 }
 
 /// The health data the control loop sends every tick.

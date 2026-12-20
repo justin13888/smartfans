@@ -1,5 +1,6 @@
 //! [`Ramp`] — moves a fan group's duty slowly, then leaves it alone.
 
+use std::cmp::Ordering;
 use std::time::{Duration, Instant};
 
 use crate::types::DutyCycle;
@@ -60,6 +61,27 @@ impl Ramp {
     #[must_use]
     pub fn is_moving(&self) -> bool {
         !matches!(self.motion, Motion::Resting(_))
+    }
+
+    /// Which way the duty is going: up if `Greater`, down if `Less`.
+    #[must_use]
+    pub fn direction(&self) -> Ordering {
+        match self.motion {
+            Motion::Rising => Ordering::Greater,
+            Motion::Falling => Ordering::Less,
+            Motion::Resting(_) => Ordering::Equal,
+        }
+    }
+
+    /// How much of the dwell is left.
+    #[must_use]
+    pub fn rest_left(&self, dwell: Duration, now: Instant) -> Duration {
+        match self.motion {
+            Motion::Resting(Some(since)) => {
+                dwell.saturating_sub(now.saturating_duration_since(since))
+            }
+            _ => Duration::ZERO,
+        }
     }
 
     /// Move towards `demand` for `elapsed_secs`.

@@ -45,7 +45,7 @@ impl Outputs {
     }
 
     /// Record one tick.
-    pub(crate) fn record(&mut self, frame: &TelemetryFrame, state: &DaemonState, now: Instant) {
+    pub(crate) fn record(&mut self, state: &DaemonState, now: Instant) {
         let due = self
             .published
             .is_none_or(|last| now.saturating_duration_since(last) >= INTERVAL);
@@ -54,12 +54,13 @@ impl Outputs {
         }
         let remedy = "Check that the disk is not full and the path is writable";
         if self.csv.is_some() || due {
-            let logged = self.log(frame);
+            let logged = self.log(&state.frame());
             let what = "Telemetry is not being logged";
             self.health.check(CSV_PROBLEM, &logged, what, remedy);
         }
         if let Some(path) = self.config.prometheus_textfile.as_ref().filter(|_| due) {
-            let published = prometheus::publish(path, &prometheus::render(state));
+            let page = prometheus::render(state, &self.health.report());
+            let published = prometheus::publish(path, &page);
             let what = "Metrics are not being published";
             self.health.check(METRICS_PROBLEM, &published, what, remedy);
         }

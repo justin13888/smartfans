@@ -1,0 +1,141 @@
+{
+  "characterization_started": {
+    "csv_path": "/tmp/x.csv",
+    "total_secs": 600,
+    "type": "characterization_started"
+  },
+  "config": {
+    "toml": "[sensors]",
+    "type": "config"
+  },
+  "error": {
+    "message": "no such group",
+    "type": "error"
+  },
+  "ok": {
+    "type": "ok"
+  },
+  "state": {
+    "health": {
+      "events": [
+        {
+          "at_ms": 1700000000000,
+          "message": "No reading",
+          "seq": 0,
+          "severity": "warning"
+        }
+      ],
+      "problems": [
+        {
+          "key": "sensor-lost:x",
+          "message": "No reading",
+          "remedy": "Look",
+          "severity": "warning",
+          "since_ms": 1700000000000
+        }
+      ]
+    },
+    "state": {
+      "at_ms": 1700000000250,
+      "characterization": null,
+      "config_in_file": true,
+      "csv_path": null,
+      "groups": [
+        {
+          "ceiling": 1.0,
+          "cools": [
+            {
+              "demand": 0.625,
+              "sensor": "cpu",
+              "urgent": false,
+              "weight": 1.0
+            },
+            {
+              "demand": 0.25,
+              "sensor": "disk",
+              "urgent": false,
+              "weight": 1.0
+            }
+          ],
+          "decided_by": "controller",
+          "duty": 0.5,
+          "floor": 0.25,
+          "follows": "cpu",
+          "goal": 0.625,
+          "has_tach": true,
+          "id": "front",
+          "motion": "rising",
+          "pinned": null,
+          "rest_secs": 0,
+          "rpm": 900,
+          "simulated": false
+        },
+        {
+          "ceiling": 1.0,
+          "cools": [
+            {
+              "demand": 0.4375,
+              "sensor": "cpu",
+              "urgent": false,
+              "weight": 0.5
+            }
+          ],
+          "decided_by": "pin",
+          "duty": 0.25,
+          "floor": 0.25,
+          "follows": null,
+          "goal": 0.25,
+          "has_tach": false,
+          "id": "rear",
+          "motion": "resting",
+          "pinned": {
+            "duty": 0.25,
+            "secs_left": 600,
+            "suspended": false
+          },
+          "rest_secs": 0,
+          "rpm": null,
+          "simulated": false
+        }
+      ],
+      "interval_ms": 1000,
+      "last_reload": {
+        "accepted": true,
+        "timestamp_ms": 1699999000000
+      },
+      "observing": false,
+      "sensors": [
+        {
+          "ceiling": 87.0,
+          "id": "k10temp:Tctl",
+          "limit": 95.0,
+          "misses": 0,
+          "name": "cpu",
+          "read_at_ms": 1700000000250,
+          "steady": 79.0,
+          "target": 70.0,
+          "value": 81.5
+        },
+        {
+          "ceiling": 75.0,
+          "id": "nvme@S\"1\":Composite",
+          "limit": 83.0,
+          "misses": 2,
+          "name": "disk",
+          "read_at_ms": null,
+          "steady": 40.0,
+          "target": 58.0,
+          "value": null
+        }
+      ],
+      "tick": 42
+    },
+    "type": "state"
+  },
+  "welcome": {
+    "protocol": 1,
+    "started_ms": 1700000000000,
+    "type": "welcome",
+    "version": "1.0"
+  }
+}
