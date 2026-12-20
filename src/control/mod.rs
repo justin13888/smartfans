@@ -4,7 +4,7 @@
 //! timing passed in explicitly — so the whole control algorithm can be tested
 //! deterministically and exhaustively.
 //!
-//! The algorithm, per rule: hysteresis-filter the sensor, evaluate the
+//! The algorithm, per rule: average and hysteresis-filter the sensor, evaluate the
 //! response curve, scale the result into the fan group's `[floor, ceiling]`
 //! band, and mix competing rules per group by taking the **maximum** demand.
 //! Then per group: a [`Ramp`] moves the duty there at the slew rate and rests
@@ -15,7 +15,7 @@ mod filter;
 mod ramp;
 
 pub use curve::{PiecewisePoint, ResponseCurve};
-pub use filter::HysteresisFilter;
+pub use filter::{AverageFilter, HysteresisFilter};
 pub use ramp::{Pace, Ramp};
 
 use std::collections::HashMap;
@@ -31,7 +31,9 @@ use crate::types::{Celsius, DutyCycle, FanCommands, GroupId, SensorId, SensorRea
 /// [`Controller::step`], receiving the updated state in return.
 #[derive(Debug, Clone)]
 pub struct ControllerState {
-    /// Hysteresis-filtered ("smoothed") temperature per sensor.
+    /// Running average per sensor.
+    pub averaged: HashMap<SensorId, Celsius>,
+    /// The average after hysteresis: what the curves act on.
     pub smoothed: HashMap<SensorId, Celsius>,
     /// Where each fan group's duty is and where it is going.
     pub ramps: HashMap<GroupId, Ramp>,
@@ -47,6 +49,7 @@ impl ControllerState {
     #[must_use]
     pub fn initial(config: &Config) -> Self {
         Self {
+            averaged: HashMap::new(),
             smoothed: HashMap::new(),
             ramps: config
                 .fan_groups
@@ -96,6 +99,8 @@ struct DemandResult {
     best: HashMap<GroupId, (DutyCycle, SensorId)>,
     /// Group → whether any rule places it in emergency mode.
     emergency: HashMap<GroupId, bool>,
+    /// Updated running average per sensor.
+    averaged: HashMap<SensorId, Celsius>,
     /// Updated smoothed temperature per sensor.
     smoothed: HashMap<SensorId, Celsius>,
 }
@@ -119,10 +124,10 @@ impl Controller {
         state: ControllerState,
         now: Instant,
     ) -> (FanCommands, ControllerState) {
-        let demands = self.evaluate_demands(readings, &state);
         let elapsed = state.last_tick.map_or(0.0, |last| {
             now.saturating_duration_since(last).as_secs_f32()
         });
+        let demands = self.evaluate_demands(readings, &state, elapsed);
 
         let mut commands = FanCommands::new();
         let mut ramps = HashMap::new();
@@ -151,6 +156,7 @@ impl Controller {
         }
 
         let new_state = ControllerState {
+            averaged: demands.averaged,
             smoothed: demands.smoothed,
             ramps,
             emergency: demands.emergency,
@@ -167,7 +173,7 @@ impl Controller {
         readings: &SensorReadings,
         state: &ControllerState,
     ) -> HashMap<GroupId, SensorId> {
-        self.evaluate_demands(readings, state)
+        self.evaluate_demands(readings, state, 0.0)
             .best
             .into_iter()
             .map(|(group, (_, sensor))| (group, sensor))
@@ -176,7 +182,13 @@ impl Controller {
 
     /// Compute, per group, the maximum demanded duty (and its sensor) and the
     /// emergency state, along with the updated smoothed temperatures.
-    fn evaluate_demands(&self, readings: &SensorReadings, state: &ControllerState) -> DemandResult {
+    fn evaluate_demands(
+        &self,
+        readings: &SensorReadings,
+        state: &ControllerState,
+        elapsed: f32,
+    ) -> DemandResult {
+        let mut averaged: HashMap<SensorId, Celsius> = HashMap::new();
         let mut smoothed: HashMap<SensorId, Celsius> = HashMap::new();
         let mut best: HashMap<GroupId, (DutyCycle, SensorId)> = HashMap::new();
         let mut emergency: HashMap<GroupId, bool> = self
@@ -188,18 +200,36 @@ impl Controller {
 
         for rule in &self.config.rules {
             let raw = readings.get(&rule.sensor_id).map(|reading| reading.value);
-            let previous = state.smoothed.get(&rule.sensor_id).copied();
-            let temp = match (raw, previous) {
-                (Some(raw), Some(previous)) => HysteresisFilter {
-                    deadband: rule.hysteresis_c,
+            let average = match (raw, state.averaged.get(&rule.sensor_id)) {
+                (Some(raw), Some(previous)) => {
+                    let filter = AverageFilter {
+                        window: rule.average,
+                    };
+                    filter.apply(raw, *previous, elapsed)
                 }
-                .apply(raw, previous),
                 (Some(raw), None) => raw,
-                (None, Some(previous)) => previous,
+                (None, Some(previous)) => *previous,
                 // A sensor never yet seen contributes nothing this tick.
                 (None, None) => continue,
             };
-            smoothed.insert(rule.sensor_id.clone(), temp);
+            averaged.insert(rule.sensor_id.clone(), average);
+            let steady = state
+                .smoothed
+                .get(&rule.sensor_id)
+                .map_or(average, |previous| {
+                    let filter = HysteresisFilter {
+                        deadband: rule.hysteresis_c,
+                    };
+                    filter.apply(average, *previous)
+                });
+            smoothed.insert(rule.sensor_id.clone(), steady);
+            // Past the ceiling, neither filter may hold the fans back.
+            let hottest = raw.unwrap_or(average);
+            let temp = if hottest.0 >= rule.ceiling_c.0 {
+                hottest
+            } else {
+                steady
+            };
             let fraction = rule.curve.evaluate(temp, rule.target_c, rule.ceiling_c);
 
             let targets = std::iter::once((&rule.primary, 1.0_f32)).chain(
@@ -228,7 +258,7 @@ impl Controller {
                 } else {
                     rule.ceiling_c.0
                 };
-                if temp.0 >= threshold {
+                if hottest.0 >= threshold {
                     emergency.insert(group_id.clone(), true);
                 }
             }
@@ -237,6 +267,7 @@ impl Controller {
         DemandResult {
             best,
             emergency,
+            averaged,
             smoothed,
         }
     }
@@ -433,6 +464,33 @@ primary = "top"
     fn the_shipped_settings_cross_the_whole_range_within_two_minutes() {
         assert!(seconds_to_reach(89.99, 60, 255) <= 120);
         assert!(seconds_to_reach(40.0, 255, 60) <= 120);
+    }
+
+    #[test]
+    fn a_short_spike_is_ignored_but_not_past_the_ceiling() {
+        let controller = Controller::new(config());
+        let front = GroupId::from("front");
+        let highest_duty = |spike: f32| {
+            let mut state = ControllerState::initial(&controller.config);
+            let start = Instant::now();
+            let mut highest = 0;
+            for second in 0..60 {
+                let cpu = if (20..25).contains(&second) {
+                    spike
+                } else {
+                    55.0
+                };
+                let now = start + Duration::from_secs(second);
+                let (commands, next) =
+                    controller.step(&readings(&[("k10temp:Tctl", cpu)]), state, now);
+                highest = highest.max(commands[&front].0);
+                state = next;
+            }
+            highest
+        };
+        assert_eq!(highest_duty(80.0), 60);
+        // The ceiling is 90, and the fans get there at the emergency rate.
+        assert_eq!(highest_duty(90.0), 240);
     }
 
     #[test]

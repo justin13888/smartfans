@@ -22,7 +22,9 @@ ipc_socket_path = "/run/smartfans/sock"
 # A row for every sensor and fan on every tick, kept to about 128 MiB.
 # csv_path = "/var/log/smartfans/telemetry.csv"
 
-# Short aliases for the stable "{chip}:{label}" sensor IDs.
+# Short aliases for the stable "{chip}:{label}" sensor IDs. Readings are averaged
+# over 30 seconds, so that short spikes do not move the fans; ceilings and hard
+# limits are not. To change that: cpu = { id = "k10temp:Tctl", average_secs = 60 }
 [sensors]
 cpu_tctl = "k10temp:Tctl"
 gpu_junction = "amdgpu:junction"

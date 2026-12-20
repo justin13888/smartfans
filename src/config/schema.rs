@@ -40,7 +40,7 @@ pub(crate) struct RawConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
     untagged,
-    expecting = "expected a sensor ID or a table with `id` and optional `poll_secs` and `stuck_after_secs`"
+    expecting = "expected a sensor ID or a table with `id` and optional `poll_secs`, `average_secs` and `stuck_after_secs`"
 )]
 pub(crate) enum RawSensor {
     /// `cpu = "k10temp:Tctl"`
@@ -58,6 +58,9 @@ pub(crate) struct RawSensorDetail {
     /// Seconds between hardware reads.
     #[serde(default)]
     pub poll_secs: Option<u32>,
+    /// Seconds to average over, so that short spikes do not move the fans.
+    #[serde(default)]
+    pub average_secs: Option<u32>,
     /// Seconds without any change before the sensor counts as failed.
     #[serde(default)]
     pub stuck_after_secs: Option<u32>,
@@ -70,6 +73,7 @@ impl RawSensor {
             Self::Id(id) => RawSensorDetail {
                 id: id.clone(),
                 poll_secs: None,
+                average_secs: None,
                 stuck_after_secs: None,
             },
             Self::Detailed(detail) => detail.clone(),

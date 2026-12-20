@@ -31,6 +31,12 @@ const RULE_TEMP_C: std::ops::RangeInclusive<f32> = 0.0..=150.0;
 /// A wider deadband than this would hide a real rise.
 const HYSTERESIS_C: std::ops::RangeInclusive<f32> = 0.0..=15.0;
 
+/// Seconds a sensor is averaged over unless its entry says otherwise. A CPU
+/// jumps 20 °C for a few seconds many times an hour, and no fan needs to follow.
+const DEFAULT_AVERAGE_SECS: u32 = 30;
+/// A longer average would leave everything below the ceiling to chance.
+const MAX_AVERAGE_SECS: u32 = 600;
+
 /// Validate a raw config, producing a fully-resolved [`Config`].
 ///
 /// # Errors
@@ -70,6 +76,15 @@ fn validate_sensors(raw: &RawConfig) -> Result<IndexMap<String, SensorSpec>, Con
             if detail.stuck_after_secs == Some(0) {
                 return Err(ConfigError::InvalidStuckAfter {
                     alias: alias.clone(),
+                });
+            }
+            if let Some(secs) = detail.average_secs
+                && secs > MAX_AVERAGE_SECS
+            {
+                return Err(ConfigError::OutOfRange {
+                    field: format!("average_secs of sensor '{alias}'"),
+                    value: secs.into(),
+                    allowed: "at most 600",
                 });
             }
             let spec = SensorSpec {
@@ -318,12 +333,18 @@ fn validate_rules(
 
         validate_curve(&rule.curve, &rule.sensor)?;
 
+        let average = raw.sensors[&rule.sensor]
+            .detail()
+            .average_secs
+            .unwrap_or(DEFAULT_AVERAGE_SECS);
+
         rules.push(RuleConfig {
             sensor_alias: rule.sensor.clone(),
             sensor_id: sensor.id.clone(),
             target_c: Celsius(rule.target_c),
             ceiling_c: Celsius(rule.ceiling_c),
             curve: rule.curve.clone(),
+            average: Duration::from_secs(average.into()),
             hysteresis_c: rule.hysteresis_c,
             hard_limit_c: rule.hard_limit_c.map(Celsius),
             primary: GroupId::from(rule.primary.clone()),

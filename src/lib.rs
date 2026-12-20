@@ -44,7 +44,8 @@ pub use config::{
     TachChannel,
 };
 pub use control::{
-    Controller, ControllerState, HysteresisFilter, Pace, PiecewisePoint, Ramp, ResponseCurve,
+    AverageFilter, Controller, ControllerState, HysteresisFilter, Pace, PiecewisePoint, Ramp,
+    ResponseCurve,
 };
 pub use ipc::{
     CharacterizationSnapshot, CharacterizationStatusReport, DaemonState, IpcClient, IpcError,

@@ -21,7 +21,7 @@ hardware_wait_secs = 1
 max_sensor_misses = 3
 
 [sensors]
-cpu = "k10temp:Tctl"
+cpu = { id = "k10temp:Tctl", average_secs = 0 }
 
 [[fan_group]]
 id = "case"

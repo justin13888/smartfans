@@ -286,6 +286,9 @@ pub struct RuleConfig {
     pub ceiling_c: Celsius,
     /// Response curve between target and ceiling.
     pub curve: ResponseCurve,
+    /// How long to average the sensor over. Its ceiling and hard limit go by
+    /// the reading itself.
+    pub average: Duration,
     /// Hysteresis deadband, degrees Celsius.
     pub hysteresis_c: f32,
     /// Optional hard panic threshold (always above `ceiling_c`).
