@@ -8,6 +8,9 @@
   "get_state": {
     "type": "get_state"
   },
+  "get_tuning": {
+    "type": "get_tuning"
+  },
   "hello": {
     "client": "smartfansctl 1.0",
     "protocol": 1,

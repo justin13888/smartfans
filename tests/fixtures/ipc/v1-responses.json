@@ -132,6 +132,70 @@
     },
     "type": "state"
   },
+  "tuning": {
+    "tuning": {
+      "groups": [
+        {
+          "advice": {
+            "change": "Raise target_c of cpu to 75",
+            "finding": "could_be_quieter",
+            "reason": "cpu stays cool"
+          },
+          "day": {
+            "at_ceiling": 0.0,
+            "at_floor": 0.5,
+            "changes": 59.0,
+            "duty": 0.25,
+            "follows": [
+              [
+                "cpu",
+                0.5
+              ]
+            ],
+            "minutes": 60.0,
+            "movements": 16.0,
+            "reversals": 6.0
+          },
+          "hour": {
+            "at_ceiling": 0.0,
+            "at_floor": 0.5,
+            "changes": 59.0,
+            "duty": 0.25,
+            "follows": [
+              [
+                "cpu",
+                0.5
+              ]
+            ],
+            "minutes": 60.0,
+            "movements": 16.0,
+            "reversals": 6.0
+          },
+          "id": "front"
+        }
+      ],
+      "sensors": [
+        {
+          "day": {
+            "average": 55.0,
+            "highest": 82.0,
+            "minutes": 60.0,
+            "past_ceiling": 0.0,
+            "past_target": 0.25
+          },
+          "hour": {
+            "average": 55.0,
+            "highest": 82.0,
+            "minutes": 60.0,
+            "past_ceiling": 0.0,
+            "past_target": 0.25
+          },
+          "name": "cpu"
+        }
+      ]
+    },
+    "type": "tuning"
+  },
   "welcome": {
     "protocol": 1,
     "started_ms": 1700000000000,

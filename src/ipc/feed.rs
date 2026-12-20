@@ -6,6 +6,7 @@ use tokio::sync::watch;
 
 use crate::health::Health;
 use crate::telemetry::{History, RingBuffer};
+use crate::tuning::TuningReport;
 use crate::types::unix_millis_now;
 
 use super::DaemonState;
@@ -25,6 +26,8 @@ struct Inner {
     state: watch::Sender<Arc<DaemonState>>,
     /// The ticks before it.
     history: Mutex<RingBuffer>,
+    /// How well the settings do, and the last day.
+    tuning: watch::Sender<(Arc<TuningReport>, Arc<History>)>,
     /// Text of the configuration in use.
     config: Mutex<Arc<str>>,
     /// What is wrong.
@@ -39,6 +42,7 @@ impl Feed {
     pub fn new(health: Health, config: &str) -> Self {
         Self(Arc::new(Inner {
             state: watch::Sender::default(),
+            tuning: watch::Sender::default(),
             history: Mutex::new(RingBuffer::default()),
             config: Mutex::new(config.into()),
             health,
@@ -69,6 +73,18 @@ impl Feed {
     #[must_use]
     pub fn subscribe(&self) -> watch::Receiver<Arc<DaemonState>> {
         self.0.state.subscribe()
+    }
+
+    /// Publish how well the settings do, and the last day.
+    pub fn publish_tuning(&self, report: TuningReport, day: History) {
+        let published = (Arc::new(report), Arc::new(day));
+        self.0.tuning.send_replace(published);
+    }
+
+    /// Follow how well the settings do.
+    #[must_use]
+    pub fn tuning(&self) -> watch::Receiver<(Arc<TuningReport>, Arc<History>)> {
+        self.0.tuning.subscribe()
     }
 
     /// The last `secs` seconds.

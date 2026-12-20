@@ -8,6 +8,7 @@ use tokio::net::UnixStream;
 use super::transport::{Transport, UnixTransport};
 use super::{DaemonState, IpcError, PROTOCOL, Request, Response, SILENCE, Update, Welcome};
 use crate::health::HealthReport;
+use crate::tuning::TuningReport;
 use crate::types::GroupId;
 
 /// How long to wait for an answer. Some drivers take seconds for a reload.
@@ -93,6 +94,18 @@ impl<T: Transport> IpcClient<T> {
     pub async fn get_state(&mut self) -> Result<(DaemonState, HealthReport), IpcError> {
         match self.request(Request::GetState).await? {
             Response::State { state, health } => Ok((*state, health)),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Ask how well the settings do.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] if the connection breaks.
+    pub async fn get_tuning(&mut self) -> Result<TuningReport, IpcError> {
+        match self.request(Request::GetTuning).await? {
+            Response::Tuning { tuning } => Ok(tuning),
             other => Err(unexpected(other)),
         }
     }

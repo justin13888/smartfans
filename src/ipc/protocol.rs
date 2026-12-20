@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::health::HealthReport;
 use crate::telemetry::History;
+use crate::tuning::TuningReport;
 use crate::types::GroupId;
 
 use super::DaemonState;
@@ -36,6 +37,8 @@ pub enum Request {
         /// How much history to start with, in seconds. An hour is kept.
         history_secs: u32,
     },
+    /// Ask how well the settings do.
+    GetTuning,
     /// Ask for the active configuration as TOML text.
     GetConfig,
     /// Replace the active configuration with the provided TOML, without changing
@@ -90,6 +93,11 @@ pub enum Response {
         /// What is wrong right now, even if the control loop is stuck.
         health: HealthReport,
     },
+    /// Answer to [`Request::GetTuning`].
+    Tuning {
+        /// How well the settings do.
+        tuning: TuningReport,
+    },
     /// Answer to [`Request::GetConfig`].
     Config {
         /// The configuration as TOML text.
@@ -135,6 +143,10 @@ pub enum Update {
         health: HealthReport,
         /// What came before, up to and including this tick.
         history: History,
+        /// The last 24 hours, with an average for each minute.
+        day: Box<History>,
+        /// How well the settings do.
+        tuning: Box<TuningReport>,
     },
     /// A tick ran. A client that reads too slowly misses some, which shows as a
     /// gap in [`DaemonState::tick`].
@@ -147,6 +159,11 @@ pub enum Update {
     Health {
         /// The new report.
         health: HealthReport,
+    },
+    /// Another minute has been measured.
+    Tuning {
+        /// How well the settings do.
+        tuning: TuningReport,
     },
     /// Nothing to report, sent every [`KEEP_ALIVE`](super::KEEP_ALIVE) so that
     /// silence means trouble.

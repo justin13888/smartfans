@@ -15,6 +15,9 @@ use smartfans::health::{Health, HealthReport, Severity};
 use smartfans::ipc::{CharacterizationSnapshot, PROTOCOL, Request, Response, Update, Welcome};
 use smartfans::telemetry::History;
 use smartfans::testkit::sample_state;
+use smartfans::tuning::{
+    Advice, Finding, GroupSignals, GroupTuning, SensorSignals, SensorTuning, TuningReport,
+};
 use smartfans::types::GroupId;
 
 /// A report with one problem, at fixed times.
@@ -25,6 +28,44 @@ fn health() -> HealthReport {
     report.problems[0].since_ms = 1_700_000_000_000;
     report.events[0].at_ms = 1_700_000_000_000;
     report
+}
+
+/// One group and one sensor.
+fn tuning() -> TuningReport {
+    let group = GroupSignals {
+        minutes: 60.0,
+        changes: 59.0,
+        movements: 16.0,
+        reversals: 6.0,
+        duty: 0.25,
+        at_floor: 0.5,
+        at_ceiling: 0.0,
+        follows: vec![("cpu".to_owned(), 0.5)],
+    };
+    let sensor = SensorSignals {
+        minutes: 60.0,
+        average: 55.0,
+        highest: 82.0,
+        past_target: 0.25,
+        past_ceiling: 0.0,
+    };
+    TuningReport {
+        groups: vec![GroupTuning {
+            id: GroupId::from("front"),
+            advice: Advice {
+                finding: Finding::CouldBeQuieter,
+                reason: "cpu stays cool".to_owned(),
+                change: Some("Raise target_c of cpu to 75".to_owned()),
+            },
+            hour: group.clone(),
+            day: group,
+        }],
+        sensors: vec![SensorTuning {
+            name: "cpu".to_owned(),
+            hour: sensor.clone(),
+            day: sensor,
+        }],
+    }
 }
 
 fn requests() -> Vec<(&'static str, Request)> {
@@ -44,6 +85,7 @@ fn requests() -> Vec<(&'static str, Request)> {
                 history_secs: 3_600,
             },
         ),
+        ("get_tuning", Request::GetTuning),
         ("get_config", Request::GetConfig),
         (
             "set_config",
@@ -90,6 +132,7 @@ fn responses() -> Vec<(&'static str, Response)> {
                 health: health(),
             },
         ),
+        ("tuning", Response::Tuning { tuning: tuning() }),
         (
             "config",
             Response::Config {
@@ -131,7 +174,9 @@ fn updates() -> Vec<(&'static str, Update)> {
             Update::Snapshot {
                 state: Box::new(sample_state()),
                 health: health(),
-                history,
+                history: history.clone(),
+                day: Box::new(history),
+                tuning: Box::new(tuning()),
             },
         ),
         (
@@ -141,6 +186,7 @@ fn updates() -> Vec<(&'static str, Update)> {
             },
         ),
         ("health", Update::Health { health: health() }),
+        ("tuning", Update::Tuning { tuning: tuning() }),
         ("alive", Update::Alive),
     ]
 }

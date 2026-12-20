@@ -36,6 +36,7 @@ pub mod sensor;
 pub mod telemetry;
 pub mod testkit;
 pub mod tui;
+pub mod tuning;
 pub mod types;
 
 pub use actuator::{

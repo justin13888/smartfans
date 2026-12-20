@@ -39,6 +39,8 @@ use crate::ipc::{Command, Feed, IpcServer};
 use crate::safety;
 use crate::sensor::SensorSource;
 
+use crate::tuning::Tuner;
+
 use commands::ConfigSource;
 
 /// Errors that abort daemon startup or end the supervisor.
@@ -157,6 +159,8 @@ pub async fn run(
         watchdog,
         safety_verdict,
     )?;
+
+    ctx.tuner = Tuner::open(paths.state.join("tuning.jsonl"), &health);
 
     let source = ConfigSource {
         path: paths.config,

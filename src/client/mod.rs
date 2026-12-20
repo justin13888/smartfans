@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use crate::health::HealthReport;
 use crate::ipc::{DaemonState, IpcClient, IpcError, Transport, Update, Welcome};
 use crate::telemetry::History;
+use crate::tuning::TuningReport;
 use crate::types::unix_millis_now;
 
 pub use verdict::{Level, Verdict, judge};
@@ -92,6 +93,10 @@ pub struct View {
     pub health: HealthReport,
     /// The last hour.
     pub history: History,
+    /// The last 24 hours, with an average for each minute.
+    pub day: History,
+    /// How well the settings do.
+    pub tuning: TuningReport,
     /// When the last tick arrived.
     heard: Option<Instant>,
 }
@@ -112,9 +117,13 @@ impl View {
                         state,
                         health,
                         history,
+                        day,
+                        tuning,
                     } => {
                         self.health = health;
                         self.history = history;
+                        self.day = *day;
+                        self.tuning = *tuning;
                         self.tick(*state, now);
                     }
                     Update::Tick { state } => {
@@ -122,6 +131,7 @@ impl View {
                         self.tick(*state, now);
                     }
                     Update::Health { health } => self.health = health,
+                    Update::Tuning { tuning } => self.tuning = tuning,
                     Update::Alive | Update::Unknown => {}
                 }
             }

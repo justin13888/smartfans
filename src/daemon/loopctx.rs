@@ -14,6 +14,7 @@ use crate::health::{Health, Severity};
 use crate::ipc::{Feed, ReloadOutcome};
 use crate::safety::{Verdict, WatchdogHandle};
 use crate::sensor::{SensorSource, SensorSpec};
+use crate::tuning::Tuner;
 use crate::types::{GroupId, PwmChannel, Rpm, SensorId};
 
 use super::DaemonError;
@@ -50,6 +51,8 @@ pub struct LoopCtx {
     pub(crate) last_reload: Option<ReloadOutcome>,
     /// Whether the configuration is the file's, rather than from a client.
     pub(crate) config_in_file: bool,
+    /// Measures how well the settings do.
+    pub(crate) tuner: Tuner,
     /// Ticks so far.
     pub(crate) tick: u64,
     /// Where clients learn what happens.
@@ -120,6 +123,7 @@ impl LoopCtx {
             last_reload: None,
             config,
             config_in_file: true,
+            tuner: Tuner::default(),
             tick: 0,
             health,
             feed,

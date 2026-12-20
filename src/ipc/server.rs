@@ -14,6 +14,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::health::{HealthReport, Severity};
 
+use crate::telemetry::History;
+use crate::tuning::TuningReport;
+
 use super::transport::{Transport, UnixTransport};
 use super::{
     CharacterizationStartParams, Command, DaemonState, Feed, IpcError, KEEP_ALIVE, PROTOCOL,
@@ -164,6 +167,10 @@ async fn answer(request: Request, feed: &Feed, commands: &mpsc::Sender<Command>)
                 health: HealthReport::clone(&feed.health().report()),
             };
         }
+        Request::GetTuning => {
+            let tuning = TuningReport::clone(&feed.tuning().borrow().0);
+            return Response::Tuning { tuning };
+        }
         Request::GetConfig => {
             let toml = feed.config().to_string();
             return Response::Config { toml };
@@ -301,10 +308,14 @@ async fn stream<T: Transport>(
     history_secs: u32,
 ) -> Result<(), IpcError> {
     let (mut states, mut reports) = (feed.subscribe(), feed.health().subscribe());
+    let mut tunings = feed.tuning();
+    let (tuning, day) = tunings.borrow_and_update().clone();
     let mut update = Update::Snapshot {
         state: Box::new(DaemonState::clone(&states.borrow_and_update())),
         health: HealthReport::clone(&reports.borrow_and_update()),
         history: feed.history(history_secs),
+        day: Box::new(History::clone(&day)),
+        tuning: Box::new(TuningReport::clone(&tuning)),
     };
     loop {
         send(&mut transport, &update).await?;
@@ -314,6 +325,9 @@ async fn stream<T: Transport>(
             },
             Ok(()) = reports.changed() => Update::Health {
                 health: HealthReport::clone(&reports.borrow_and_update()),
+            },
+            Ok(()) = tunings.changed() => Update::Tuning {
+                tuning: TuningReport::clone(&tunings.borrow_and_update().0),
             },
             () = tokio::time::sleep(KEEP_ALIVE) => Update::Alive,
             // It has nothing more to say, so it left or is confused.

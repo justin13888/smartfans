@@ -83,6 +83,9 @@ pub fn control_tick(ctx: &mut LoopCtx, now: Instant) -> Result<(), ControlLoopEr
     ctx.tick += 1;
     let state = describe(ctx, &readings, &commands, &tachs, &swept, now);
     ctx.outputs.record(&state, now);
+    if let Some(report) = ctx.tuner.observe(&state) {
+        ctx.feed.publish_tuning(report, ctx.tuner.day());
+    }
     ctx.feed.publish(state);
     Ok(())
 }

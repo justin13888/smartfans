@@ -6,6 +6,7 @@
 mod inventory;
 mod notify;
 mod status;
+mod tuning;
 mod watch;
 
 use std::io::ErrorKind;
@@ -40,6 +41,8 @@ enum CliCommand {
     /// Exits with 0 if everything works, 3 if there is a problem, 4 if the fans
     /// may not follow the heat, and 1 if the daemon cannot be reached.
     Status,
+    /// Show how well the settings suit this machine, and what to change.
+    Tuning,
     /// Print everything that happens, until interrupted.
     ///
     /// With --json, prints every message the daemon sends.
@@ -174,6 +177,15 @@ async fn run() -> Result<ExitCode, String> {
                 print!("{}", status::render(&state, &health, &verdict));
             }
             return Ok(status::exit_code(&verdict));
+        }
+        CliCommand::Tuning => {
+            let report = client.get_tuning().await.map_err(map_err)?;
+            if cli.json {
+                let json = serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?;
+                println!("{json}");
+            } else {
+                print!("{}", tuning::render(&report));
+            }
         }
         CliCommand::Config {
             action: ConfigAction::Get,
