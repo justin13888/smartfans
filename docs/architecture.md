@@ -18,6 +18,12 @@ function, so it is tested without hardware.
 **The safety monitor** runs on its own thread. It judges the control loop from
 the outside and can force full speed without its help. See [safety](safety.md).
 
+**The health registry** is the one list of what is wrong. Every part reports to
+it, and the journal, the metrics and the clients all read from it.
+
+**The tuner** watches each tick and keeps the [signals](tuning.md). It has no way
+to change a duty.
+
 **The actuator** is the only code that writes a PWM file. Observe mode swaps it
 for one that has no way to write.
 
@@ -33,7 +39,8 @@ for one that has no way to write.
    emergency slew applies.
 
 The steps after the curve are what make the fans quiet. People notice a fan
-changing speed far more than a fan running.
+changing speed far more than a fan running. [Tuning](tuning.md) covers how the
+daemon checks that the settings suit the machine.
 
 ## Naming hardware
 
@@ -70,14 +77,3 @@ cover most trouble:
 | `smartfans_safety_level == 2` | Fans are at full speed until a restart |
 | `smartfans_safety_level == 1` | A fan has stalled or ignores its duty |
 | `smartfans_config_last_reload_successful == 0` | The last change was rejected |
-
-## Nuvoton boards
-
-Many desktop and server boards have a Nuvoton chip, which needs the `nct6775`
-driver. If it loads but finds nothing, the firmware may
-have reserved the chip. Some boards work through the firmware's own interface
-without help; try `acpi_enforce_resources=lax` on the kernel command line only
-when yours does not.
-
-If a fan ignores its duty, its header is probably in the wrong mode. Set
-`pwm_mode` to `"dc"` for 3-pin fans or `"pwm"` for 4-pin ones.

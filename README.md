@@ -45,14 +45,16 @@ Nothing runs until you enable it.
 
 ## Set up
 
-Find the names of your sensors and fans:
+Most boards need a driver before Linux can control their fans. [Supported
+hardware](docs/hardware.md) says which, with setup guides. Then find the names of
+your sensors and fans:
 
 ```sh
 smartfansctl sensors
 ```
 
-Copy the [example configuration](dist/config.example.toml), put those names in
-it, and check it against the machine:
+Copy the [example configuration](dist/config.example.toml) and say which fans
+cool which parts. The rest has defaults. Then check it against the machine:
 
 ```sh
 sudo install -Dm644 /usr/share/smartfans/config.example.toml /etc/smartfans/config.toml
@@ -93,18 +95,15 @@ smartfansctl watch                                # every event as it happens
 smartfansctl override front_intake 60             # hold 60% for an hour
 smartfansctl override front_intake --cancel
 smartfansctl reload                               # after editing the configuration
+smartfansctl tuning                               # whether the settings suit the machine
+smartfansctl calibrate                            # measure which fans cool what
 ```
-
-## Drive temperatures
-
-smartfans reads what the kernel puts in hwmon. Fedora includes drives there;
-load `drivetemp` for SATA ones. AlmaLinux 10 builds its kernel without drive
-temperatures, so there the drives
-[cannot steer the fans yet](https://github.com/justin13888/smartfans/issues/4).
 
 ## More
 
-- [How it works](docs/architecture.md), including metrics and Nuvoton boards
+- [How it works](docs/architecture.md), including metrics
+- [Tuning](docs/tuning.md): is it tuned, and what is automatic
+- [Supported hardware](docs/hardware.md) and setup guides
 - [What happens when something fails](docs/safety.md)
 - [How clients and the daemon talk](docs/protocol.md)
 

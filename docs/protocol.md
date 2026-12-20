@@ -11,7 +11,7 @@ Every message is JSON, preceded by its length as a 4-byte big-endian integer.
 
 ```
 client → hello      { protocol: 1, client: "smartfans-tui 0.1.0" }
-daemon → welcome    { protocol: 1, version: "0.1.0", started_ms }
+daemon → welcome    { protocol: 1, version: "0.1.0", started_ms, config_path }
 
 client → subscribe  { history_secs: 3600 }
 daemon → snapshot   { state, health, history }
@@ -22,9 +22,9 @@ daemon → alive                       after 2 s with nothing else to say
 ```
 
 Instead of subscribing, a client can send requests: `get_state`, `get_config`,
-`set_config`, `reload`, `override`, `get_tuning`,
-`calibrate` and `cancel_calibration`. Each gets one answer. Once a connection subscribes it
-only carries updates, so a program that needs both opens two.
+`set_config`, `reload`, `override`, `get_tuning`, `calibrate` and
+`cancel_calibration`. Each gets one answer. Once a connection subscribes it only
+carries updates, so a program that needs both opens two.
 
 ## What each part is for
 

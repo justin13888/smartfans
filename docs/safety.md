@@ -41,6 +41,9 @@ Every problem is reported in four places, each with its reason and what to do:
 metrics. It stays there until it is over. Starts, stops, problems and their ends
 are also kept in `/var/lib/smartfans/events.jsonl`.
 
+Nobody sees those four without looking. On a desktop, turn on notifications with
+`systemctl --user enable --now smartfans-notify`. They are off until you do.
+
 ## What it cannot protect against
 
 - **A kernel hang or power fault.** Nothing in user space runs.
