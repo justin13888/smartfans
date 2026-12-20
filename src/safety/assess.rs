@@ -202,7 +202,7 @@ impl Assessor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::safety::Severity;
+    use crate::health::Severity;
     use crate::types::{Celsius, SensorId};
 
     /// An assessor with a 95 °C limit on `cpu`.

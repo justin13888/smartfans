@@ -128,6 +128,19 @@ impl Rig {
         }
     }
 
+    /// Wait until `smartfansctl status` mentions something.
+    fn wait_for_status(&self, text: &str) {
+        let deadline = Instant::now() + PATIENCE;
+        while !self.status().contains(text) {
+            assert!(
+                Instant::now() < deadline,
+                "no {text:?} in: {}",
+                self.status()
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// What `smartfansctl status` prints.
     fn status(&self) -> String {
         status(self.dir.path())
@@ -182,8 +195,9 @@ impl Rig {
 
 impl Drop for Rig {
     fn drop(&mut self) {
-        let _ = self.daemon.kill();
-        let _ = self.daemon.wait();
+        // It may have exited already, which is what some tests are about.
+        drop(self.daemon.kill());
+        drop(self.daemon.wait());
     }
 }
 
@@ -216,6 +230,8 @@ fn smartfansd(dir: &Path) -> Command {
         .arg(dir.join("hwmon"))
         .arg("--run-dir")
         .arg(dir.join("run"))
+        .arg("--state-dir")
+        .arg(dir.join("state"))
         .stdin(Stdio::null());
     command
 }
@@ -397,6 +413,50 @@ fn a_fan_the_firmware_will_not_give_up_ends_at_full_speed() {
 }
 
 #[test]
+fn problems_are_reported_with_their_reason_until_they_are_over() {
+    // A log that cannot be written is said to be so.
+    let telemetry = "[telemetry]\ncsv_path = \"/dev/full\"\n[daemon]";
+    let rig = Rig::start_with(&CONFIG.replace("[daemon]", telemetry), |_| ());
+    rig.wait_for_status("Telemetry is not being logged");
+
+    // A reload that is refused says why, and is forgiven once one succeeds.
+    assert!(!rig.reload("nonsense").success());
+    let status = rig.status();
+    assert!(
+        status.contains("The configuration file was rejected") && status.contains("nonsense"),
+        "{status}",
+    );
+    assert!(rig.reload(CONFIG).success());
+    let status = rig.status();
+    assert!(!status.contains("Problems"), "{status}");
+
+    // So is a file that has gone, which would only matter at the next start.
+    fs::remove_file(rig.dir.path().join("config.toml")).expect("remove");
+    rig.wait_for_status("is unreadable");
+
+    // All of it can be read back later.
+    let events = fs::read_to_string(rig.dir.path().join("state/events.jsonl")).expect("events");
+    for expected in [
+        "Starting smartfansd",
+        "not being logged",
+        "nonsense",
+        "Over: ",
+    ] {
+        assert!(events.contains(expected), "{expected}: {events}");
+    }
+}
+
+#[test]
+fn an_unclean_stop_is_on_record() {
+    let mut rig = Rig::start();
+    rig.kill();
+    rig.restart();
+    rig.wait_for_status("Safety: OK");
+    let events = fs::read_to_string(rig.dir.path().join("state/events.jsonl")).expect("events");
+    assert!(events.contains("did not stop cleanly"), "{events}");
+}
+
+#[test]
 fn a_tachometer_that_disappears_is_reported() {
     let config = CONFIG.replace(
         "floor = 60",
@@ -406,11 +466,7 @@ fn a_tachometer_that_disappears_is_reported() {
     rig.wait_for_control();
     assert!(!rig.status().contains("tachometer"));
     fs::remove_file(rig.board.dir().join("fan1_input")).expect("unplug");
-    let deadline = Instant::now() + PATIENCE;
-    while !rig.status().contains("the tachometer of fan group case") {
-        assert!(Instant::now() < deadline, "{}", rig.status());
-        thread::sleep(Duration::from_millis(50));
-    }
+    rig.wait_for_status("the tachometer of fan group case");
 }
 
 #[test]

@@ -38,8 +38,9 @@ struct Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // It may have exited already.
+        drop(self.child.kill());
+        drop(self.child.wait());
     }
 }
 

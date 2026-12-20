@@ -44,6 +44,10 @@ pub enum ActuatorError {
         enable: u8,
     },
 
+    /// Another hardware access has not come back.
+    #[error("the fan driver is not responding")]
+    Unresponsive,
+
     /// A header does not support the requested output type.
     #[error("channel {channel} cannot be switched to {mode:?} mode")]
     ModeRefused {
@@ -140,13 +144,23 @@ pub trait Actuator: Send + Sync {
         duty: DutyCycle,
     ) -> Result<Option<Interference>, ActuatorError>;
 
-    /// Drive every owned channel at full speed, best effort, without waiting on
-    /// anything that could hang for long. Safe to call from a panic hook.
-    fn full_speed(&self);
+    /// Drive every owned channel at full speed, attempting all of them, without
+    /// waiting on anything that could hang for long. Safe to call from a panic
+    /// hook.
+    ///
+    /// # Errors
+    ///
+    /// Returns the last failure. That fan may be too slow, and nothing else
+    /// will speed it up.
+    fn full_speed(&self) -> Result<(), ActuatorError>;
 
     /// Like [`full_speed`](Actuator::full_speed), and from now on
     /// [`set_duty`](Actuator::set_duty) does the same whatever it is asked.
-    fn latch_full_speed(&self);
+    ///
+    /// # Errors
+    ///
+    /// As for [`full_speed`](Actuator::full_speed). The latch holds regardless.
+    fn latch_full_speed(&self) -> Result<(), ActuatorError>;
 
     /// Hand a channel back to the firmware. Does nothing if it is not owned.
     ///
@@ -165,7 +179,7 @@ pub trait Actuator: Send + Sync {
         let mut outcome = Ok(());
         for channel in self.owned_channels() {
             if let Err(error) = self.release(&channel) {
-                tracing::error!(%channel, %error, "could not hand a channel back to the firmware");
+                tracing::error!("could not hand {channel} back to the firmware: {error}");
                 outcome = Err(error);
             }
         }

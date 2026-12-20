@@ -46,9 +46,13 @@ impl Actuator for ObservingActuator {
         Ok(None)
     }
 
-    fn full_speed(&self) {}
+    fn full_speed(&self) -> Result<(), ActuatorError> {
+        Ok(())
+    }
 
-    fn latch_full_speed(&self) {}
+    fn latch_full_speed(&self) -> Result<(), ActuatorError> {
+        Ok(())
+    }
 
     fn release(&self, channel: &PwmChannel) -> Result<(), ActuatorError> {
         self.lock().remove(channel);

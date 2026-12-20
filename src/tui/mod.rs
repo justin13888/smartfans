@@ -251,8 +251,9 @@ struct TerminalGuard;
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        // A terminal that cannot be restored cannot show an error either.
+        drop(disable_raw_mode());
+        drop(execute!(io::stdout(), LeaveAlternateScreen));
     }
 }
 

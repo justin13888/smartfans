@@ -6,9 +6,10 @@
 //! telemetry recorded, and the shared [`DaemonState`] snapshot updated.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::Config;
+use crate::health::{HealthReport, Severity};
 use crate::ipc::{DaemonState, SensorSnapshot};
 use crate::safety::Heartbeat;
 use crate::telemetry::TelemetryFrame;
@@ -17,7 +18,7 @@ use crate::types::{
 };
 
 use super::ControlLoopError;
-use super::characterize::JobTickOutcome;
+use super::characterize::{JobTickOutcome, Termination};
 use super::loopctx::{ActiveOverride, LoopCtx};
 
 /// Number of recent telemetry frames included in a [`DaemonState`] snapshot.
@@ -27,6 +28,9 @@ use super::loopctx::{ActiveOverride, LoopCtx};
 /// transitions but short enough to stay live (changes within a minute of a
 /// config tweak still show up).
 const HISTORY_FRAMES: usize = 300;
+
+/// How long a channel must behave before its trouble counts as over.
+const CALM: Duration = Duration::from_secs(60);
 
 /// Advance the control loop by one tick.
 ///
@@ -70,7 +74,7 @@ pub async fn control_tick(ctx: &mut LoopCtx, now: Instant) -> Result<(), Control
     let heartbeat = build_heartbeat(ctx, &readings, &commands, now);
     ctx.watchdog.ping(heartbeat)?;
 
-    write_duties(ctx, &commands)?;
+    write_duties(ctx, &commands, now)?;
 
     let tachs = read_tachs(ctx);
     ctx.last_tachs.clone_from(&tachs);
@@ -123,10 +127,22 @@ fn finish_characterization(
         &ctx.ctrl_state.smoothed,
         tachs,
     ) {
-        tracing::warn!(error = %err, "characterization CSV write failed");
+        ctx.health.raise(
+            "characterization-csv",
+            Severity::Warning,
+            format!("The characterization is not being recorded: {err}"),
+            "Check that the disk is not full",
+        );
     }
     if let Some(termination) = outcome.terminal {
-        tracing::info!(reason = termination.reason(), "characterization job ended",);
+        let severity = match termination {
+            Termination::SensorPanic { .. } => Severity::Warning,
+            Termination::Done | Termination::Cancelled => Severity::Notice,
+        };
+        let reason = termination.reason();
+        ctx.health
+            .note(severity, format!("Characterization ended: {reason}"));
+        ctx.health.clear("characterization-csv");
         ctx.characterization = None;
     }
 }
@@ -180,7 +196,11 @@ fn apply_overrides(
 
 /// Write every group's duty to every one of its channels, noting which writes
 /// failed or had been undone. The safety monitor decides when that is too many.
-fn write_duties(ctx: &mut LoopCtx, commands: &FanCommands) -> Result<(), ControlLoopError> {
+fn write_duties(
+    ctx: &mut LoopCtx,
+    commands: &FanCommands,
+    now: Instant,
+) -> Result<(), ControlLoopError> {
     ctx.bad_writes.clear();
     let mut attempted = 0_usize;
     let mut failed = 0_usize;
@@ -190,19 +210,32 @@ fn write_duties(ctx: &mut LoopCtx, commands: &FanCommands) -> Result<(), Control
         };
         for channel in &resolved.channels {
             attempted += 1;
-            match ctx.actuator.set_duty(channel, *duty) {
-                Ok(None) => continue,
-                Ok(Some(found)) => tracing::warn!(
+            let key = format!("channel:{channel}");
+            let trouble = match ctx.actuator.set_duty(channel, *duty) {
+                Ok(None) => {
+                    let calm = ctx
+                        .last_bad_write
+                        .get(channel)
+                        .is_some_and(|last| now.saturating_duration_since(*last) > CALM);
+                    if calm {
+                        ctx.last_bad_write.remove(channel);
+                        ctx.health.clear(&key);
+                    }
+                    continue;
+                }
+                Ok(Some(found)) => format!(
                     "{channel} was not as it was set (duty {}, pwm enable {}): something else \
-                     drives it too, or it ignores us; control taken back",
-                    found.duty,
-                    found.enable,
+                     drives it too, or it ignores us",
+                    found.duty, found.enable,
                 ),
                 Err(error) => {
                     failed += 1;
-                    tracing::warn!("could not set the duty of {channel}: {error}");
+                    format!("Could not set the duty of {channel}: {error}")
                 }
-            }
+            };
+            let remedy = "Stop other fan tools, and see the guide for your board's driver";
+            ctx.health.raise(key, Severity::Warning, trouble, remedy);
+            ctx.last_bad_write.insert(channel.clone(), now);
             ctx.bad_writes.push(channel.clone());
         }
     }
@@ -327,6 +360,7 @@ fn build_daemon_state(
             .iter()
             .map(|(group, sensor)| (group.clone(), alias_for(&ctx.config, sensor)))
             .collect(),
+        health: HealthReport::clone(&ctx.health.report()),
         safety_status: ctx.safety_verdict.borrow().status(),
         overrides: ctx
             .overrides
@@ -449,6 +483,7 @@ primary = "front"
         use crate::config;
         use crate::daemon::control_tick;
         use crate::daemon::loopctx::{ActiveOverride, LoopCtx};
+        use crate::health::Health;
         use crate::ipc::DaemonState;
         use crate::safety::{self, Fault, SafetyConfig};
         use crate::sensor::{MockHwmonSource, SensorSource};
@@ -476,15 +511,20 @@ primary = "front"
             let actuator: Arc<dyn Actuator> = mock.clone();
             let state = Arc::new(RwLock::new(DaemonState::default()));
 
-            let (watchdog, safety_verdict, _thread) =
-                safety::spawn(SafetyConfig::default(), Arc::clone(&actuator), || ())
-                    .expect("monitor");
+            let (watchdog, safety_verdict, _thread) = safety::spawn(
+                SafetyConfig::default(),
+                Arc::clone(&actuator),
+                Health::default(),
+                || (),
+            )
+            .expect("monitor");
             let ctx = LoopCtx::build(
                 config,
                 dir.path(),
                 sensor,
                 actuator,
                 Arc::clone(&state),
+                Health::default(),
                 watchdog,
                 safety_verdict,
             )
@@ -573,7 +613,7 @@ primary = "front"
         async fn until_latched(
             cpu: f32,
             prepare: impl FnOnce(&Nct6687, &PwmChannel),
-        ) -> (Arc<Nct6687>, PwmChannel, Fault) {
+        ) -> (Arc<Nct6687>, PwmChannel, Fault, Health) {
             let dir = tempfile::tempdir().expect("tempdir");
             let mut tree = FakeSysfs::create(dir.path()).expect("tree");
             let board = tree.add_chip("nct6687").expect("chip");
@@ -591,12 +631,14 @@ primary = "front"
                 RealHwmonActuator::with_registers(record, chip.clone(), patience)
                     .expect("actuator"),
             );
+            let health = Health::default();
             let limits = SafetyConfig {
                 hard_limits: [(SensorId::from("k10temp:Tctl"), Celsius(95.0))].into(),
                 ..SafetyConfig::default()
             };
             let (watchdog, verdict, _thread) =
-                safety::spawn(limits, Arc::clone(&actuator), || ()).expect("monitor");
+                safety::spawn(limits, Arc::clone(&actuator), health.clone(), || ())
+                    .expect("monitor");
             let config = super::CONFIG
                 .replace("nct6798", "nct6687")
                 .replace("slew_normal = 2.0", "slew_normal = 200.0")
@@ -607,6 +649,7 @@ primary = "front"
                 Arc::new(MockHwmonSource::from_static(&[("k10temp:Tctl", cpu)])),
                 actuator,
                 Arc::default(),
+                health.clone(),
                 watchdog,
                 verdict.clone(),
             )
@@ -621,7 +664,7 @@ primary = "front"
                         control_tick(&mut ctx, Instant::now()).await.expect("tick");
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
-                    return (chip, channel, fault);
+                    return (chip, channel, fault, health);
                 }
             }
             panic!("never latched");
@@ -629,10 +672,13 @@ primary = "front"
 
         #[tokio::test]
         async fn heat_ends_at_full_speed_on_a_chip_that_answers_late() {
-            let (chip, channel, fault) = until_latched(96.0, |_, _| ()).await;
+            let (chip, channel, fault, health) = until_latched(96.0, |_, _| ()).await;
             assert!(matches!(fault, Fault::HardLimit { .. }), "{fault}");
             let (enable, duty, _) = chip.state(&channel.pwm_path());
             assert_eq!((enable, duty), (1, 255));
+            let report = health.report();
+            assert!(report.summary().contains("at full speed until a restart"));
+            assert!(!report.problems.iter().any(|p| p.key == "full-speed-failed"));
         }
 
         #[tokio::test]
@@ -640,8 +686,11 @@ primary = "front"
             let deaf = |chip: &Nct6687, channel: &PwmChannel| {
                 chip.ignore_writes(&channel.pwm_path());
             };
-            let (_, _, fault) = until_latched(89.0, deaf).await;
+            let (_, _, fault, health) = until_latched(89.0, deaf).await;
             assert!(matches!(fault, Fault::ControlLost { .. }), "{fault}");
+            // Full speed is ignored as well, which must not look like success.
+            let report = health.report();
+            assert!(report.problems.iter().any(|p| p.key == "full-speed-failed"));
         }
     }
 }

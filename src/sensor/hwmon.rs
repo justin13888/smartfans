@@ -128,7 +128,7 @@ impl Watched {
                 Some(reading)
             }
             Err(error) => {
-                tracing::warn!(sensor = %self.spec.id, %error, "sensor read failed");
+                tracing::warn!("could not read sensor {}: {error}", self.spec.id);
                 // The driver may have been reloaded under another hwmonN.
                 self.found = None;
                 self.latest = None;

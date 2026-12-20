@@ -1,5 +1,10 @@
 //! `smartfansctl sensors` — what this machine offers to a configuration.
 
+#![expect(
+    clippy::let_underscore_must_use,
+    reason = "writing to a String cannot fail"
+)]
+
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Instant;

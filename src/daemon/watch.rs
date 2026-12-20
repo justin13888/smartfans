@@ -7,11 +7,15 @@ use std::time::Duration;
 
 use tokio::sync::{RwLock, mpsc, oneshot};
 
+use crate::health::{Health, Severity};
 use crate::ipc::{Command, ReloadSource};
 
 /// How often to look. A change must also hold still for this long, so that a
 /// half-written file is not loaded.
 const POLL: Duration = Duration::from_secs(2);
+
+/// Key of the problem raised here.
+const PROBLEM: &str = "config-unreadable";
 
 /// Enough to notice an edit in place, a rename over the file, or a symlink
 /// pointed elsewhere, which an inotify watch on the file would miss.
@@ -23,6 +27,7 @@ pub(super) async fn watch(
     path: PathBuf,
     active: Arc<RwLock<String>>,
     commands: mpsc::Sender<Command>,
+    health: Health,
 ) {
     // The file may have changed since start-up read it, so treat it as unseen.
     let mut settled = None;
@@ -32,19 +37,35 @@ pub(super) async fn watch(
         let current = fingerprint(&path);
         let stable = current == previous;
         previous = current;
-        if !stable || current == settled {
+        // A missing file has no fingerprint, which is not the same as unseen.
+        if !stable || settled == Some(current) {
             continue;
         }
-        settled = current;
+        settled = Some(current);
         // Saving without changes, or a file that was removed, is not a reload.
         match std::fs::read_to_string(&path) {
             Ok(text) if text != *active.read().await => {
                 let (reply, _) = oneshot::channel();
                 let source = ReloadSource::FromDisk;
-                let _ = commands.send(Command::Reload { source, reply }).await;
+                health.clear(PROBLEM);
+                if commands
+                    .send(Command::Reload { source, reply })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
             }
-            Ok(_) => {}
-            Err(error) => tracing::warn!(%error, "the configuration file is unreadable"),
+            Ok(_) => health.clear(PROBLEM),
+            Err(error) => health.raise(
+                PROBLEM,
+                Severity::Warning,
+                format!(
+                    "The configuration file {} is unreadable, so the next start would fail: {error}",
+                    path.display()
+                ),
+                "Restore the file. Until then, the configuration in use stays",
+            ),
         }
     }
 }
@@ -71,7 +92,7 @@ mod tests {
         std::fs::write(&path, "old").expect("write");
         let (sender, mut commands) = mpsc::channel(4);
         let active = Arc::new(RwLock::new("old".to_owned()));
-        tokio::spawn(watch(path.clone(), active, sender));
+        tokio::spawn(watch(path.clone(), active, sender, Health::default()));
         tokio::time::sleep(POLL * 4).await;
         assert!(commands.try_recv().is_err(), "nothing has changed yet");
 

@@ -25,8 +25,12 @@ struct Args {
 fn install_terminal_restore_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = crossterm::terminal::disable_raw_mode();
-        let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::LeaveAlternateScreen,);
+        // A terminal that cannot be restored cannot show an error either.
+        drop(crossterm::terminal::disable_raw_mode());
+        drop(crossterm::execute!(
+            std::io::stdout(),
+            crossterm::terminal::LeaveAlternateScreen,
+        ));
         previous(info);
     }));
 }

@@ -2,6 +2,11 @@
 //! a valid value, never a panic. Runs on stable Rust under `proptest` so the
 //! sweep is part of `just test` rather than a separate `cargo-fuzz` workflow.
 
+#![expect(
+    clippy::let_underscore_must_use,
+    reason = "only the absence of a panic is tested"
+)]
+
 use proptest::prelude::*;
 use smartfans::config;
 use smartfans::ipc::{Request, Response};

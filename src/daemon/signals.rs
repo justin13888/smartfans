@@ -41,7 +41,8 @@ pub fn install(
                     tracing::info!("received SIGHUP — reloading configuration");
                     let (reply, _) = oneshot::channel();
                     let source = ReloadSource::FromDisk;
-                    let _ = commands.send(Command::Reload { source, reply }).await;
+                    // Nobody listens any more once the daemon is stopping.
+                    drop(commands.send(Command::Reload { source, reply }).await);
                 }
             }
         }

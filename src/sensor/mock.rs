@@ -129,8 +129,8 @@ mod tests {
             ("a:x", vec![10.0, 20.0, 30.0]),
             ("b:y", vec![50.0]),
         ]);
-        let _ = source.read(Instant::now()).expect("read");
-        let _ = source.read(Instant::now()).expect("read");
+        source.read(Instant::now()).expect("read");
+        source.read(Instant::now()).expect("read");
         let third = source.read(Instant::now()).expect("read");
         assert_eq!(third[&SensorId::from("a:x")].value, Celsius(30.0));
         assert_eq!(third[&SensorId::from("b:y")].value, Celsius(50.0));

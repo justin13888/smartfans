@@ -3,6 +3,11 @@
 //! A thin shim over [`smartfans::ipc::IpcClient`]: it sends a single request,
 //! prints the response, and exits.
 
+#![expect(
+    clippy::let_underscore_must_use,
+    reason = "writing to a String cannot fail"
+)]
+
 mod inventory;
 
 use std::io::ErrorKind;
@@ -312,6 +317,12 @@ fn render_status(state: &DaemonState) -> String {
     }
 
     let _ = writeln!(out, "\nSafety: {}", state.safety_status);
+    if !state.health.problems.is_empty() {
+        let _ = writeln!(out, "\nProblems:");
+        for problem in &state.health.problems {
+            let _ = writeln!(out, "  {}\n    {}", problem.message, problem.remedy);
+        }
+    }
     if state.observing {
         let _ = writeln!(out, "Mode: observing; the firmware controls the fans");
     }

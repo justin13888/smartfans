@@ -163,7 +163,7 @@ fn bench_step(c: &mut Criterion) {
 
     c.bench_function("control_tick step (6 sensors, 6 groups, 6 rules)", |b| {
         b.iter(|| {
-            let _ = controller.step(&readings, state.clone(), now);
+            std::hint::black_box(controller.step(&readings, state.clone(), now));
         });
     });
 }

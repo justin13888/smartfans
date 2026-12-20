@@ -1,73 +1,79 @@
 //! Telemetry files. None of them may ever cost us the fans, so a failure is
-//! logged, once, and then retried quietly.
+//! reported and retried.
 
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::config::TelemetryConfig;
+use crate::health::Health;
 use crate::ipc::DaemonState;
 use crate::telemetry::{CsvWriter, TelemetryError, TelemetryFrame, prometheus};
 
 /// Size at which the CSV log rotates (64 MiB).
 const CSV_ROTATION_BYTES: u64 = 64 * 1024 * 1024;
-/// How often to publish metrics. Prometheus rarely scrapes faster.
-const METRICS_INTERVAL: Duration = Duration::from_secs(10);
+/// How often to publish metrics, and to retry a log that could not be opened.
+/// Prometheus rarely scrapes faster.
+const INTERVAL: Duration = Duration::from_secs(10);
+/// Keys of the problems raised here.
+const CSV_PROBLEM: &str = "telemetry-csv";
+/// See [`CSV_PROBLEM`].
+const METRICS_PROBLEM: &str = "telemetry-metrics";
 
 /// The configured outputs.
-#[derive(Default)]
 pub(crate) struct Outputs {
-    /// Every tick, appended.
+    /// What to write, and where.
+    config: TelemetryConfig,
+    /// Every tick, appended. `None` if not configured or not opened yet.
     csv: Option<CsvWriter>,
-    /// Where the current metrics go.
-    metrics: Option<PathBuf>,
-    /// When they were last written.
+    /// When the metrics were last written.
     published: Option<Instant>,
-    /// Whether the last write failed.
-    failing: bool,
+    /// Where failures are reported.
+    health: Health,
 }
 
 impl Outputs {
-    /// Open the configured outputs.
-    pub(crate) fn open(config: &TelemetryConfig) -> Self {
-        let mut outputs = Self {
-            metrics: config.prometheus_textfile.clone(),
-            ..Self::default()
-        };
-        if let Some(path) = config.csv_path.clone() {
-            match CsvWriter::open(path, CSV_ROTATION_BYTES) {
-                Ok(csv) => outputs.csv = Some(csv),
-                Err(error) => tracing::warn!(%error, "telemetry will not be recorded"),
-            }
+    /// Prepare the configured outputs, which are opened by the first tick.
+    pub(crate) fn new(config: TelemetryConfig, health: Health) -> Self {
+        // Whatever was wrong with the previous outputs no longer matters.
+        health.clear(CSV_PROBLEM);
+        health.clear(METRICS_PROBLEM);
+        Self {
+            config,
+            csv: None,
+            published: None,
+            health,
         }
-        outputs
     }
 
     /// Record one tick.
     pub(crate) fn record(&mut self, frame: &TelemetryFrame, state: &DaemonState, now: Instant) {
-        let outcome = self.write(frame, state, now);
-        if let Err(error) = &outcome
-            && !self.failing
-        {
-            tracing::warn!(%error, "telemetry is not being recorded");
-        }
-        self.failing = outcome.is_err();
-    }
-
-    /// Write whatever is due.
-    fn write(
-        &mut self,
-        frame: &TelemetryFrame,
-        state: &DaemonState,
-        now: Instant,
-    ) -> Result<(), TelemetryError> {
-        let logged = self.csv.as_mut().map_or(Ok(()), |csv| csv.write(frame));
         let due = self
             .published
-            .is_none_or(|last| now.saturating_duration_since(last) >= METRICS_INTERVAL);
-        if let Some(path) = self.metrics.as_ref().filter(|_| due) {
+            .is_none_or(|last| now.saturating_duration_since(last) >= INTERVAL);
+        if due {
             self.published = Some(now);
-            prometheus::publish(path, &prometheus::render(state))?;
         }
-        logged
+        let remedy = "Check that the disk is not full and the path is writable";
+        if self.csv.is_some() || due {
+            let logged = self.log(frame);
+            let what = "Telemetry is not being logged";
+            self.health.check(CSV_PROBLEM, &logged, what, remedy);
+        }
+        if let Some(path) = self.config.prometheus_textfile.as_ref().filter(|_| due) {
+            let published = prometheus::publish(path, &prometheus::render(state));
+            let what = "Metrics are not being published";
+            self.health.check(METRICS_PROBLEM, &published, what, remedy);
+        }
+    }
+
+    /// Append to the log, opening it first if needed.
+    fn log(&mut self, frame: &TelemetryFrame) -> Result<(), TelemetryError> {
+        let Some(path) = &self.config.csv_path else {
+            return Ok(());
+        };
+        let csv = match &mut self.csv {
+            Some(csv) => csv,
+            closed => closed.insert(CsvWriter::open(path.clone(), CSV_ROTATION_BYTES)?),
+        };
+        csv.write(frame)
     }
 }

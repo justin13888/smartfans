@@ -8,8 +8,9 @@ use std::time::Instant;
 use tokio::sync::watch;
 
 use crate::actuator::Actuator;
+use crate::health::{Health, Severity};
 
-use super::{Assessor, Fault, Heartbeat, SafetyConfig, Severity, Verdict};
+use super::{Assessor, Fault, Heartbeat, SafetyConfig, Verdict};
 
 /// Heartbeats that may queue before the loop starts dropping them.
 const QUEUE: usize = 32;
@@ -76,6 +77,7 @@ impl WatchdogHandle {
 pub fn spawn(
     config: SafetyConfig,
     actuator: Arc<dyn Actuator>,
+    health: Health,
     keep_alive: impl Fn() + Send + 'static,
 ) -> std::io::Result<(WatchdogHandle, watch::Receiver<Verdict>, JoinHandle<()>)> {
     let (sender, receiver) = sync_channel(QUEUE);
@@ -86,6 +88,7 @@ pub fn spawn(
             run(
                 Assessor::new(config),
                 actuator.as_ref(),
+                &health,
                 &receiver,
                 &verdict_tx,
                 keep_alive,
@@ -98,6 +101,7 @@ pub fn spawn(
 fn run(
     mut assessor: Assessor,
     actuator: &dyn Actuator,
+    health: &Health,
     messages: &Receiver<Message>,
     verdict: &watch::Sender<Verdict>,
     keep_alive: impl Fn(),
@@ -125,36 +129,44 @@ fn run(
             }
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        act(faults, actuator, verdict);
+        act(faults, actuator, health, verdict);
     }
 }
 
-/// Act on the faults found and publish them. A latched failure stays latched,
-/// but what else is wrong is still reported.
-fn act(faults: Vec<Fault>, actuator: &dyn Actuator, verdict: &watch::Sender<Verdict>) {
+/// Act on the faults found and report them. A latched failure stays latched, but
+/// what else is wrong is still reported.
+fn act(
+    faults: Vec<Fault>,
+    actuator: &dyn Actuator,
+    health: &Health,
+    verdict: &watch::Sender<Verdict>,
+) {
     let previous = verdict.borrow().clone();
-    let is_in = |fault: &Fault, list: &[Fault]| list.iter().any(|other| fault.continues(other));
     let critical = faults
         .iter()
         .find(|fault| fault.severity() == Severity::Critical);
-    if previous.latched.is_none() && critical.is_some() {
-        actuator.latch_full_speed();
+    if let Some(fault) = critical
+        && previous.latched.is_none()
+    {
+        health.check_full_speed(&actuator.latch_full_speed());
+        let what = if actuator.observes_only() {
+            "Every fan would be at full speed until a restart"
+        } else {
+            "Every fan is at full speed until a restart"
+        };
+        health.raise(
+            "full-speed",
+            Severity::Critical,
+            format!("{what}: {fault}"),
+            "Fix the cause, then: sudo systemctl restart smartfansd",
+        );
     }
     for fault in &faults {
-        if is_in(fault, &previous.faults) {
-            continue;
-        }
-        if fault.severity() == Severity::Critical {
-            tracing::error!("{fault}; every fan is at full speed until restarted");
-        } else {
-            tracing::warn!("{fault}");
-        }
+        let (key, text) = (fault.key(), fault.to_string());
+        health.raise(key, fault.severity(), text, fault.remedy());
     }
-    for fault in &previous.faults {
-        if !is_in(fault, &faults) {
-            tracing::info!("no longer the case: {fault}");
-        }
-    }
+    let current: Vec<_> = faults.iter().map(Fault::key).collect();
+    health.clear_others("fault:", &current);
     let next = Verdict {
         latched: previous.latched.clone().or_else(|| critical.cloned()),
         faults,
@@ -189,7 +201,8 @@ mod tests {
             hard_limits: HashMap::from([(SensorId::from("cpu"), Celsius(95.0))]),
             ..SafetyConfig::default()
         };
-        let (handle, status, _thread) = spawn(config, actuator.clone(), || ()).expect("spawn");
+        let (handle, status, _thread) =
+            spawn(config, actuator.clone(), Health::default(), || ()).expect("spawn");
         (actuator, channel, handle, status)
     }
 
@@ -239,7 +252,7 @@ mod tests {
     fn dropping_the_handle_stops_the_monitor_quietly() {
         let actuator = Arc::new(MockActuator::empty());
         let (handle, status, thread) =
-            spawn(SafetyConfig::default(), actuator, || ()).expect("spawn");
+            spawn(SafetyConfig::default(), actuator, Health::default(), || ()).expect("spawn");
         drop(handle);
         thread.join().expect("clean exit");
         assert_eq!(*status.borrow(), Verdict::default());
@@ -253,8 +266,8 @@ mod tests {
             heartbeat_timeout: Duration::from_millis(20),
             ..SafetyConfig::default()
         };
-        let (handle, _status, _thread) = spawn(config, actuator, move || {
-            let _ = alive.send(());
+        let (handle, _status, _thread) = spawn(config, actuator, Health::default(), move || {
+            alive.send(()).expect("the test is listening");
         })
         .expect("spawn");
         handle.ping(Heartbeat::empty(Instant::now())).expect("ping");

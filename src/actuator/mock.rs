@@ -107,18 +107,19 @@ impl Actuator for MockActuator {
         Ok(None)
     }
 
-    fn full_speed(&self) {
+    fn full_speed(&self) -> Result<(), ActuatorError> {
         for channel in self.owned_channels() {
             self.duties
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(channel, DutyCycle::MAX);
         }
+        Ok(())
     }
 
-    fn latch_full_speed(&self) {
+    fn latch_full_speed(&self) -> Result<(), ActuatorError> {
         self.latched.store(true, Ordering::SeqCst);
-        self.full_speed();
+        self.full_speed()
     }
 
     fn release(&self, channel: &PwmChannel) -> Result<(), ActuatorError> {

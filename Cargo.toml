@@ -44,6 +44,11 @@ harness = false
 [lints.rust]
 missing_docs = "deny"
 
+# Discarding an error takes a written reason.
+[lints.clippy]
+let_underscore_must_use = "deny"
+unused_result_ok = "deny"
+
 [profile.release]
 codegen-units = 1
 lto = "fat"

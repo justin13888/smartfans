@@ -13,6 +13,7 @@ pub use monitor::{MonitorGone, WatchdogHandle, spawn};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use crate::health::Severity;
 use crate::ipc::SafetyStatus;
 use crate::types::{Celsius, DutyCycle, GroupId, PwmChannel, Rpm, SensorId};
 
@@ -101,18 +102,37 @@ impl Fault {
 }
 
 impl Fault {
-    /// Whether this is the same trouble as `other`, only with newer numbers.
+    /// Identifies the trouble, whatever its current numbers.
     #[must_use]
-    pub fn continues(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::HardLimit { id: a, .. }, Self::HardLimit { id: b, .. })
-            | (Self::SensorLost { id: a, .. }, Self::SensorLost { id: b, .. }) => a == b,
-            (Self::LoopSilent(_), Self::LoopSilent(_)) => true,
-            (Self::ControlLost { channel: a, .. }, Self::ControlLost { channel: b, .. }) => a == b,
-            (Self::TachLost { group: a, .. }, Self::TachLost { group: b, .. })
-            | (Self::Unresponsive { group: a, .. }, Self::Unresponsive { group: b, .. })
-            | (Self::Stalled { group: a, .. }, Self::Stalled { group: b, .. }) => a == b,
-            _ => false,
+    pub fn key(&self) -> String {
+        match self {
+            Self::HardLimit { id, .. } => format!("fault:hard-limit:{id}"),
+            Self::SensorLost { id, .. } => format!("fault:sensor-lost:{id}"),
+            Self::LoopSilent(_) => "fault:loop-silent".to_owned(),
+            Self::ControlLost { channel, .. } => format!("fault:control-lost:{channel}"),
+            Self::TachLost { group, .. } => format!("fault:tach-lost:{group}"),
+            Self::Unresponsive { group, .. } => format!("fault:unresponsive:{group}"),
+            Self::Stalled { group, .. } => format!("fault:stalled:{group}"),
+        }
+    }
+
+    /// What to do about it.
+    #[must_use]
+    pub fn remedy(&self) -> &'static str {
+        match self {
+            Self::HardLimit { .. } => "Check the cooler, the fans and the airflow",
+            Self::SensorLost { .. } => {
+                "Check that its driver is loaded and the device is present: smartfansctl sensors"
+            }
+            Self::LoopSilent(_) => "A driver probably hangs: look for errors in journalctl -k",
+            Self::ControlLost { .. } => {
+                "Stop other fan tools, and see the guide for your board's driver"
+            }
+            Self::TachLost { .. } => "Check tach_channel in the configuration, and the driver",
+            Self::Unresponsive { .. } => {
+                "Check that the header is set to PWM or DC as the fan needs, in the BIOS or pwm_mode"
+            }
+            Self::Stalled { .. } => "Check the fan and its cable, or raise the group's floor",
         }
     }
 }
@@ -133,7 +153,7 @@ impl Verdict {
         let others = self
             .faults
             .iter()
-            .filter(|fault| !self.latched.iter().any(|latched| fault.continues(latched)));
+            .filter(|fault| self.latched.as_ref().map(Fault::key) != Some(fault.key()));
         let all: Vec<_> = self
             .latched
             .iter()
@@ -150,15 +170,6 @@ impl Verdict {
             (None, true) => SafetyStatus::Ok,
         }
     }
-}
-
-/// What a fault calls for, least serious first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Severity {
-    /// Report it.
-    Warning,
-    /// Latch full speed.
-    Critical,
 }
 
 /// The health data the control loop sends every tick.

@@ -10,6 +10,7 @@ use tokio::sync::{RwLock, watch};
 use crate::actuator::Actuator;
 use crate::config::Config;
 use crate::control::{Controller, ControllerState};
+use crate::health::{Health, Severity};
 use crate::ipc::{DaemonState, ReloadOutcome};
 use crate::safety::{Verdict, WatchdogHandle};
 use crate::sensor::{SensorSource, SensorSpec};
@@ -55,6 +56,8 @@ pub struct LoopCtx {
     pub(crate) last_reload: Option<ReloadOutcome>,
     /// Shared snapshot read by the IPC server.
     pub(crate) state: Arc<RwLock<DaemonState>>,
+    /// Where problems are reported.
+    pub(crate) health: Health,
     /// Heartbeat sender to the safety monitor.
     pub(crate) watchdog: WatchdogHandle,
     /// What the safety monitor currently finds wrong.
@@ -69,6 +72,8 @@ pub struct LoopCtx {
     pub(crate) last_tachs: HashMap<GroupId, Option<Rpm>>,
     /// Channels whose write failed or was undone on the previous tick.
     pub(crate) bad_writes: Vec<PwmChannel>,
+    /// When each recently troublesome channel last misbehaved.
+    pub(crate) last_bad_write: HashMap<PwmChannel, Instant>,
     /// In-progress characterization job, if any.
     pub(crate) characterization: Option<CharacterizationJob>,
 }
@@ -81,12 +86,14 @@ impl LoopCtx {
     ///
     /// Returns [`DaemonError`] if channels cannot be resolved or acquired. Some
     /// may already be owned by then, so the caller must fail safe.
+    #[allow(clippy::too_many_arguments)] // each is a separate subsystem
     pub fn build(
         config: Arc<Config>,
         hwmon_root: &Path,
         sensor: Arc<dyn SensorSource>,
         actuator: Arc<dyn Actuator>,
         state: Arc<RwLock<DaemonState>>,
+        health: Health,
         watchdog: WatchdogHandle,
         safety_verdict: watch::Receiver<Verdict>,
     ) -> Result<Self, DaemonError> {
@@ -103,6 +110,7 @@ impl LoopCtx {
         let mut ctrl_state = ControllerState::initial(&config);
         take_channels(&resolved, &config, actuator.as_ref(), &mut ctrl_state)?;
 
+        report_absent(&resolved, &config, &health);
         sensor.watch(&watched(&config));
         let capacity =
             RingBuffer::capacity_for_window(config.daemon.poll_interval_ms, HISTORY_WINDOW_SECS);
@@ -114,10 +122,11 @@ impl LoopCtx {
             actuator,
             resolved,
             ring: RingBuffer::new(capacity.max(1)),
-            outputs: Outputs::open(&config.telemetry),
+            outputs: Outputs::new(config.telemetry.clone(), health.clone()),
             last_reload: None,
             config,
             state,
+            health,
             watchdog,
             safety_verdict,
             overrides: HashMap::new(),
@@ -125,6 +134,7 @@ impl LoopCtx {
             tach_misses: HashMap::new(),
             last_tachs: HashMap::new(),
             bad_writes: Vec::new(),
+            last_bad_write: HashMap::new(),
             characterization: None,
         })
     }
@@ -154,7 +164,7 @@ impl LoopCtx {
         }
         let acquired = take_channels(&resolved, &config, self.actuator.as_ref(), &mut ctrl_state)
             .and_then(|()| {
-                let safety = safety_config_from(&config, &available);
+                let safety = safety_config_from(&config, &available, &self.health);
                 Ok(self.watchdog.reconfigure(safety)?)
             });
         if let Err(error) = acquired {
@@ -163,13 +173,14 @@ impl LoopCtx {
         }
 
         // Nothing below can fail.
+        report_absent(&resolved, &config, &self.health);
         self.release(old.difference(&new));
         self.sensor.watch(&watched(&config));
         self.miss_counts
             .retain(|id, _| config.rules.iter().any(|rule| rule.sensor_id == *id));
         self.tach_misses.clear();
         if config.telemetry != self.config.telemetry {
-            self.outputs = Outputs::open(&config.telemetry);
+            self.outputs = Outputs::new(config.telemetry.clone(), self.health.clone());
         }
         self.controller = Controller::new(Arc::clone(&config));
         self.ctrl_state = ctrl_state;
@@ -192,7 +203,10 @@ impl LoopCtx {
     fn release<'a>(&self, channels: impl Iterator<Item = &'a PwmChannel>) {
         for channel in channels {
             if let Err(error) = self.actuator.release(channel) {
-                tracing::error!(%channel, %error, "could not hand a channel back to the firmware");
+                self.health.note(
+                    Severity::Critical,
+                    format!("Could not hand {channel} back to the firmware: {error}"),
+                );
             }
         }
     }
@@ -222,6 +236,35 @@ fn take_channels(
         }
     }
     Ok(())
+}
+
+/// Report channels that were left out because their chip is missing, which is
+/// only allowed while observing.
+fn report_absent(resolved: &ResolvedChannels, config: &Config, health: &Health) {
+    let missing: Vec<_> = config
+        .fan_groups
+        .iter()
+        .filter(|(id, group)| {
+            resolved
+                .groups
+                .get(*id)
+                .is_none_or(|found| found.channels.len() < group.channels.len())
+        })
+        .map(|(id, _)| id.to_string())
+        .collect();
+    if missing.is_empty() {
+        health.clear("absent-channels");
+    } else {
+        health.raise(
+            "absent-channels",
+            Severity::Notice,
+            format!(
+                "No fan chip for: {}. Duties are only simulated",
+                missing.join(", ")
+            ),
+            "Load the board's fan driver, then check with: smartfansctl fans",
+        );
+    }
 }
 
 /// The sensors some rule depends on. Aliases nothing uses are never read, so

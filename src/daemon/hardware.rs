@@ -6,6 +6,7 @@ use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
 use crate::config::{Config, ConfigError};
+use crate::health::{Health, Severity};
 use crate::hwmon::HwmonError;
 use crate::sensor::SensorSource;
 
@@ -30,6 +31,7 @@ pub async fn wait(
     hwmon_root: &Path,
     sensor: &dyn SensorSource,
     absent: Absent,
+    health: &Health,
 ) -> Result<(), DaemonError> {
     let deadline = Instant::now() + Duration::from_secs(config.daemon.hardware_wait_secs.into());
     let mut reported = None;
@@ -42,7 +44,10 @@ pub async fn wait(
         };
         if Instant::now() >= deadline {
             return if let DaemonError::Config(_) = missing {
-                tracing::warn!(%missing, "starting without a configured sensor");
+                health.note(
+                    Severity::Warning,
+                    format!("Starting although something is missing: {missing}"),
+                );
                 Ok(())
             } else {
                 Err(missing)
@@ -50,7 +55,7 @@ pub async fn wait(
         }
         let message = missing.to_string();
         if reported.as_ref() != Some(&message) {
-            tracing::info!(missing = %message, "waiting for hardware");
+            health.note(Severity::Notice, format!("Waiting for hardware: {message}"));
             reported = Some(message);
         }
         sleep(RETRY).await;
@@ -101,8 +106,11 @@ mod tests {
         };
         let source = RealHwmonSource::new(dir.path());
         let (config, started) = (minimal(60), Instant::now());
-        let (outcome, ()) =
-            tokio::join!(wait(&config, dir.path(), &source, Absent::Reject), arrive);
+        let health = Health::default();
+        let (outcome, ()) = tokio::join!(
+            wait(&config, dir.path(), &source, Absent::Reject, &health),
+            arrive
+        );
         outcome.expect("found");
         assert_eq!(started.elapsed().as_secs(), 3);
     }
@@ -111,9 +119,15 @@ mod tests {
     async fn a_chip_that_never_arrives_is_an_error_naming_it() {
         let dir = tempfile::tempdir().expect("tempdir");
         let source = RealHwmonSource::new(dir.path());
-        let error = wait(&minimal(5), dir.path(), &source, Absent::Reject)
-            .await
-            .expect_err("must fail");
+        let error = wait(
+            &minimal(5),
+            dir.path(),
+            &source,
+            Absent::Reject,
+            &Health::default(),
+        )
+        .await
+        .expect_err("must fail");
         assert!(error.to_string().contains("nct6799"), "{error}");
     }
 
@@ -126,8 +140,14 @@ mod tests {
             .add_pwm(3, 100, 5)
             .expect("pwm");
         let source = RealHwmonSource::new(dir.path());
-        wait(&minimal(5), dir.path(), &source, Absent::Reject)
-            .await
-            .expect("starts anyway");
+        wait(
+            &minimal(5),
+            dir.path(),
+            &source,
+            Absent::Reject,
+            &Health::default(),
+        )
+        .await
+        .expect("starts anyway");
     }
 }

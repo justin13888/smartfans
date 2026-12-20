@@ -1,11 +1,17 @@
 //! Prometheus metrics, published as a file for node_exporter's textfile
 //! collector so that the daemon needs no network access.
 
+#![expect(
+    clippy::let_underscore_must_use,
+    reason = "writing to a String cannot fail"
+)]
+
 use std::fmt::{Display, Write as _};
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
+use crate::health::Severity;
 use crate::ipc::{DaemonState, SafetyStatus};
 
 use super::TelemetryError;
@@ -36,6 +42,14 @@ pub fn render(state: &DaemonState) -> String {
         "0 is normal, 1 a warning, 2 full speed until restarted.",
     )
     .sample(&[], level);
+    let count = |severity| {
+        let problems = state.health.problems.iter();
+        problems.filter(|known| known.severity == severity).count()
+    };
+    page.metric("problems", "Things that are wrong now, by severity.")
+        .sample(&[("severity", "notice")], count(Severity::Notice))
+        .sample(&[("severity", "warning")], count(Severity::Warning))
+        .sample(&[("severity", "critical")], count(Severity::Critical));
     if let Some(reload) = state.last_reload {
         page.metric(
             "config_last_reload_successful",
@@ -138,7 +152,7 @@ impl Page {
 
 impl Metric<'_> {
     /// Add one sample.
-    fn sample(&mut self, labels: &[(&str, &str)], value: impl Display) {
+    fn sample(&mut self, labels: &[(&str, &str)], value: impl Display) -> &mut Self {
         let labels: Vec<String> = labels
             .iter()
             .map(|(key, value)| format!("{key}=\"{}\"", escape(value)))
@@ -149,6 +163,7 @@ impl Metric<'_> {
             format!("{{{}}}", labels.join(","))
         };
         let _ = writeln!(self.page.0, "{}{labels} {value}", self.name);
+        self
     }
 
     /// Add a sample for each thing, told apart by one label.

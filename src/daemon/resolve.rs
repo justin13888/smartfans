@@ -11,6 +11,7 @@ use indexmap::IndexMap;
 
 use crate::actuator::Actuator;
 use crate::config::{Config, ConfigError};
+use crate::health::{Health, Severity};
 use crate::hwmon::{Catalogue, HwmonError};
 use crate::safety::SafetyConfig;
 use crate::sensor::{self, SensorDescriptor};
@@ -118,7 +119,12 @@ pub fn resolve_channels(
 /// A rule without a `hard_limit_c` uses the critical temperature its sensor
 /// reports, if any. When rules share a sensor the lowest limit wins.
 #[must_use]
-pub fn safety_config_from(config: &Config, available: &[SensorDescriptor]) -> SafetyConfig {
+pub fn safety_config_from(
+    config: &Config,
+    available: &[SensorDescriptor],
+    health: &Health,
+) -> SafetyConfig {
+    let mut unlimited = Vec::new();
     let mut hard_limits: HashMap<SensorId, Celsius> = HashMap::new();
     for rule in &config.rules {
         let reported = || {
@@ -127,13 +133,23 @@ pub fn safety_config_from(config: &Config, available: &[SensorDescriptor]) -> Sa
                 .filter(|crit| crit.0 > rule.ceiling_c.0)
         };
         let Some(limit) = rule.hard_limit_c.or_else(reported) else {
-            tracing::warn!(sensor = %rule.sensor_id, "no hard limit: set hard_limit_c for this rule");
+            unlimited.push(rule.sensor_alias.clone());
             continue;
         };
         hard_limits
             .entry(rule.sensor_id.clone())
             .and_modify(|lowest| lowest.0 = lowest.0.min(limit.0))
             .or_insert(limit);
+    }
+    if unlimited.is_empty() {
+        health.clear("no-limit");
+    } else {
+        health.raise(
+            "no-limit",
+            Severity::Warning,
+            format!("No hard limit for: {}", unlimited.join(", ")),
+            "Its driver reports none, so set hard_limit_c in the configuration",
+        );
     }
     SafetyConfig {
         max_sensor_misses: config.safety.max_sensor_misses,
@@ -202,7 +218,7 @@ primary = "front"
     #[test]
     fn safety_config_folds_rule_hard_limits() {
         let cfg = config::parse(CONFIG).expect("config");
-        let safety = safety_config_from(&cfg, &[]);
+        let safety = safety_config_from(&cfg, &[], &Health::default());
         assert_eq!(
             safety.hard_limits[&SensorId::from("k10temp:Tctl")],
             Celsius(95.0),
@@ -221,7 +237,8 @@ primary = "front"
             .expect("discover");
         let cfg = config::parse(&CONFIG.replace("hard_limit_c = 95.0", "")).expect("config");
         assert_eq!(
-            safety_config_from(&cfg, &available).hard_limits[&SensorId::from("k10temp:Tctl")],
+            safety_config_from(&cfg, &available, &Health::default()).hard_limits
+                [&SensorId::from("k10temp:Tctl")],
             Celsius(98.0),
         );
     }

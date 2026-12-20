@@ -10,6 +10,8 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{RwLock, Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use crate::health::{Health, HealthReport, Severity};
+
 use super::transport::{Transport, UnixTransport};
 use super::{
     CharacterizationStartParams, Command, DaemonState, IpcError, ReloadSource, Reply, Request,
@@ -23,6 +25,11 @@ const MAX_REQUEST_SIZE: usize = 256 * 1024;
 /// How long a client may stay silent, or leave a response unread.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long to wait before trying to open the socket again.
+const RETRY: Duration = Duration::from_secs(10);
+/// Key of the problem raised while clients cannot connect.
+const SOCKET_PROBLEM: &str = "ipc-socket";
+
 /// Listens on a Unix-domain socket and dispatches requests to [`handle_request`].
 pub struct IpcServer {
     /// Filesystem path of the listening socket.
@@ -33,6 +40,8 @@ pub struct IpcServer {
     config_toml: Arc<RwLock<String>>,
     /// The control loop's inbox.
     commands: mpsc::Sender<Command>,
+    /// Where trouble with the socket is reported.
+    health: Health,
 }
 
 impl IpcServer {
@@ -43,12 +52,34 @@ impl IpcServer {
         state: Arc<RwLock<DaemonState>>,
         config_toml: Arc<RwLock<String>>,
         commands: mpsc::Sender<Command>,
+        health: Health,
     ) -> Self {
         Self {
             socket_path,
             state,
             config_toml,
             commands,
+            health,
+        }
+    }
+
+    /// Serve clients until `shutdown` fires. If the socket cannot be opened,
+    /// say so and keep trying.
+    pub async fn run(self, shutdown: CancellationToken) {
+        while let Err(error) = self.serve(&shutdown).await {
+            self.health.raise(
+                SOCKET_PROBLEM,
+                Severity::Warning,
+                format!(
+                    "Clients cannot connect to {}: {error}",
+                    self.socket_path.display()
+                ),
+                "Check ipc_socket_path in the configuration. It is retried",
+            );
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(RETRY) => {}
+            }
         }
     }
 
@@ -59,14 +90,20 @@ impl IpcServer {
     /// # Errors
     ///
     /// Returns [`IpcError::Io`] if the socket cannot be bound.
-    pub async fn run(self, cancellation_token: CancellationToken) -> Result<(), IpcError> {
+    async fn serve(&self, cancellation_token: &CancellationToken) -> Result<(), IpcError> {
         if let Some(parent) = self.socket_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         // A stale socket file from a previous run would block the bind.
-        let _ = std::fs::remove_file(&self.socket_path);
+        remove_socket(&self.socket_path)?;
         let listener = UnixListener::bind(&self.socket_path)?;
-        set_socket_permissions(&self.socket_path);
+        let permitted = set_socket_permissions(&self.socket_path);
+        self.health.check(
+            SOCKET_PROBLEM,
+            &permitted,
+            "Only root can use the socket, as its permissions could not be set",
+            "Check that the smartfans group exists",
+        );
         tracing::info!(
             socket = %self.socket_path.display(),
             "ipc server listening",
@@ -80,23 +117,26 @@ impl IpcServer {
                     Ok((stream, _addr)) => {
                         // Over the limit, hang up at once.
                         let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
-                            tracing::warn!("too many ipc connections");
+                            let text = format!("Turned a client away: {MAX_CONNECTIONS} are connected");
+                            self.health.note(Severity::Warning, text);
                             continue;
                         };
                         let state = Arc::clone(&self.state);
                         let config_toml = Arc::clone(&self.config_toml);
                         let commands = self.commands.clone();
+                        let health = self.health.clone();
                         tokio::spawn(async move {
                             let _slot = slot;
                             if let Err(err) =
-                                serve_connection(stream, state, config_toml, commands).await
+                                serve_connection(stream, state, config_toml, commands, health).await
                             {
-                                tracing::warn!(error = %err, "ipc connection error");
+                                tracing::warn!("a client's connection failed: {err}");
                             }
                         });
                     }
                     Err(err) => {
-                        tracing::warn!(error = %err, "ipc accept failed");
+                        let text = format!("Could not accept a client: {err}");
+                        self.health.note(Severity::Warning, text);
                         // Out of descriptors, most likely; do not spin on it.
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
@@ -104,7 +144,7 @@ impl IpcServer {
             }
         }
 
-        let _ = std::fs::remove_file(&self.socket_path);
+        remove_socket(&self.socket_path)?;
         Ok(())
     }
 }
@@ -118,9 +158,15 @@ pub async fn handle_request(
     state: &RwLock<DaemonState>,
     config_toml: &RwLock<String>,
     commands: &mpsc::Sender<Command>,
+    health: &Health,
 ) -> Response {
     match request {
-        Request::GetState => Response::State(Box::new(state.read().await.clone())),
+        Request::GetState => {
+            let mut state = state.read().await.clone();
+            // Not the last tick's: the control loop may be what is stuck.
+            state.health = HealthReport::clone(&health.report());
+            Response::State(Box::new(state))
+        }
 
         Request::GetConfig => Response::Config {
             toml: config_toml.read().await.clone(),
@@ -221,6 +267,7 @@ async fn serve_connection(
     state: Arc<RwLock<DaemonState>>,
     config_toml: Arc<RwLock<String>>,
     commands: mpsc::Sender<Command>,
+    health: Health,
 ) -> Result<(), IpcError> {
     let mut transport = UnixTransport::with_limit(stream, MAX_REQUEST_SIZE);
     loop {
@@ -235,7 +282,7 @@ async fn serve_connection(
         };
 
         let response = match serde_json::from_slice::<Request>(&frame) {
-            Ok(request) => handle_request(request, &state, &config_toml, &commands).await,
+            Ok(request) => handle_request(request, &state, &config_toml, &commands, &health).await,
             Err(err) => Response::Error {
                 message: format!("malformed request: {err}"),
             },
@@ -249,18 +296,27 @@ async fn serve_connection(
     }
 }
 
-/// Apply the IPC socket's permissions: mode `0660`, group-owned by `smartfans`
-/// when that group exists. Best-effort — failures are logged, not fatal.
-fn set_socket_permissions(path: &Path) {
-    if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660)) {
-        tracing::warn!(error = %err, "failed to set ipc socket mode");
+/// Remove a socket, if there is one.
+fn remove_socket(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
     }
-    let owner = std::fs::metadata(path).map(|metadata| metadata.gid()).ok();
+}
+
+/// Apply the IPC socket's permissions: mode `0660`, group-owned by `smartfans`
+/// when that group exists.
+fn set_socket_permissions(path: &Path) -> std::io::Result<()> {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
+    let owner = std::fs::metadata(path)?.gid();
     match lookup_group_gid("smartfans") {
         // As under the unit, whose sandbox forbids chown.
-        Some(gid) if owner == Some(gid) => {}
+        Some(gid) if owner == gid => Ok(()),
         Some(gid) => chown_to_gid(path, gid),
-        None => tracing::debug!("group 'smartfans' not found; leaving ipc socket group unchanged",),
+        None => {
+            tracing::debug!("group 'smartfans' not found; leaving ipc socket group unchanged");
+            Ok(())
+        }
     }
 }
 
@@ -279,18 +335,15 @@ fn lookup_group_gid(name: &str) -> Option<u32> {
 }
 
 /// Change a file's owning group, leaving the owning user unchanged.
-fn chown_to_gid(path: &Path, gid: u32) {
-    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return;
-    };
+fn chown_to_gid(path: &Path, gid: u32) -> std::io::Result<()> {
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
     // SAFETY: `c_path` is a valid NUL-terminated path; a `uid` of `u32::MAX`
     // (`(uid_t)-1`) tells `chown` to leave the owning user unchanged.
     let rc = unsafe { libc::chown(c_path.as_ptr(), u32::MAX, gid) };
-    if rc != 0 {
-        tracing::warn!(
-            error = %std::io::Error::last_os_error(),
-            "failed to set ipc socket group",
-        );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }
 
@@ -311,7 +364,8 @@ mod tests {
             }
         };
         let handler = async {
-            let response = handle_request(request, &state, &toml, &sender).await;
+            let response =
+                handle_request(request, &state, &toml, &sender, &Health::default()).await;
             drop(sender);
             response
         };

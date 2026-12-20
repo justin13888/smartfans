@@ -5,6 +5,11 @@
 //! cargo run --example tui_demo -- monitor.svg # draw it, for the README
 //! ```
 
+#![expect(
+    clippy::let_underscore_must_use,
+    reason = "writing to a String cannot fail"
+)]
+
 use std::fmt::Write as _;
 
 use ratatui::Terminal;

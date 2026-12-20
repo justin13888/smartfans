@@ -22,7 +22,7 @@ pub fn failsafe(record: &Path, config: &Path, hwmon_root: &Path) -> Result<(), D
     let channels = match actuator::recorded_channels(record) {
         Ok(channels) => channels,
         Err(error) => {
-            tracing::error!(%error, "falling back to the channels in the configuration");
+            tracing::error!("using the channels in the configuration instead: {error}");
             configured_channels(config, hwmon_root)?
         }
     };
@@ -55,7 +55,7 @@ fn configured_channels(config: &Path, hwmon_root: &Path) -> Result<Vec<PwmChanne
         .filter_map(|spec| match catalogue.find(&spec.hwmon_chip) {
             Ok(chip) => Some(PwmChannel::new(&chip.dir, spec.pwm_index)),
             Err(error) => {
-                tracing::error!(%error, "cannot force full speed");
+                tracing::error!("a fan cannot be forced to full speed: {error}");
                 None
             }
         })

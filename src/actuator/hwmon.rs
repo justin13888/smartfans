@@ -265,7 +265,7 @@ impl Actuator for RealHwmonActuator {
         Ok(disturbed.then_some(found))
     }
 
-    fn full_speed(&self) {
+    fn full_speed(&self) -> Result<(), ActuatorError> {
         // A panic hook may run while this very thread holds the lock, so give
         // up rather than deadlock. The fail-safe unit hook covers that case.
         let deadline = Instant::now() + LOCK_PATIENCE;
@@ -278,7 +278,7 @@ impl Actuator for RealHwmonActuator {
                 }
                 Err(TryLockError::WouldBlock) => {
                     tracing::error!("could not force full speed: the fan driver is not responding");
-                    return;
+                    return Err(ActuatorError::Unresponsive);
                 }
             }
         };
@@ -289,16 +289,19 @@ impl Actuator for RealHwmonActuator {
             owned.orders.insert(channel.clone(), orders);
         }
         let failures = drive_full_speed(self.registers.as_ref(), &channels, self.patience.confirm);
+        let mut outcome = Ok(());
         for (channel, error) in failures {
             tracing::error!("could not force {channel} to full speed: {error}");
+            outcome = Err(error);
         }
+        outcome
     }
 
-    fn latch_full_speed(&self) {
+    fn latch_full_speed(&self) -> Result<(), ActuatorError> {
         // Set first: a write already in progress finishes before full_speed
         // gets the lock, and every later one sees the latch.
         self.latched.store(true, Ordering::SeqCst);
-        self.full_speed();
+        self.full_speed()
     }
 
     fn release(&self, channel: &PwmChannel) -> Result<(), ActuatorError> {
@@ -641,7 +644,7 @@ mod tests {
             .chip
             .add_pwm(1, 60, 5)
             .expect("firmware grabs it back");
-        actuator.full_speed();
+        actuator.full_speed().expect("full speed");
         assert_eq!(bench.hardware(), (1, 255));
 
         // Without the latch, normal control may resume.
@@ -656,7 +659,7 @@ mod tests {
         let bench = Bench::new();
         let actuator = bench.actuator();
         actuator.take_control(&bench.channel).expect("take");
-        actuator.latch_full_speed();
+        actuator.latch_full_speed().expect("full speed");
         bench
             .chip
             .add_pwm(1, 60, 5)
@@ -678,7 +681,7 @@ mod tests {
         let actuator = bench.actuator();
         actuator.take_control(&bench.channel).expect("take");
         std::fs::remove_file(bench.channel.pwm_path()).expect("break the duty register");
-        actuator.full_speed();
+        actuator.full_speed().expect("full speed");
         let enable: u8 = attr::read(&bench.channel.enable_path()).expect("read");
         assert_eq!(enable, UNCONTROLLED);
     }
@@ -688,7 +691,10 @@ mod tests {
         let bench = Bench::new();
         let actuator = bench.actuator();
         let _held = actuator.lock();
-        actuator.full_speed();
+        assert!(matches!(
+            actuator.full_speed(),
+            Err(ActuatorError::Unresponsive)
+        ));
     }
 
     #[test]
@@ -798,7 +804,7 @@ mod tests {
             assert!(failures.is_empty(), "{failures:?}");
             assert_eq!(chip.state(&channel.pwm_path()).1, 255);
 
-            actuator.latch_full_speed();
+            actuator.latch_full_speed().expect("full speed");
             actuator.set_duty(&channel, DutyCycle(60)).expect("set");
             std::thread::sleep(LAG);
             assert_eq!(chip.state(&channel.pwm_path()).1, 255);

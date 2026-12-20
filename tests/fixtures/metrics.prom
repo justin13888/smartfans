@@ -10,6 +10,11 @@ smartfans_observing 0
 # HELP smartfans_safety_level 0 is normal, 1 a warning, 2 full speed until restarted.
 # TYPE smartfans_safety_level gauge
 smartfans_safety_level 1
+# HELP smartfans_problems Things that are wrong now, by severity.
+# TYPE smartfans_problems gauge
+smartfans_problems{severity="notice"} 0
+smartfans_problems{severity="warning"} 0
+smartfans_problems{severity="critical"} 0
 # HELP smartfans_config_last_reload_successful Whether the last reload was accepted.
 # TYPE smartfans_config_last_reload_successful gauge
 smartfans_config_last_reload_successful 1

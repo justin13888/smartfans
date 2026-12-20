@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use smartfans::actuator::{Actuator, MockActuator};
 use smartfans::config;
 use smartfans::daemon::{LoopCtx, control_tick};
+use smartfans::health::Health;
 use smartfans::ipc::DaemonState;
 use smartfans::safety::{self, SafetyConfig};
 use smartfans::sensor::{MockHwmonSource, SensorSource};
@@ -85,14 +86,20 @@ fn build_ctx(
     let actuator: Arc<dyn Actuator> = mock.clone();
     let state = Arc::new(RwLock::new(DaemonState::default()));
 
-    let (watchdog, safety_verdict, _thread) =
-        safety::spawn(SafetyConfig::default(), Arc::clone(&actuator), || ()).expect("monitor");
+    let (watchdog, safety_verdict, _thread) = safety::spawn(
+        SafetyConfig::default(),
+        Arc::clone(&actuator),
+        Health::default(),
+        || (),
+    )
+    .expect("monitor");
     let ctx = LoopCtx::build(
         config,
         hwmon_root,
         sensor,
         actuator,
         Arc::clone(&state),
+        Health::default(),
         watchdog,
         safety_verdict,
     )

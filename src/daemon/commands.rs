@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 use crate::config::{self, Config};
-use crate::ipc::{Command, ReloadOutcome, ReloadSource};
+use crate::health::{Health, Severity};
+use crate::ipc::{Command, ReloadOutcome, ReloadSource, Reply};
 use crate::types::{GroupId, unix_millis_now};
 
 use super::characterize::CharacterizationJob;
@@ -37,16 +38,14 @@ pub(super) async fn apply(ctx: &mut LoopCtx, command: Command, source: &ConfigSo
             source: from,
             reply,
         } => {
+            let from_file = from == ReloadSource::FromDisk;
             let outcome = reload(ctx, from, source).await;
-            match &outcome {
-                Ok(()) => tracing::info!("configuration reloaded"),
-                Err(error) => tracing::error!(%error, "reload rejected; nothing has changed"),
-            }
+            report_reload(&ctx.health, &outcome, from_file);
             ctx.last_reload = Some(ReloadOutcome {
                 accepted: outcome.is_ok(),
                 timestamp_ms: unix_millis_now(),
             });
-            let _ = reply.send(outcome);
+            answer(reply, outcome);
         }
         Command::Override {
             group,
@@ -55,7 +54,7 @@ pub(super) async fn apply(ctx: &mut LoopCtx, command: Command, source: &ConfigSo
             reply,
         } => {
             let outcome = set_override(ctx, group, duty_fraction, timeout_secs);
-            let _ = reply.send(outcome);
+            answer(reply, outcome);
         }
         Command::StartCharacterization { params, reply } => {
             let outcome = if ctx.characterization.is_some() {
@@ -64,19 +63,55 @@ pub(super) async fn apply(ctx: &mut LoopCtx, command: Command, source: &ConfigSo
                 let (config, dir) = (&ctx.config, &source.state_dir);
                 CharacterizationJob::start(params, config, &ctx.ctrl_state, dir, Instant::now())
             };
-            let _ = reply.send(outcome.map(|(job, started)| {
-                tracing::info!(csv = %job.csv_path().display(), "characterization started");
+            let outcome = outcome.map(|(job, started)| {
+                let path = job.csv_path().display().to_string();
+                ctx.health.note(
+                    Severity::Notice,
+                    format!("Characterization started: {path}"),
+                );
                 ctx.characterization = Some(job);
                 started
-            }));
+            });
+            answer(reply, outcome);
         }
         // The job writes its last row on the next tick, then goes away.
         Command::CancelCharacterization => {
             if let Some(job) = ctx.characterization.as_mut() {
-                tracing::info!("characterization cancelled");
                 job.cancel();
             }
         }
+    }
+}
+
+/// Answer a command. A client that left no longer cares.
+fn answer<T>(reply: Reply<T>, outcome: Result<T, String>) {
+    drop(reply.send(outcome));
+}
+
+/// Report how a reload went.
+fn report_reload(health: &Health, outcome: &Result<(), String>, from_file: bool) {
+    match (outcome, from_file) {
+        (Ok(()), true) => {
+            health.clear("config-rejected");
+            health.clear("config-unsaved");
+            health.note(Severity::Notice, "Configuration reloaded");
+        }
+        (Ok(()), false) => health.raise(
+            "config-unsaved",
+            Severity::Notice,
+            "The configuration in use came from a client and is lost on a restart",
+            "Save it to the configuration file to keep it, or reload the file to drop it",
+        ),
+        (Err(error), true) => health.raise(
+            "config-rejected",
+            Severity::Warning,
+            format!("The configuration file was rejected, so the old one stays: {error}"),
+            "Fix the file. It is loaded again as soon as it changes",
+        ),
+        (Err(error), false) => health.note(
+            Severity::Notice,
+            format!("A client's configuration was rejected: {error}"),
+        ),
     }
 }
 
@@ -91,8 +126,10 @@ fn set_override(
         return Err(format!("fan group '{group}' not found"));
     }
     let Some(fraction) = fraction else {
-        tracing::info!(%group, "override cleared");
-        ctx.overrides.remove(&group);
+        if ctx.overrides.remove(&group).is_some() {
+            ctx.health
+                .note(Severity::Notice, format!("Override of {group} cancelled"));
+        }
         return Ok(());
     };
     if !(0.0..=1.0).contains(&fraction) {
@@ -102,7 +139,11 @@ fn set_override(
     if lifetime > MAX_OVERRIDE {
         return Err("an override can last at most 24 hours".to_owned());
     }
-    tracing::info!(%group, fraction, secs = lifetime.as_secs(), "override set");
+    let (percent, minutes) = (fraction * 100.0, lifetime.as_secs().div_ceil(60));
+    ctx.health.note(
+        Severity::Notice,
+        format!("{group} pinned to {percent:.0} % for {minutes} min"),
+    );
     let expires_at = Instant::now() + lifetime;
     let pinned = ActiveOverride {
         fraction,

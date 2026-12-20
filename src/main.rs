@@ -13,6 +13,7 @@ use eyre::WrapErr as _;
 use smartfans::actuator::{Actuator, ObservingActuator, RealHwmonActuator};
 use smartfans::config;
 use smartfans::daemon;
+use smartfans::health::{Health, Severity};
 use smartfans::ipc::DaemonState;
 use smartfans::sensor::{RealHwmonSource, SensorSource};
 use tokio::sync::RwLock;
@@ -83,7 +84,8 @@ fn init_tracing(level: &str) {
 fn install_panic_hook(actuator: Arc<dyn Actuator>) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        actuator.latch_full_speed();
+        // The actuator has logged any failure, and more cannot be done here.
+        drop(actuator.latch_full_speed());
         previous(info);
     }));
 }
@@ -123,15 +125,25 @@ async fn main() -> eyre::Result<ExitCode> {
         }
     };
     install_panic_hook(Arc::clone(&actuator));
+    let health = Health::open(args.state_dir.join("events.jsonl"));
     if !actuator.owned_channels().is_empty() {
-        tracing::warn!("the previous run did not stop cleanly; fans at full speed until ready");
-        actuator.full_speed();
+        health.note(
+            Severity::Warning,
+            "The previous run did not stop cleanly. The fans are at full speed until ready",
+        );
+        health.check_full_speed(&actuator.full_speed());
     }
 
-    let outcome = serve(args, Arc::clone(&actuator)).await;
-    if outcome.is_err() {
-        actuator.latch_full_speed();
+    let outcome = serve(args, Arc::clone(&actuator), &health).await;
+    match &outcome {
+        Ok(()) => health.note(Severity::Notice, "Stopped"),
+        Err(error) => {
+            health.check_full_speed(&actuator.latch_full_speed());
+            let text = format!("Stopped because of an error: {error:#}");
+            health.note(Severity::Critical, text);
+        }
     }
+    health.flush();
     outcome.map(|()| ExitCode::SUCCESS)
 }
 
@@ -157,7 +169,7 @@ fn check_config(path: &Path, hwmon_root: Option<&PathBuf>) -> eyre::Result<ExitC
 /// Load the configuration, wait for the hardware and run until told to stop.
 ///
 /// On an error, some channels may already have been taken from the firmware.
-async fn serve(args: Args, actuator: Arc<dyn Actuator>) -> eyre::Result<()> {
+async fn serve(args: Args, actuator: Arc<dyn Actuator>, health: &Health) -> eyre::Result<()> {
     let config_toml = std::fs::read_to_string(&args.config)
         .wrap_err_with(|| format!("reading {}", args.config.display()))?;
     let mut config = config::parse(&config_toml)
@@ -166,18 +178,19 @@ async fn serve(args: Args, actuator: Arc<dyn Actuator>) -> eyre::Result<()> {
         config.daemon.ipc_socket_path = socket;
     }
 
+    let mode = if args.observe { ", only observing" } else { "" };
+    let (version, file) = (smartfans::VERSION, args.config.display());
+    health.note(
+        Severity::Notice,
+        format!("Starting smartfansd {version} with {file}{mode}"),
+    );
+
     let sensor: Arc<dyn SensorSource> = Arc::new(RealHwmonSource::new(&args.hwmon_root));
     let absent = daemon::Absent::for_actuator(actuator.as_ref());
-    daemon::wait_for_hardware(&config, &args.hwmon_root, sensor.as_ref(), absent)
+    daemon::wait_for_hardware(&config, &args.hwmon_root, sensor.as_ref(), absent, health)
         .await
         .wrap_err("looking for the configured hardware")?;
 
-    tracing::info!(
-        config = %args.config.display(),
-        hwmon_root = %args.hwmon_root.display(),
-        observe = args.observe,
-        "starting smartfansd",
-    );
     daemon::run(
         config,
         config_toml,
@@ -189,13 +202,11 @@ async fn serve(args: Args, actuator: Arc<dyn Actuator>) -> eyre::Result<()> {
         sensor,
         actuator,
         Arc::new(RwLock::new(DaemonState::default())),
+        health.clone(),
         CancellationToken::new(),
     )
     .await
-    .wrap_err("the daemon failed")?;
-
-    tracing::info!("smartfansd stopped");
-    Ok(())
+    .wrap_err("the daemon failed")
 }
 
 #[cfg(test)]

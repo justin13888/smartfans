@@ -34,6 +34,13 @@ it.
 To recover, read `journalctl -u smartfansd`, fix the cause, and run
 `systemctl restart smartfansd`.
 
+## Nothing fails quietly
+
+Every problem is reported in four places, each with its reason and what to do:
+`smartfansctl status`, the journal, `systemctl status smartfansd` and the
+metrics. It stays there until it is over. Starts, stops, problems and their ends
+are also kept in `/var/lib/smartfans/events.jsonl`.
+
 ## What it cannot protect against
 
 - **A kernel hang or power fault.** Nothing in user space runs.

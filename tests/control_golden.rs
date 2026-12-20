@@ -11,6 +11,11 @@
 //!
 //! and review the diff as part of the change.
 
+#![expect(
+    clippy::let_underscore_must_use,
+    reason = "writing to a String cannot fail"
+)]
+
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;

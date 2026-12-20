@@ -27,7 +27,13 @@ async fn spawn_server() -> (
     let (commands, inbox) = mpsc::channel(16);
 
     let token = CancellationToken::new();
-    let server = IpcServer::new(socket.clone(), state, config, commands);
+    let server = IpcServer::new(
+        socket.clone(),
+        state,
+        config,
+        commands,
+        smartfans::Health::default(),
+    );
     let server_token = token.clone();
     tokio::spawn(async move {
         let _ = server.run(server_token).await;

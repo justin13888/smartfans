@@ -19,6 +19,13 @@ pub fn watchdog_ping() {
     }
 }
 
+/// Show one line in `systemctl status`.
+pub fn status(text: &str) {
+    if let Err(err) = sd_notify::notify(&[NotifyState::Status(text)]) {
+        tracing::debug!(error = %err, "sd_notify STATUS failed");
+    }
+}
+
 /// Tell systemd the daemon is shutting down.
 pub fn stopping() {
     if let Err(err) = sd_notify::notify(&[NotifyState::Stopping]) {

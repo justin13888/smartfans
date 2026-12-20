@@ -18,6 +18,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::health::HealthReport;
 use crate::telemetry::TelemetryFrame;
 use crate::types::{GroupId, SensorId};
 
@@ -180,6 +181,9 @@ pub struct DaemonState {
     pub tachs: HashMap<GroupId, Option<u32>>,
     /// The binding (maximum-demand) rule's sensor alias per group.
     pub binding_rules: HashMap<GroupId, String>,
+    /// What is wrong, and what happened lately.
+    #[serde(default)]
+    pub health: HealthReport,
     /// Current safety-subsystem status.
     pub safety_status: SafetyStatus,
     /// Active overrides: group → remaining seconds.

@@ -15,7 +15,7 @@ mod outputs;
 mod resolve;
 mod signals;
 pub mod singleton;
-mod sysnotify;
+pub(crate) mod sysnotify;
 mod tick;
 mod watch;
 
@@ -34,6 +34,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::actuator::Actuator;
 use crate::config::{self, Config};
+use crate::health::{Health, Severity};
 use crate::ipc::{Command, DaemonState, IpcServer};
 use crate::safety;
 use crate::sensor::SensorSource;
@@ -118,6 +119,7 @@ pub async fn run(
     sensor: Arc<dyn SensorSource>,
     actuator: Arc<dyn Actuator>,
     state: Arc<RwLock<DaemonState>>,
+    health: Health,
     shutdown: CancellationToken,
 ) -> Result<(), DaemonError> {
     let config = Arc::new(config);
@@ -126,8 +128,9 @@ pub async fn run(
     let (commands, mut inbox) = mpsc::channel::<Command>(32);
 
     let (watchdog, safety_verdict, _monitor) = safety::spawn(
-        resolve::safety_config_from(&config, &sensor.discover()?),
+        resolve::safety_config_from(&config, &sensor.discover()?, &health),
         Arc::clone(&actuator),
+        health.clone(),
         sysnotify::watchdog_ping,
     )?;
 
@@ -137,18 +140,15 @@ pub async fn run(
         Arc::clone(&state),
         Arc::clone(&shared_toml),
         commands.clone(),
+        health.clone(),
     );
-    let ipc_shutdown = shutdown.clone();
-    tokio::spawn(async move {
-        if let Err(err) = ipc.run(ipc_shutdown).await {
-            tracing::error!(error = %err, "ipc server exited with an error");
-        }
-    });
+    tokio::spawn(ipc.run(shutdown.clone()));
 
     tokio::spawn(watch::watch(
         paths.config.clone(),
         Arc::clone(&shared_toml),
         commands.clone(),
+        health.clone(),
     ));
     signals::install(shutdown.clone(), commands)?;
 
@@ -158,6 +158,7 @@ pub async fn run(
         sensor,
         Arc::clone(&actuator),
         Arc::clone(&state),
+        health.clone(),
         watchdog,
         safety_verdict,
     )?;
@@ -177,16 +178,22 @@ pub async fn run(
             _ = interval.tick() => match control_tick(&mut ctx, Instant::now()).await {
                 Ok(()) => {
                     failures = 0;
+                    health.clear("control-loop");
                     if !ready {
                         ready = true;
                         sysnotify::ready();
-                        tracing::info!("smartfansd ready");
+                        health.note(Severity::Notice, "Ready");
                     }
                 }
                 Err(error) => {
                     failures += 1;
-                    tracing::error!(%error, failures, "control tick failed; fans at full speed");
-                    actuator.full_speed();
+                    health.raise(
+                        "control-loop",
+                        Severity::Critical,
+                        format!("The control loop failed, so the fans are at full speed: {error}"),
+                        "It retries a few times, then restarts",
+                    );
+                    health.check_full_speed(&actuator.full_speed());
                     ctx.resume_from_full_speed();
                     if failures >= ctx.config.daemon.max_consecutive_failures {
                         break Err(DaemonError::ControlLoop(error));
@@ -206,7 +213,7 @@ pub async fn run(
 
     sysnotify::stopping();
     if outcome.is_err() {
-        actuator.latch_full_speed();
+        health.check_full_speed(&actuator.latch_full_speed());
         return outcome;
     }
     Ok(actuator.release_all()?)

@@ -27,6 +27,7 @@ pub mod actuator;
 pub mod config;
 pub mod control;
 pub mod daemon;
+pub mod health;
 pub mod hwmon;
 pub mod ipc;
 pub mod safety;
@@ -47,11 +48,12 @@ pub use control::{
     AverageFilter, Controller, ControllerState, HysteresisFilter, Pace, PiecewisePoint, Ramp,
     ResponseCurve,
 };
+pub use health::{Event, Health, HealthReport, Problem, Severity};
 pub use ipc::{
     CharacterizationSnapshot, CharacterizationStatusReport, DaemonState, IpcClient, IpcError,
     IpcServer, Request, Response, SafetyStatus, SensorSnapshot,
 };
-pub use safety::{Assessor, Fault, Heartbeat, SafetyConfig, Severity, Verdict, WatchdogHandle};
+pub use safety::{Assessor, Fault, Heartbeat, SafetyConfig, Verdict, WatchdogHandle};
 pub use sensor::{
     MockHwmonSource, RealHwmonSource, ReplayHwmonSource, SensorDescriptor, SensorError,
     SensorSource,
