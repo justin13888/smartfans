@@ -259,7 +259,7 @@ fn report_absent(resolved: &ResolvedChannels, config: &Config, health: &Health) 
                 "No fan chip for: {}. Duties are only simulated",
                 missing.join(", ")
             ),
-            "Load the board's fan driver, then check with: smartfansctl fans",
+            "Load the board's fan driver, then check with: smartfansctl sensors",
         );
     }
 }

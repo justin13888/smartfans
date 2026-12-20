@@ -28,7 +28,7 @@ dwell_secs = 30
 struct Daemon {
     child: Child,
     socket: PathBuf,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl Drop for Daemon {
@@ -82,11 +82,7 @@ fn start_daemon() -> Daemon {
         assert!(Instant::now() < deadline, "smartfansd never ran a tick");
         std::thread::sleep(Duration::from_millis(50));
     }
-    Daemon {
-        child,
-        socket,
-        _dir: dir,
-    }
+    Daemon { child, socket, dir }
 }
 
 /// A `smartfansctl` command pointed at `socket`.
@@ -117,6 +113,75 @@ fn json_status_is_valid_json() {
     let parsed: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("valid JSON output");
     assert!(parsed["health"]["problems"].is_array());
+}
+
+#[test]
+fn the_exit_code_says_whether_everything_works() {
+    let daemon = start_daemon();
+    ctl(&daemon.socket).arg("status").assert().code(0);
+    // The sensor disappears.
+    let hwmon = daemon.dir.path().join("hwmon");
+    for chip in std::fs::read_dir(hwmon).expect("tree") {
+        let input = chip.expect("entry").path().join("temp1_input");
+        if input.exists() {
+            std::fs::remove_file(input).expect("remove");
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut codes = Vec::new();
+    while codes.last() != Some(&Some(4)) {
+        assert!(Instant::now() < deadline, "{codes:?}");
+        std::thread::sleep(Duration::from_millis(200));
+        let output = ctl(&daemon.socket).arg("status").output().expect("run");
+        codes.push(output.status.code());
+    }
+    ctl(Path::new("/nonexistent"))
+        .arg("status")
+        .assert()
+        .code(1);
+}
+
+/// Run `smartfansctl notify` for a while with this in place of `busctl`, which
+/// is called with the arguments as they would go to the desktop.
+fn notify(daemon: &Daemon, busctl: &str, seconds: &str) -> std::process::Output {
+    let bin = daemon.dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let script = bin.join("busctl");
+    std::fs::write(&script, format!("#!/bin/sh\n{busctl}\n")).expect("script");
+    let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&script, executable).expect("chmod");
+    let path = std::env::var("PATH").expect("PATH");
+    Command::new("timeout")
+        .args([seconds, env!("CARGO_BIN_EXE_smartfansctl"), "--socket"])
+        .arg(&daemon.socket)
+        .arg("notify")
+        .env("PATH", format!("{}:{path}", bin.display()))
+        .output()
+        .expect("run smartfansctl")
+}
+
+#[test]
+fn notify_fails_clearly_without_a_desktop() {
+    let daemon = start_daemon();
+    let output = notify(&daemon, "echo 'no such service' >&2; exit 1", "10");
+    assert_eq!(output.status.code(), Some(1));
+    let error = String::from_utf8_lossy(&output.stderr);
+    for part in ["no notification service", "no such service", "disable"] {
+        assert!(error.contains(part), "{error}");
+    }
+}
+
+#[test]
+fn notify_shows_a_problem() {
+    let daemon = start_daemon();
+    let log = daemon.dir.path().join("calls");
+    // A file that cannot be parsed is a problem, and not one for the fans.
+    std::fs::write(daemon.dir.path().join("config.toml"), "nonsense").expect("write");
+    let busctl = format!("echo \"$*\" >> {}; echo 'u 7'", log.display());
+    notify(&daemon, &busctl, "8");
+    let calls = std::fs::read_to_string(log).expect("calls");
+    assert!(calls.contains("GetServerInformation"), "{calls}");
+    assert!(calls.contains("configuration file was rejected"), "{calls}");
 }
 
 #[test]

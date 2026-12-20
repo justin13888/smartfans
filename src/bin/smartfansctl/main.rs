@@ -3,20 +3,18 @@
 //! A thin shim over [`smartfans::ipc::IpcClient`]: it sends a single request,
 //! prints the response, and exits.
 
-#![expect(
-    clippy::let_underscore_must_use,
-    reason = "writing to a String cannot fail"
-)]
-
 mod inventory;
+mod notify;
+mod status;
+mod watch;
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use smartfans::health::HealthReport;
-use smartfans::ipc::{DaemonState, IpcClient, IpcError};
+use smartfans::client::{age_by_clock, judge};
+use smartfans::ipc::{IpcClient, IpcError};
 use smartfans::types::GroupId;
 
 /// Control the smartfans daemon.
@@ -37,8 +35,20 @@ struct Cli {
 /// A `smartfansctl` subcommand.
 #[derive(Debug, Subcommand)]
 enum CliCommand {
-    /// Show the current daemon status.
+    /// Show what the daemon sees and does.
+    ///
+    /// Exits with 0 if everything works, 3 if there is a problem, 4 if the fans
+    /// may not follow the heat, and 1 if the daemon cannot be reached.
     Status,
+    /// Print everything that happens, until interrupted.
+    ///
+    /// With --json, prints every message the daemon sends.
+    Watch,
+    /// Show a desktop notification when something goes wrong, until interrupted.
+    ///
+    /// Run it as a service with
+    /// `systemctl --user enable --now smartfans-notify`.
+    Notify,
     /// List this machine's temperature sensors and fan channels.
     ///
     /// Reads sysfs directly, so it works before the daemon is configured.
@@ -121,7 +131,7 @@ enum CharacterizeAction {
 #[tokio::main]
 async fn main() -> ExitCode {
     match run().await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(message) => {
             eprintln!("Error: {message}");
             ExitCode::FAILURE
@@ -130,32 +140,40 @@ async fn main() -> ExitCode {
 }
 
 /// Execute the parsed command, returning a clean error message on failure.
-async fn run() -> Result<(), String> {
+async fn run() -> Result<ExitCode, String> {
     let cli = Cli::parse();
     if let CliCommand::Sensors { hwmon_root } = &cli.command {
         print!(
             "{}",
             inventory::render(hwmon_root).map_err(|err| err.to_string())?
         );
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
     let socket = cli.socket.unwrap_or_else(smartfans::ipc::default_socket);
+    match cli.command {
+        CliCommand::Watch => return watch::run(socket, cli.json).await,
+        CliCommand::Notify => return notify::run(socket).await,
+        _ => {}
+    }
     let mut client = IpcClient::connect(&socket, "smartfansctl")
         .await
         .map_err(|err| describe_ipc_error(&err, &socket))?;
     let map_err = |err: IpcError| describe_ipc_error(&err, &socket);
 
     match cli.command {
-        CliCommand::Sensors { .. } => {}
+        // Handled above.
+        CliCommand::Sensors { .. } | CliCommand::Watch | CliCommand::Notify => {}
         CliCommand::Status => {
             let (state, health) = client.get_state().await.map_err(map_err)?;
+            let verdict = judge(&state, &health, age_by_clock(&state));
             if cli.json {
                 let both = serde_json::json!({ "state": state, "health": health });
                 let json = serde_json::to_string_pretty(&both).map_err(|err| err.to_string())?;
                 println!("{json}");
             } else {
-                print!("{}", render_status(&state, &health));
+                print!("{}", status::render(&state, &health, &verdict));
             }
+            return Ok(status::exit_code(&verdict));
         }
         CliCommand::Config {
             action: ConfigAction::Get,
@@ -242,7 +260,7 @@ async fn run() -> Result<(), String> {
             }
         },
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Translate an [`IpcError`] into the user-facing message documented for the
@@ -264,62 +282,9 @@ fn describe_ipc_error(err: &IpcError, socket: &Path) -> String {
     }
 }
 
-/// Render the human-readable `status` output.
-fn render_status(state: &DaemonState, health: &HealthReport) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    if state.tick == 0 {
-        let _ = writeln!(out, "The daemon is starting.");
-    }
-    let names = state.sensors.iter().map(|sensor| sensor.name.len());
-    let names = names.chain(state.groups.iter().map(|group| group.id.0.len()));
-    let width = names.max().unwrap_or(0);
-
-    let _ = writeln!(out, "Temperatures");
-    for sensor in &state.sensors {
-        let value = sensor
-            .value
-            .map_or_else(|| "failed".to_owned(), |value| format!("{value:.1} °C"));
-        let cooled_by = state.cooled_by(&sensor.name);
-        let cooled_by: Vec<_> = cooled_by.iter().map(|group| group.id.0.as_str()).collect();
-        let _ = writeln!(
-            out,
-            "  {:<width$}  {value:>8}  limit {:.0} °C, cooled by {}",
-            sensor.name,
-            sensor.limit,
-            cooled_by.join(", "),
-        );
-    }
-    let _ = writeln!(out, "\nFans");
-    for group in &state.groups {
-        let speed = match group.rpm {
-            Some(rpm) => format!("{rpm} RPM"),
-            None if group.has_tach => "no RPM".to_owned(),
-            None => String::new(),
-        };
-        let _ = writeln!(
-            out,
-            "  {:<width$}  {:>6.0} %  {speed:>8}  {}",
-            group.id.0,
-            group.duty * 100.0,
-            group.reason(),
-        );
-    }
-    let _ = writeln!(out, "\n{}", health.summary());
-    for problem in &health.problems {
-        let _ = writeln!(out, "  {}\n    {}", problem.message, problem.remedy);
-    }
-    if state.observing {
-        let _ = writeln!(out, "Only observing: the firmware controls the fans");
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use smartfans::health::Severity;
-    use smartfans::testkit::sample_state;
 
     #[test]
     fn status_command_parses() {
@@ -362,27 +327,5 @@ mod tests {
             cli.command,
             CliCommand::Override { cancel: true, .. },
         ));
-    }
-
-    #[test]
-    fn status_shows_every_sensor_and_why_each_fan_runs() {
-        let health = smartfans::Health::default();
-        health.raise("k", Severity::Warning, "A disk failed", "Replace it");
-        assert_eq!(
-            render_status(&sample_state(), &health.report()),
-            "\
-Temperatures
-  cpu     81.5 °C  limit 95 °C, cooled by front, rear
-  disk     failed  limit 83 °C, cooled by front
-
-Fans
-  front      50 %   900 RPM  rising to 63 % for cpu
-  rear       25 %            pinned for 10 more min
-
-A disk failed
-  A disk failed
-    Replace it
-"
-        );
     }
 }

@@ -77,11 +77,19 @@ sudo usermod -aG smartfans "$USER"                # log in again to use the clie
 
 Stopping the service gives the fans back to the firmware.
 
+On a desktop, turn on notifications too, so that you hear about a failed fan or
+sensor without looking:
+
+```sh
+systemctl --user enable --now smartfans-notify
+```
+
 ## Use
 
 ```sh
 smartfans-tui                                     # live view
-smartfansctl status                               # the same, once
+smartfansctl status                               # the same, once; fails if something is wrong
+smartfansctl watch                                # every event as it happens
 smartfansctl override front_intake 60             # hold 60% for an hour
 smartfansctl override front_intake --cancel
 smartfansctl reload                               # after editing the configuration

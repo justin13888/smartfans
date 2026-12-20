@@ -445,7 +445,7 @@ fn an_unclean_stop_is_on_record() {
     let mut rig = Rig::start();
     rig.kill();
     rig.restart();
-    rig.wait_for_status("Everything works");
+    rig.wait_for_status("ALL GOOD");
     let events = fs::read_to_string(rig.dir.path().join("state/events.jsonl")).expect("events");
     assert!(events.contains("did not stop cleanly"), "{events}");
 }
@@ -524,7 +524,7 @@ fn observe_mode_never_writes_to_the_hardware() {
             thread::sleep(Duration::from_millis(50));
         }
     };
-    wait_for_status("Only observing");
+    wait_for_status("ONLY OBSERVING");
     cpu.add_temp(1, Some("Tctl"), 96_000).expect("overheat");
     wait_for_status("would be at full speed until a restart");
     daemon.0.kill().expect("kill");

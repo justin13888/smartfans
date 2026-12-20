@@ -81,6 +81,18 @@ impl History {
         extend(&mut self.rpms, before, rpms);
     }
 
+    /// Add a new frame, as [`RingBuffer::push`] does, and forget what is older
+    /// than `secs`.
+    pub fn extend(&mut self, frame: &TelemetryFrame, secs: u32) {
+        if let Some(last) = self.times_ms.last()
+            && (*last..last + MIN_GAP_MS).contains(&frame.timestamp_ms)
+        {
+            return;
+        }
+        self.push(frame);
+        self.forget_before(frame.timestamp_ms.saturating_sub(u64::from(secs) * 1_000));
+    }
+
     /// Forget everything before a time.
     pub fn forget_before(&mut self, oldest_ms: u64) {
         let stale = self.times_ms.iter().take_while(|at| **at < oldest_ms);

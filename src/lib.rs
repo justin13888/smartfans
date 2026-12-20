@@ -24,6 +24,7 @@
 pub const VERSION: &str = env!("SMARTFANS_VERSION");
 
 pub mod actuator;
+pub mod client;
 pub mod config;
 pub mod control;
 pub mod daemon;

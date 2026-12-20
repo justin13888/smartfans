@@ -22,7 +22,16 @@ sd-notify = "0.5.0"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 thiserror = "2.0.18"
-tokio = { version = "1.51.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.51.1", features = [
+  "io-util",
+  "macros",
+  "net",
+  "process",
+  "rt-multi-thread",
+  "signal",
+  "sync",
+  "time",
+] }
 tokio-util = "0.7.18"
 toml = "1.1.2"
 tracing = "0.1.44"
@@ -67,6 +76,7 @@ assets = [
   { source = "target/release/smartfans-tui", dest = "/usr/bin/smartfans-tui", mode = "755" },
   { source = "dist/smartfansd.service", dest = "/usr/lib/systemd/system/smartfansd.service", mode = "644" },
   { source = "dist/smartfans-observe.service", dest = "/usr/lib/systemd/user/smartfans-observe.service", mode = "644" },
+  { source = "dist/smartfans-notify.service", dest = "/usr/lib/systemd/user/smartfans-notify.service", mode = "644" },
   { source = "dist/smartfans.sysusers", dest = "/usr/lib/sysusers.d/smartfans.conf", mode = "644" },
   { source = "dist/config.example.toml", dest = "/usr/share/smartfans/config.example.toml", mode = "644" },
   { source = "README.md", dest = "/usr/share/doc/smartfans/README.md", mode = "644", doc = true },

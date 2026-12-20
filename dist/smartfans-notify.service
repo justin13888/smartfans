@@ -1,0 +1,23 @@
+# Desktop notifications when something is wrong with the fans. Off by default:
+#
+#   systemctl --user enable --now smartfans-notify
+#
+# It needs a notification service, which every desktop has. Without one it fails
+# and says so.
+[Unit]
+Description=Notifications about smartfans
+Documentation=https://github.com/justin13888/smartfans
+PartOf=graphical-session.target
+After=graphical-session.target
+# The desktop may take a moment to start, but a machine without one never will.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/bin/smartfansctl notify
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=graphical-session.target
