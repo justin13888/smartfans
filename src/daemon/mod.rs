@@ -125,7 +125,7 @@ pub async fn run(
 
     let (commands, mut inbox) = mpsc::channel::<Command>(32);
 
-    let (watchdog, safety_status, _monitor) = safety::spawn(
+    let (watchdog, safety_verdict, _monitor) = safety::spawn(
         resolve::safety_config_from(&config, &sensor.discover()?),
         Arc::clone(&actuator),
         sysnotify::watchdog_ping,
@@ -159,7 +159,7 @@ pub async fn run(
         Arc::clone(&actuator),
         Arc::clone(&state),
         watchdog,
-        safety_status,
+        safety_verdict,
     )?;
 
     let source = ConfigSource {

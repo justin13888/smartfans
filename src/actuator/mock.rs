@@ -16,7 +16,7 @@ pub struct MockActuator {
     /// The most recent duty written to each channel.
     duties: Mutex<HashMap<PwmChannel, DutyCycle>>,
     /// Canned tachometer responses, keyed by channel.
-    tach_values: HashMap<PwmChannel, Option<Rpm>>,
+    tach_values: HashMap<PwmChannel, Rpm>,
     /// Whether [`Actuator::release_all`] has been called at least once.
     released_all: Mutex<bool>,
     /// Whether full speed is latched.
@@ -26,7 +26,7 @@ pub struct MockActuator {
 impl MockActuator {
     /// Construct with a set of canned tachometer responses.
     #[must_use]
-    pub fn new(tach_values: HashMap<PwmChannel, Option<Rpm>>) -> Self {
+    pub fn new(tach_values: HashMap<PwmChannel, Rpm>) -> Self {
         Self {
             owned: Mutex::new(HashSet::new()),
             duties: Mutex::new(HashMap::new()),
@@ -36,7 +36,7 @@ impl MockActuator {
         }
     }
 
-    /// Construct with no tachometer data (every `tach` call returns `None`).
+    /// Construct with no tachometer data (every `tach` call fails).
     #[must_use]
     pub fn empty() -> Self {
         Self::new(HashMap::new())
@@ -141,8 +141,13 @@ impl Actuator for MockActuator {
         Ok(())
     }
 
-    fn tach(&self, channel: &PwmChannel) -> Option<Rpm> {
-        self.tach_values.get(channel).copied().flatten()
+    fn tach(&self, channel: &PwmChannel) -> Result<Rpm, ActuatorError> {
+        self.tach_values
+            .get(channel)
+            .copied()
+            .ok_or_else(|| ActuatorError::NotOwned {
+                channel: channel.clone(),
+            })
     }
 
     fn owned_channels(&self) -> Vec<PwmChannel> {
@@ -189,11 +194,11 @@ mod tests {
     #[test]
     fn tach_returns_canned_values() {
         let mut tachs = HashMap::new();
-        tachs.insert(channel(), Some(Rpm(900)));
+        tachs.insert(channel(), Rpm(900));
         let actuator = MockActuator::new(tachs);
-        assert_eq!(actuator.tach(&channel()), Some(Rpm(900)));
+        assert_eq!(actuator.tach(&channel()).expect("canned"), Rpm(900));
         let other = PwmChannel::new("/sys/class/hwmon/hwmon3", 9);
-        assert_eq!(actuator.tach(&other), None);
+        assert!(actuator.tach(&other).is_err());
     }
 
     #[test]

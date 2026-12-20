@@ -19,6 +19,7 @@ be too low, and not the firmware's curve, which usually ignores drives.
 | The daemon hangs | The watchdog kills it, then as above |
 | It cannot start, for example on a bad configuration | Full speed; systemd keeps retrying |
 | A reload is invalid | Rejected; the old configuration stays |
+| A fan's tachometer cannot be read five times in a row | Warning only |
 | A fan stalls or does not speed up | Warning only; the other fans still follow the heat |
 | The disk fills up | Logging stops; control continues |
 | **A clean stop** | The firmware gets its original settings back |

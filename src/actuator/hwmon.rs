@@ -205,8 +205,8 @@ impl Actuator for RealHwmonActuator {
             .map_err(ActuatorError::Record)
     }
 
-    fn tach(&self, channel: &PwmChannel) -> Option<Rpm> {
-        attr::read(&channel.tach_path()).ok().map(Rpm)
+    fn tach(&self, channel: &PwmChannel) -> Result<Rpm, ActuatorError> {
+        Ok(Rpm(attr::read(&channel.tach_path())?))
     }
 
     fn owned_channels(&self) -> Vec<PwmChannel> {
@@ -510,10 +510,11 @@ mod tests {
     }
 
     #[test]
-    fn a_fan_without_a_tachometer_has_no_speed() {
+    fn an_unreadable_tachometer_is_an_error() {
         let bench = Bench::new();
         let actuator = bench.actuator();
-        assert_eq!(actuator.tach(&bench.channel), Some(Rpm(1_200)));
-        assert_eq!(actuator.tach(&PwmChannel::new(bench.chip.dir(), 2)), None);
+        assert_eq!(actuator.tach(&bench.channel).expect("read"), Rpm(1_200));
+        let absent = PwmChannel::new(bench.chip.dir(), 2);
+        assert!(actuator.tach(&absent).is_err());
     }
 }

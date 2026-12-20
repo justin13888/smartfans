@@ -10,8 +10,8 @@ use tokio::sync::{RwLock, watch};
 use crate::actuator::Actuator;
 use crate::config::Config;
 use crate::control::{Controller, ControllerState};
-use crate::ipc::{DaemonState, ReloadOutcome, SafetyStatus};
-use crate::safety::WatchdogHandle;
+use crate::ipc::{DaemonState, ReloadOutcome};
+use crate::safety::{Verdict, WatchdogHandle};
 use crate::sensor::{SensorSource, SensorSpec};
 use crate::telemetry::RingBuffer;
 use crate::types::{GroupId, PwmChannel, Rpm, SensorId};
@@ -57,12 +57,14 @@ pub struct LoopCtx {
     pub(crate) state: Arc<RwLock<DaemonState>>,
     /// Heartbeat sender to the safety monitor.
     pub(crate) watchdog: WatchdogHandle,
-    /// Current safety status, published by the safety monitor.
-    pub(crate) safety_status: watch::Receiver<SafetyStatus>,
+    /// What the safety monitor currently finds wrong.
+    pub(crate) safety_verdict: watch::Receiver<Verdict>,
     /// Active duty overrides per group.
     pub(crate) overrides: HashMap<GroupId, ActiveOverride>,
     /// Consecutive read-failure count per sensor.
     pub(crate) miss_counts: HashMap<SensorId, u32>,
+    /// Consecutive read-failure count per fan group with a tachometer.
+    pub(crate) tach_misses: HashMap<GroupId, u32>,
     /// The previous tick's tachometer readings (for the heartbeat).
     pub(crate) last_tachs: HashMap<GroupId, Option<Rpm>>,
     /// Channels whose write failed or was undone on the previous tick.
@@ -86,7 +88,7 @@ impl LoopCtx {
         actuator: Arc<dyn Actuator>,
         state: Arc<RwLock<DaemonState>>,
         watchdog: WatchdogHandle,
-        safety_status: watch::Receiver<SafetyStatus>,
+        safety_verdict: watch::Receiver<Verdict>,
     ) -> Result<Self, DaemonError> {
         let absent = Absent::for_actuator(actuator.as_ref());
         let resolved = resolve_channels(&config, hwmon_root, absent)?;
@@ -117,9 +119,10 @@ impl LoopCtx {
             config,
             state,
             watchdog,
-            safety_status,
+            safety_verdict,
             overrides: HashMap::new(),
             miss_counts: HashMap::new(),
+            tach_misses: HashMap::new(),
             last_tachs: HashMap::new(),
             bad_writes: Vec::new(),
             characterization: None,
@@ -164,6 +167,7 @@ impl LoopCtx {
         self.sensor.watch(&watched(&config));
         self.miss_counts
             .retain(|id, _| config.rules.iter().any(|rule| rule.sensor_id == *id));
+        self.tach_misses.clear();
         if config.telemetry != self.config.telemetry {
             self.outputs = Outputs::open(&config.telemetry);
         }

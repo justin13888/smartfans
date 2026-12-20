@@ -55,8 +55,8 @@ impl Actuator for ObservingActuator {
         Ok(())
     }
 
-    fn tach(&self, channel: &PwmChannel) -> Option<Rpm> {
-        attr::read(&channel.tach_path()).ok().map(Rpm)
+    fn tach(&self, channel: &PwmChannel) -> Result<Rpm, ActuatorError> {
+        Ok(Rpm(attr::read(&channel.tach_path())?))
     }
 
     fn owned_channels(&self) -> Vec<PwmChannel> {

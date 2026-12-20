@@ -1,5 +1,6 @@
 //! [`Assessor`] — decides what is wrong, given what the control loop reports.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -65,17 +66,35 @@ impl Assessor {
         self.config = config;
     }
 
-    /// Return the most serious fault in a heartbeat.
-    pub fn assess(&mut self, heartbeat: &Heartbeat) -> Option<Fault> {
+    /// Return every fault in a heartbeat, the most serious first.
+    pub fn assess(&mut self, heartbeat: &Heartbeat) -> Vec<Fault> {
         let stalls = self.stalls(heartbeat);
         let unresponsive = self.unresponsive(heartbeat);
         let lost_control = self.lost_control(heartbeat);
-        self.hard_limits(heartbeat)
+        let mut faults: Vec<_> = self
+            .hard_limits(heartbeat)
             .chain(self.lost_sensors(heartbeat))
             .chain(lost_control)
+            .chain(self.lost_tachs(heartbeat))
             .chain(unresponsive)
             .chain(stalls)
-            .max_by_key(Fault::severity)
+            .collect();
+        // Maps iterate in no particular order, and a list that keeps changing
+        // order cannot be read.
+        faults.sort_by_cached_key(|fault| (Reverse(fault.severity()), fault.to_string()));
+        faults
+    }
+
+    /// Tachometers that have stopped answering.
+    fn lost_tachs<'a>(&'a self, heartbeat: &'a Heartbeat) -> impl Iterator<Item = Fault> + 'a {
+        heartbeat
+            .tach_misses
+            .iter()
+            .filter(|(_, misses)| **misses >= self.config.max_sensor_misses)
+            .map(|(group, misses)| Fault::TachLost {
+                group: group.clone(),
+                misses: *misses,
+            })
     }
 
     /// Sensors at or past their hard limit.
@@ -210,13 +229,17 @@ mod tests {
         heartbeat
     }
 
+    /// The only fault in a heartbeat.
+    fn only(mut faults: Vec<Fault>) -> Option<Fault> {
+        assert!(faults.len() <= 1, "{faults:?}");
+        faults.pop()
+    }
+
     #[test]
     fn reaching_the_hard_limit_is_critical() {
         let now = Instant::now();
-        assert_eq!(assessor().assess(&with_temperature(now, 94.9)), None);
-        let fault = assessor()
-            .assess(&with_temperature(now, 95.0))
-            .expect("fault");
+        assert_eq!(assessor().assess(&with_temperature(now, 94.9)), []);
+        let fault = only(assessor().assess(&with_temperature(now, 95.0))).expect("fault");
         assert_eq!(fault.severity(), Severity::Critical);
     }
 
@@ -224,10 +247,10 @@ mod tests {
     fn a_sensor_is_lost_after_the_configured_misses() {
         let mut heartbeat = Heartbeat::empty(Instant::now());
         heartbeat.sensor_misses.insert(SensorId::from("cpu"), 4);
-        assert_eq!(assessor().assess(&heartbeat), None);
+        assert_eq!(assessor().assess(&heartbeat), []);
         heartbeat.sensor_misses.insert(SensorId::from("cpu"), 5);
         assert!(matches!(
-            assessor().assess(&heartbeat),
+            only(assessor().assess(&heartbeat)),
             Some(Fault::SensorLost { misses: 5, .. })
         ));
     }
@@ -237,11 +260,11 @@ mod tests {
         let mut assessor = assessor();
         let start = Instant::now();
         let later = start + Duration::from_secs(10);
-        assert_eq!(assessor.assess(&with_fan(start, 0, 150)), None);
-        let fault = assessor.assess(&with_fan(later, 0, 150)).expect("stalled");
+        assert_eq!(assessor.assess(&with_fan(start, 0, 150)), []);
+        let fault = only(assessor.assess(&with_fan(later, 0, 150))).expect("stalled");
         assert_eq!(fault.severity(), Severity::Warning);
-        assert_eq!(assessor.assess(&with_fan(later, 600, 150)), None);
-        assert_eq!(assessor.assess(&with_fan(later, 0, 150)), None);
+        assert_eq!(assessor.assess(&with_fan(later, 600, 150)), []);
+        assert_eq!(assessor.assess(&with_fan(later, 0, 150)), []);
     }
 
     #[test]
@@ -250,7 +273,7 @@ mod tests {
         let start = Instant::now();
         assessor.assess(&with_fan(start, 0, 30));
         let later = start + Duration::from_secs(60);
-        assert_eq!(assessor.assess(&with_fan(later, 0, 30)), None);
+        assert_eq!(assessor.assess(&with_fan(later, 0, 30)), []);
     }
 
     #[test]
@@ -258,13 +281,13 @@ mod tests {
         let mut assessor = assessor();
         let start = Instant::now();
         let after = |secs| start + Duration::from_secs(secs);
-        assert_eq!(assessor.assess(&with_fan(after(0), 900, 80)), None);
-        assert_eq!(assessor.assess(&with_fan(after(1), 910, 160)), None);
+        assert_eq!(assessor.assess(&with_fan(after(0), 900, 80)), []);
+        assert_eq!(assessor.assess(&with_fan(after(1), 910, 160)), []);
         assert!(matches!(
-            assessor.assess(&with_fan(after(11), 905, 160)),
+            only(assessor.assess(&with_fan(after(11), 905, 160))),
             Some(Fault::Unresponsive { .. })
         ));
-        assert_eq!(assessor.assess(&with_fan(after(12), 1_500, 160)), None);
+        assert_eq!(assessor.assess(&with_fan(after(12), 1_500, 160)), []);
     }
 
     #[test]
@@ -274,7 +297,7 @@ mod tests {
         let mut bad_write = |secs| {
             let mut heartbeat = Heartbeat::empty(start + Duration::from_secs(secs));
             heartbeat.bad_writes = vec![PwmChannel::new("/fake/hwmon0", 1)];
-            assessor.assess(&heartbeat)
+            only(assessor.assess(&heartbeat))
         };
         for secs in [0, 30, 60, 90, 120, 121, 122] {
             assert_eq!(bad_write(secs), None);
@@ -285,16 +308,21 @@ mod tests {
     }
 
     #[test]
-    fn a_warning_does_not_hide_a_critical_fault() {
+    fn every_fault_is_reported_the_worst_first() {
         let mut assessor = assessor();
         let start = Instant::now();
         assessor.assess(&with_fan(start, 0, 150));
         let mut both = with_fan(start + Duration::from_secs(30), 0, 150);
         both.sensor_values
             .insert(SensorId::from("cpu"), Celsius(99.0));
+        both.tach_misses.insert(GroupId::from("rear"), 5);
         assert!(matches!(
-            assessor.assess(&both),
-            Some(Fault::HardLimit { .. })
+            assessor.assess(&both)[..],
+            [
+                Fault::HardLimit { .. },
+                Fault::Stalled { .. },
+                Fault::TachLost { misses: 5, .. }
+            ]
         ));
     }
 
@@ -302,11 +330,11 @@ mod tests {
     fn new_limits_apply_to_the_next_heartbeat() {
         let mut assessor = assessor();
         let now = Instant::now();
-        assert_eq!(assessor.assess(&with_temperature(now, 85.0)), None);
+        assert_eq!(assessor.assess(&with_temperature(now, 85.0)), []);
         assessor.reconfigure(SafetyConfig {
             hard_limits: HashMap::from([(SensorId::from("cpu"), Celsius(80.0))]),
             ..SafetyConfig::default()
         });
-        assert!(assessor.assess(&with_temperature(now, 85.0)).is_some());
+        assert_eq!(assessor.assess(&with_temperature(now, 85.0)).len(), 1);
     }
 }

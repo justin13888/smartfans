@@ -8,9 +8,8 @@ use std::time::Instant;
 use tokio::sync::watch;
 
 use crate::actuator::Actuator;
-use crate::ipc::SafetyStatus;
 
-use super::{Assessor, Fault, Heartbeat, SafetyConfig, Severity};
+use super::{Assessor, Fault, Heartbeat, SafetyConfig, Severity, Verdict};
 
 /// Heartbeats that may queue before the loop starts dropping them.
 const QUEUE: usize = 32;
@@ -78,13 +77,9 @@ pub fn spawn(
     config: SafetyConfig,
     actuator: Arc<dyn Actuator>,
     keep_alive: impl Fn() + Send + 'static,
-) -> std::io::Result<(
-    WatchdogHandle,
-    watch::Receiver<SafetyStatus>,
-    JoinHandle<()>,
-)> {
+) -> std::io::Result<(WatchdogHandle, watch::Receiver<Verdict>, JoinHandle<()>)> {
     let (sender, receiver) = sync_channel(QUEUE);
-    let (status_tx, status_rx) = watch::channel(SafetyStatus::Ok);
+    let (verdict_tx, verdict_rx) = watch::channel(Verdict::default());
     let thread = std::thread::Builder::new()
         .name("safety".to_owned())
         .spawn(move || {
@@ -92,11 +87,11 @@ pub fn spawn(
                 Assessor::new(config),
                 actuator.as_ref(),
                 &receiver,
-                &status_tx,
+                &verdict_tx,
                 keep_alive,
             )
         })?;
-    Ok((WatchdogHandle { sender }, status_rx, thread))
+    Ok((WatchdogHandle { sender }, verdict_rx, thread))
 }
 
 /// Judge heartbeats until every handle is dropped.
@@ -104,14 +99,14 @@ fn run(
     mut assessor: Assessor,
     actuator: &dyn Actuator,
     messages: &Receiver<Message>,
-    status: &watch::Sender<SafetyStatus>,
+    verdict: &watch::Sender<Verdict>,
     keep_alive: impl Fn(),
 ) {
     let mut last = Instant::now();
     let mut deadline = last + assessor.config().heartbeat_timeout;
     loop {
         let wait = deadline.saturating_duration_since(Instant::now());
-        let fault = match messages.recv_timeout(wait) {
+        let faults = match messages.recv_timeout(wait) {
             Ok(Message::Heartbeat(heartbeat)) => {
                 keep_alive();
                 last = heartbeat.at;
@@ -126,48 +121,54 @@ fn run(
             Err(RecvTimeoutError::Timeout) => {
                 let now = Instant::now();
                 deadline = now + assessor.config().heartbeat_timeout;
-                Some(Fault::LoopSilent(now.saturating_duration_since(last)))
+                vec![Fault::LoopSilent(now.saturating_duration_since(last))]
             }
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        act(fault, actuator, status);
+        act(faults, actuator, verdict);
     }
 }
 
-/// Apply and publish a verdict. A latched failure is never downgraded.
-fn act(fault: Option<Fault>, actuator: &dyn Actuator, status: &watch::Sender<SafetyStatus>) {
-    if matches!(*status.borrow(), SafetyStatus::FullSpeed { .. }) {
-        return;
+/// Act on the faults found and publish them. A latched failure stays latched,
+/// but what else is wrong is still reported.
+fn act(faults: Vec<Fault>, actuator: &dyn Actuator, verdict: &watch::Sender<Verdict>) {
+    let previous = verdict.borrow().clone();
+    let is_in = |fault: &Fault, list: &[Fault]| list.iter().any(|other| fault.continues(other));
+    let critical = faults
+        .iter()
+        .find(|fault| fault.severity() == Severity::Critical);
+    if previous.latched.is_none() && critical.is_some() {
+        actuator.latch_full_speed();
     }
-    let next = match fault {
-        None => SafetyStatus::Ok,
-        Some(fault) if fault.severity() == Severity::Warning => SafetyStatus::Warning {
-            message: fault.to_string(),
-        },
-        Some(fault) => {
-            actuator.latch_full_speed();
-            tracing::error!(%fault, "forcing every fan to full speed until restarted");
-            SafetyStatus::FullSpeed {
-                reason: fault.to_string(),
-            }
+    for fault in &faults {
+        if is_in(fault, &previous.faults) {
+            continue;
         }
+        if fault.severity() == Severity::Critical {
+            tracing::error!("{fault}; every fan is at full speed until restarted");
+        } else {
+            tracing::warn!("{fault}");
+        }
+    }
+    for fault in &previous.faults {
+        if !is_in(fault, &faults) {
+            tracing::info!("no longer the case: {fault}");
+        }
+    }
+    let next = Verdict {
+        latched: previous.latched.clone().or_else(|| critical.cloned()),
+        faults,
     };
-    status.send_if_modified(|current| {
-        // The message carries live numbers; only a change of kind is news.
-        if let (SafetyStatus::Ok, SafetyStatus::Warning { message }) = (&*current, &next) {
-            tracing::warn!(fault = %message, "safety warning");
-        }
-        let changed = *current != next;
-        *current = next;
-        changed
-    });
+    if next != previous {
+        verdict.send_replace(next);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::actuator::MockActuator;
-    use crate::types::{Celsius, DutyCycle, PwmChannel, SensorId};
+    use crate::types::{Celsius, DutyCycle, GroupId, PwmChannel, SensorId};
     use std::collections::HashMap;
     use std::time::Duration;
 
@@ -178,7 +179,7 @@ mod tests {
         Arc<MockActuator>,
         PwmChannel,
         WatchdogHandle,
-        watch::Receiver<SafetyStatus>,
+        watch::Receiver<Verdict>,
     ) {
         let actuator = Arc::new(MockActuator::empty());
         let channel = PwmChannel::new("/fake/hwmon0", 1);
@@ -205,20 +206,32 @@ mod tests {
         let (actuator, channel, handle, mut status) = start(Duration::from_secs(60));
         handle.ping(at_temperature(96.0)).expect("ping");
         status.changed().await.expect("status");
-        assert!(matches!(*status.borrow(), SafetyStatus::FullSpeed { .. }));
+        assert!(status.borrow().latched.is_some());
         assert_eq!(actuator.duty_log()[&channel], DutyCycle::MAX);
 
         // Cooling down changes nothing, and neither does the control loop.
         handle.ping(at_temperature(40.0)).expect("ping");
         actuator.set_duty(&channel, DutyCycle(60)).expect("set");
         assert_eq!(actuator.duty_log()[&channel], DutyCycle::MAX);
+
+        // What is wrong now is still reported next to what latched.
+        let mut blind = at_temperature(40.0);
+        blind.tach_misses.insert(GroupId::from("rear"), 5);
+        handle.ping(blind).expect("ping");
+        let seen =
+            status.wait_for(|verdict| matches!(verdict.faults[..], [Fault::TachLost { .. }]));
+        let reported = seen.await.expect("status").status().to_string();
+        assert!(
+            reported.contains("hard limit") && reported.contains("tachometer"),
+            "{reported}"
+        );
     }
 
     #[tokio::test]
     async fn a_silent_control_loop_latches_full_speed() {
         let (actuator, channel, _handle, mut status) = start(Duration::from_millis(50));
         status.changed().await.expect("status");
-        assert!(matches!(*status.borrow(), SafetyStatus::FullSpeed { .. }));
+        assert!(status.borrow().latched.is_some());
         assert_eq!(actuator.duty_log()[&channel], DutyCycle::MAX);
     }
 
@@ -229,7 +242,7 @@ mod tests {
             spawn(SafetyConfig::default(), actuator, || ()).expect("spawn");
         drop(handle);
         thread.join().expect("clean exit");
-        assert_eq!(*status.borrow(), SafetyStatus::Ok);
+        assert_eq!(*status.borrow(), Verdict::default());
     }
 
     #[test]

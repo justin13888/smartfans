@@ -13,6 +13,7 @@ pub use monitor::{MonitorGone, WatchdogHandle, spawn};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use crate::ipc::SafetyStatus;
 use crate::types::{Celsius, DutyCycle, GroupId, PwmChannel, Rpm, SensorId};
 
 /// What the monitor found wrong.
@@ -51,6 +52,16 @@ pub enum Fault {
         faults: usize,
     },
 
+    /// The tachometer configured for a fan cannot be read, so nobody would
+    /// notice the fan stopping.
+    #[error("the tachometer of fan group {group} has failed {misses} consecutive reads")]
+    TachLost {
+        /// The fan group.
+        group: GroupId,
+        /// Consecutive failed reads.
+        misses: u32,
+    },
+
     /// A fan does not speed up when told to, so its header may ignore us.
     #[error("fan group {group} did not speed up when its duty rose from {from} to {to}")]
     Unresponsive {
@@ -78,11 +89,65 @@ impl Fault {
     pub fn severity(&self) -> Severity {
         match self {
             // The other groups and the hard limits still cover the heat.
-            Self::Stalled { .. } | Self::Unresponsive { .. } => Severity::Warning,
+            Self::Stalled { .. } | Self::Unresponsive { .. } | Self::TachLost { .. } => {
+                Severity::Warning
+            }
             Self::HardLimit { .. }
             | Self::SensorLost { .. }
             | Self::LoopSilent(_)
             | Self::ControlLost { .. } => Severity::Critical,
+        }
+    }
+}
+
+impl Fault {
+    /// Whether this is the same trouble as `other`, only with newer numbers.
+    #[must_use]
+    pub fn continues(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::HardLimit { id: a, .. }, Self::HardLimit { id: b, .. })
+            | (Self::SensorLost { id: a, .. }, Self::SensorLost { id: b, .. }) => a == b,
+            (Self::LoopSilent(_), Self::LoopSilent(_)) => true,
+            (Self::ControlLost { channel: a, .. }, Self::ControlLost { channel: b, .. }) => a == b,
+            (Self::TachLost { group: a, .. }, Self::TachLost { group: b, .. })
+            | (Self::Unresponsive { group: a, .. }, Self::Unresponsive { group: b, .. })
+            | (Self::Stalled { group: a, .. }, Self::Stalled { group: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// The monitor's current opinion.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Verdict {
+    /// The fault that forced full speed until a restart, even if it has passed.
+    pub latched: Option<Fault>,
+    /// Everything wrong right now, most serious first.
+    pub faults: Vec<Fault>,
+}
+
+impl Verdict {
+    /// The same for clients.
+    #[must_use]
+    pub fn status(&self) -> SafetyStatus {
+        let others = self
+            .faults
+            .iter()
+            .filter(|fault| !self.latched.iter().any(|latched| fault.continues(latched)));
+        let all: Vec<_> = self
+            .latched
+            .iter()
+            .chain(others)
+            .map(ToString::to_string)
+            .collect();
+        match (&self.latched, all.is_empty()) {
+            (Some(_), _) => SafetyStatus::FullSpeed {
+                reason: all.join("; "),
+            },
+            (None, false) => SafetyStatus::Warning {
+                message: all.join("; "),
+            },
+            (None, true) => SafetyStatus::Ok,
         }
     }
 }
@@ -105,7 +170,9 @@ pub struct Heartbeat {
     pub sensor_misses: HashMap<SensorId, u32>,
     /// Readings this tick.
     pub sensor_values: HashMap<SensorId, Celsius>,
-    /// Fan speeds, `None` where there is no tachometer.
+    /// Consecutive failed tachometer reads per fan group that has one.
+    pub tach_misses: HashMap<GroupId, u32>,
+    /// Fan speeds, `None` where none could be read.
     pub tachs: HashMap<GroupId, Option<Rpm>>,
     /// Commanded duties.
     pub duties: HashMap<GroupId, DutyCycle>,
@@ -121,6 +188,7 @@ impl Heartbeat {
             at,
             sensor_misses: HashMap::new(),
             sensor_values: HashMap::new(),
+            tach_misses: HashMap::new(),
             tachs: HashMap::new(),
             duties: HashMap::new(),
             bad_writes: Vec::new(),
@@ -131,7 +199,7 @@ impl Heartbeat {
 /// Thresholds for the monitor.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SafetyConfig {
-    /// Consecutive failed reads before a sensor counts as lost.
+    /// Consecutive failed reads before a sensor or tachometer counts as lost.
     pub max_sensor_misses: u32,
     /// Longest acceptable silence from the control loop.
     pub heartbeat_timeout: Duration,

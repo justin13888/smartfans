@@ -5,11 +5,11 @@
 //! (so the monitor reflects this tick's intent), then the duties are written,
 //! telemetry recorded, and the shared [`DaemonState`] snapshot updated.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use crate::config::Config;
-use crate::ipc::{DaemonState, SafetyStatus, SensorSnapshot};
+use crate::ipc::{DaemonState, SensorSnapshot};
 use crate::safety::Heartbeat;
 use crate::telemetry::TelemetryFrame;
 use crate::types::{
@@ -54,7 +54,7 @@ pub async fn control_tick(ctx: &mut LoopCtx, now: Instant) -> Result<(), Control
     let job_outcome = advance_characterization(ctx, now, &readings, &mut commands);
 
     // The actuator enforces this too; here it keeps the reported duties true.
-    if matches!(*ctx.safety_status.borrow(), SafetyStatus::FullSpeed { .. }) {
+    if ctx.safety_verdict.borrow().latched.is_some() {
         commands
             .values_mut()
             .for_each(|duty| *duty = DutyCycle::MAX);
@@ -137,9 +137,11 @@ fn update_miss_counts(
     config: &Config,
     readings: &SensorReadings,
 ) {
-    for rule in &config.rules {
-        let count = miss.entry(rule.sensor_id.clone()).or_insert(0);
-        if readings.contains_key(&rule.sensor_id) {
+    // Several rules may share a sensor, which is still only one miss.
+    let watched: HashSet<_> = config.rules.iter().map(|rule| &rule.sensor_id).collect();
+    for id in watched {
+        let count = miss.entry(id.clone()).or_insert(0);
+        if readings.contains_key(id) {
             *count = 0;
         } else {
             *count += 1;
@@ -209,19 +211,30 @@ fn write_duties(ctx: &mut LoopCtx, commands: &FanCommands) -> Result<(), Control
     }
 }
 
-/// Read each group's tachometer (if it has one configured).
-fn read_tachs(ctx: &LoopCtx) -> HashMap<GroupId, Option<Rpm>> {
-    ctx.resolved
-        .groups
-        .iter()
-        .map(|(group, resolved)| {
-            let tach = resolved
-                .tach
-                .as_ref()
-                .and_then(|channel| ctx.actuator.tach(channel));
-            (group.clone(), tach)
-        })
-        .collect()
+/// Read each group's tachometer, if it has one configured, counting failures
+/// for the safety monitor.
+fn read_tachs(ctx: &mut LoopCtx) -> HashMap<GroupId, Option<Rpm>> {
+    let mut tachs = HashMap::new();
+    for (group, resolved) in &ctx.resolved.groups {
+        let speed = resolved.tach.as_ref().and_then(|channel| {
+            let misses = ctx.tach_misses.entry(group.clone()).or_insert(0);
+            match ctx.actuator.tach(channel) {
+                Ok(rpm) => {
+                    *misses = 0;
+                    Some(rpm)
+                }
+                Err(error) => {
+                    if *misses == 0 {
+                        tracing::warn!("could not read the speed of fan group {group}: {error}");
+                    }
+                    *misses += 1;
+                    None
+                }
+            }
+        });
+        tachs.insert(group.clone(), speed);
+    }
+    tachs
 }
 
 /// Assemble the heartbeat sent to the safety monitor.
@@ -234,6 +247,7 @@ fn build_heartbeat(
     Heartbeat {
         at: now,
         sensor_misses: ctx.miss_counts.clone(),
+        tach_misses: ctx.tach_misses.clone(),
         tachs: ctx.last_tachs.clone(),
         duties: commands.clone(),
         bad_writes: ctx.bad_writes.clone(),
@@ -311,7 +325,7 @@ fn build_daemon_state(
             .iter()
             .map(|(group, sensor)| (group.clone(), alias_for(&ctx.config, sensor)))
             .collect(),
-        safety_status: ctx.safety_status.borrow().clone(),
+        safety_status: ctx.safety_verdict.borrow().status(),
         overrides: ctx
             .overrides
             .iter()
@@ -361,7 +375,8 @@ primary = "front"
 
     #[test]
     fn miss_counts_increment_then_reset() {
-        let cfg = config::parse(CONFIG).expect("config");
+        let second_rule = &CONFIG[CONFIG.find("[[rule]]").expect("rule")..];
+        let cfg = config::parse(&format!("{CONFIG}{second_rule}")).expect("config");
         let mut miss = HashMap::new();
         let id = SensorId::from("k10temp:Tctl");
 
@@ -459,7 +474,7 @@ primary = "front"
             let actuator: Arc<dyn Actuator> = mock.clone();
             let state = Arc::new(RwLock::new(DaemonState::default()));
 
-            let (watchdog, safety_status, _thread) =
+            let (watchdog, safety_verdict, _thread) =
                 safety::spawn(SafetyConfig::default(), Arc::clone(&actuator), || ())
                     .expect("monitor");
             let ctx = LoopCtx::build(
@@ -469,7 +484,7 @@ primary = "front"
                 actuator,
                 Arc::clone(&state),
                 watchdog,
-                safety_status,
+                safety_verdict,
             )
             .expect("build loop context");
             (ctx, mock, state, dir)

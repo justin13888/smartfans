@@ -397,6 +397,23 @@ fn a_fan_the_firmware_will_not_give_up_ends_at_full_speed() {
 }
 
 #[test]
+fn a_tachometer_that_disappears_is_reported() {
+    let config = CONFIG.replace(
+        "floor = 60",
+        "tach_channel = { hwmon = \"nct6798\", fan = 1 }\nfloor = 60",
+    );
+    let rig = Rig::start_with(&config, |_| ());
+    rig.wait_for_control();
+    assert!(!rig.status().contains("tachometer"));
+    fs::remove_file(rig.board.dir().join("fan1_input")).expect("unplug");
+    let deadline = Instant::now() + PATIENCE;
+    while !rig.status().contains("the tachometer of fan group case") {
+        assert!(Instant::now() < deadline, "{}", rig.status());
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
 fn losing_a_sensor_latches_full_speed() {
     let rig = Rig::start();
     fs::remove_file(rig.cpu.dir().join("temp1_input")).expect("unplug");

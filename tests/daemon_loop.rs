@@ -85,7 +85,7 @@ fn build_ctx(
     let actuator: Arc<dyn Actuator> = mock.clone();
     let state = Arc::new(RwLock::new(DaemonState::default()));
 
-    let (watchdog, safety_status, _thread) =
+    let (watchdog, safety_verdict, _thread) =
         safety::spawn(SafetyConfig::default(), Arc::clone(&actuator), || ()).expect("monitor");
     let ctx = LoopCtx::build(
         config,
@@ -94,7 +94,7 @@ fn build_ctx(
         actuator,
         Arc::clone(&state),
         watchdog,
-        safety_status,
+        safety_verdict,
     )
     .expect("build loop context");
     (ctx, mock, state)

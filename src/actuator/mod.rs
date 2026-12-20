@@ -156,9 +156,12 @@ pub trait Actuator: Send + Sync {
         outcome
     }
 
-    /// A channel's fan speed, or `None` if it has no readable tachometer, as
-    /// is normal behind a splitter.
-    fn tach(&self, channel: &PwmChannel) -> Option<Rpm>;
+    /// Read a tachometer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ActuatorError`] if it cannot be read.
+    fn tach(&self, channel: &PwmChannel) -> Result<Rpm, ActuatorError>;
 
     /// Every channel currently owned.
     fn owned_channels(&self) -> Vec<PwmChannel>;
