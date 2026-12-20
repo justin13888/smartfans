@@ -7,18 +7,20 @@
 //! The algorithm, per rule: hysteresis-filter the sensor, evaluate the
 //! response curve, scale the result into the fan group's `[floor, ceiling]`
 //! band, and mix competing rules per group by taking the **maximum** demand.
-//! Then per group: apply the dwell lock, the slew limiter, and the
-//! floor/ceiling clamp.
+//! Then per group: a [`Ramp`] moves the duty there at the slew rate and rests
+//! for the dwell time once it arrives.
 
 mod curve;
 mod filter;
+mod ramp;
 
 pub use curve::{PiecewisePoint, ResponseCurve};
-pub use filter::{DwellLock, HysteresisFilter, SlewLimiter};
+pub use filter::HysteresisFilter;
+pub use ramp::{Pace, Ramp};
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::types::{Celsius, DutyCycle, FanCommands, GroupId, SensorId, SensorReadings};
@@ -31,10 +33,8 @@ use crate::types::{Celsius, DutyCycle, FanCommands, GroupId, SensorId, SensorRea
 pub struct ControllerState {
     /// Hysteresis-filtered ("smoothed") temperature per sensor.
     pub smoothed: HashMap<SensorId, Celsius>,
-    /// Currently commanded duty cycle per fan group.
-    pub current_duty: HashMap<GroupId, DutyCycle>,
-    /// Timestamp of the last duty change per group (absent = never changed).
-    pub last_change: HashMap<GroupId, Instant>,
+    /// Where each fan group's duty is and where it is going.
+    pub ramps: HashMap<GroupId, Ramp>,
     /// Whether each group is currently in emergency (ceiling-crossed) mode.
     pub emergency: HashMap<GroupId, bool>,
     /// Timestamp of the previous tick (`None` before the first tick).
@@ -48,18 +48,34 @@ impl ControllerState {
     pub fn initial(config: &Config) -> Self {
         Self {
             smoothed: HashMap::new(),
-            current_duty: config
+            ramps: config
                 .fan_groups
                 .iter()
-                .map(|(id, group)| (id.clone(), group.floor))
+                .map(|(id, group)| (id.clone(), Ramp::resting_at(group.floor)))
                 .collect(),
-            last_change: HashMap::new(),
             emergency: config
                 .fan_groups
                 .keys()
                 .map(|id| (id.clone(), false))
                 .collect(),
             last_tick: None,
+        }
+    }
+
+    /// A group's current duty, if it is configured.
+    #[must_use]
+    pub fn duty(&self, group: &GroupId) -> Option<DutyCycle> {
+        self.ramps.get(group).map(Ramp::duty)
+    }
+
+    /// Note that a group is really running at `duty`, because an override, a
+    /// sweep or a fault decided so. Control resumes from there instead of
+    /// jumping back to where it would have been.
+    pub fn resume_from(&mut self, group: &GroupId, duty: DutyCycle) {
+        if let Some(ramp) = self.ramps.get_mut(group)
+            && ramp.duty() != duty
+        {
+            *ramp = Ramp::resting_at(duty);
         }
     }
 }
@@ -109,61 +125,34 @@ impl Controller {
         });
 
         let mut commands = FanCommands::new();
-        let mut current_duty: HashMap<GroupId, DutyCycle> = HashMap::new();
-        let mut last_change: HashMap<GroupId, Instant> = HashMap::new();
-
+        let mut ramps = HashMap::new();
         for (group_id, group) in &self.config.fan_groups {
             let emergency = demands.emergency.get(group_id).copied().unwrap_or(false);
             let demand = demands
                 .best
                 .get(group_id)
                 .map_or(group.floor, |(duty, _)| *duty);
-            let current = state
-                .current_duty
+            let mut ramp = state
+                .ramps
                 .get(group_id)
-                .copied()
-                .unwrap_or(group.floor);
-            let previous_change = state.last_change.get(group_id).copied();
-
-            let unlocked = DwellLock {
-                min_dwell_secs: group.dwell_secs,
-            }
-            .may_change(previous_change, now, emergency);
-
-            // An emergency never *reduces* a group's duty, which keeps the
-            // controller monotone (raising a temperature can never lower a
-            // commanded duty).
-            let target = if !unlocked {
-                current
-            } else if emergency {
-                demand.max(current)
-            } else {
-                demand
+                .cloned()
+                .unwrap_or_else(|| Ramp::resting_at(group.floor));
+            let pace = Pace {
+                normal: group.slew_normal,
+                emergency: group.slew_emergency,
+                dwell: Duration::from_secs(group.dwell_secs.into()),
             };
-
-            let slewed = SlewLimiter {
-                normal_rate: group.slew_normal,
-                emergency_rate: group.slew_emergency,
-            }
-            .apply(current, target, elapsed, emergency);
-            let new_duty = slewed.clamp(group.floor, group.ceiling);
-
-            let change_time = if new_duty == current {
-                previous_change
-            } else {
-                Some(now)
-            };
-            if let Some(time) = change_time {
-                last_change.insert(group_id.clone(), time);
-            }
-            current_duty.insert(group_id.clone(), new_duty);
-            commands.insert(group_id.clone(), new_duty);
+            ramp.advance(demand, &pace, elapsed, now, emergency);
+            commands.insert(
+                group_id.clone(),
+                ramp.duty().clamp(group.floor, group.ceiling),
+            );
+            ramps.insert(group_id.clone(), ramp);
         }
 
         let new_state = ControllerState {
             smoothed: demands.smoothed,
-            current_duty,
-            last_change,
+            ramps,
             emergency: demands.emergency,
             last_tick: Some(now),
         };
@@ -271,7 +260,6 @@ mod tests {
     use crate::config;
     use crate::types::SensorReading;
     use proptest::prelude::*;
-    use std::time::Duration;
 
     /// Two groups, three rules, with realistic (fast-emergency) slew rates.
     const CONFIG: &str = r#"
@@ -417,6 +405,49 @@ primary = "top"
         );
         // No elapsed time on the first tick → the slew limiter cannot move.
         assert_eq!(commands[&GroupId::from("front")], DutyCycle(60));
+    }
+
+    /// Seconds for the shipped example's `front_intake` to get from one duty to
+    /// another with the CPU held at a temperature.
+    fn seconds_to_reach(temperature: f32, from: u8, to: u8) -> u64 {
+        let config = config::parse(include_str!("../../dist/config.example.toml"));
+        let controller = Controller::new(Arc::new(config.expect("example")));
+        let front = GroupId::from("front_intake");
+        let mut state = ControllerState::initial(&controller.config);
+        state.resume_from(&front, DutyCycle(from));
+        let start = Instant::now();
+        for second in 0..7_200 {
+            let now = start + Duration::from_secs(second);
+            let (commands, next) =
+                controller.step(&readings(&[("k10temp:Tctl", temperature)]), state, now);
+            if commands[&front] == DutyCycle(to) {
+                return second;
+            }
+            state = next;
+        }
+        panic!("{to} was never reached");
+    }
+
+    /// With a dwell after every step of a ramp, this took 49 minutes.
+    #[test]
+    fn the_shipped_settings_cross_the_whole_range_within_two_minutes() {
+        assert!(seconds_to_reach(89.99, 60, 255) <= 120);
+        assert!(seconds_to_reach(40.0, 255, 60) <= 120);
+    }
+
+    #[test]
+    fn control_resumes_from_where_an_override_left_the_fan() {
+        let controller = Controller::new(config());
+        let front = GroupId::from("front");
+        let now = Instant::now();
+        let mut state = warmed_state(&controller.config, now);
+        state.resume_from(&front, DutyCycle(200));
+        let (commands, _) = controller.step(&readings(&[("k10temp:Tctl", 50.0)]), state, now);
+        assert_eq!(
+            commands[&front],
+            DutyCycle(192),
+            "two seconds at 4 a second"
+        );
     }
 
     #[test]

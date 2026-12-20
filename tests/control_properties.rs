@@ -161,7 +161,7 @@ proptest! {
             state = next;
         }
         for (group_id, group) in &controller.config_arc().fan_groups {
-            prop_assert_eq!(state.current_duty[group_id], group.ceiling);
+            prop_assert_eq!(state.duty(group_id), Some(group.ceiling));
         }
     }
 
@@ -201,7 +201,7 @@ proptest! {
             let (_, next) = controller.step(&readings(cpu, gpu), state, now);
             state = next;
         }
-        let baseline = state.current_duty.clone();
+        let baseline = state.ramps.clone();
         // Wiggle within the deadband for another 20 ticks.
         for i in 0..20 {
             now += Duration::from_secs(1);
@@ -210,7 +210,7 @@ proptest! {
             let (_, next) = controller.step(&readings(cpu_now, gpu_now), state, now);
             state = next;
         }
-        prop_assert_eq!(baseline, state.current_duty);
+        prop_assert_eq!(baseline, state.ramps);
     }
 }
 
@@ -235,5 +235,5 @@ fn warmed_state_starts_at_floor() {
     // Sanity check that the helper produces the state we think it does.
     let controller = Controller::new(cfg());
     let state = warmed_state(&controller.config_arc(), Instant::now());
-    let _: DutyCycle = state.current_duty[&GroupId::from("front")];
+    assert_eq!(state.duty(&GroupId::from("front")), Some(DutyCycle(60)));
 }

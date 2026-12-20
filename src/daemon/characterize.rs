@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
-use crate::control::SlewLimiter;
+use crate::control::{ControllerState, Pace, Ramp};
 use crate::ipc::{
     CharacterizationSnapshot, CharacterizationStartParams, CharacterizationStartResult,
 };
@@ -104,8 +104,8 @@ pub(crate) struct CharacterizationJob {
     /// Per-group target [`DutyCycle`] per step — pre-computed at construction
     /// so the per-tick path is allocation-free.
     step_duties: Vec<HashMap<GroupId, DutyCycle>>,
-    /// Slew rate (PWM steps per second) per group, snapshotted at start.
-    slew_rates: HashMap<GroupId, f32>,
+    /// How each group moves between steps, snapshotted at start.
+    paces: HashMap<GroupId, Pace>,
     /// Seconds to hold each step.
     hold_secs: u32,
     /// CSV output path.
@@ -113,10 +113,8 @@ pub(crate) struct CharacterizationJob {
     /// Open file handle for the CSV. Each `write_csv_row` performs a flush so
     /// the file is durable even if the daemon is killed mid-job.
     csv_file: File,
-    /// Per-group current commanded duty, slew-limited toward the step target.
-    /// Initialised from the controller's pre-existing commands at job start
-    /// so the first tick doesn't jolt fans.
-    current_duties: HashMap<GroupId, DutyCycle>,
+    /// Each group's duty, starting from where the controller had it.
+    ramps: HashMap<GroupId, Ramp>,
     /// Per-rule snapshot of `(sensor_id, panic_threshold_celsius)`. Used per
     /// tick to detect a sensor crossing without re-reading the config.
     panic_thresholds: Vec<(SensorId, f32)>,
@@ -145,7 +143,7 @@ impl CharacterizationJob {
     pub(crate) fn start(
         params: CharacterizationStartParams,
         config: &Config,
-        current_commands: &FanCommands,
+        control: &ControllerState,
         dir: &Path,
         now: Instant,
     ) -> Result<(Self, CharacterizationStartResult), String> {
@@ -169,19 +167,21 @@ impl CharacterizationJob {
         }
 
         // Resolve and validate each group; compute per-step duties.
-        let mut slew_rates = HashMap::new();
-        let mut current_duties = HashMap::new();
+        let mut paces = HashMap::new();
+        let mut ramps = HashMap::new();
         for group_id in &params.groups {
             let group = config
                 .fan_groups
                 .get(group_id)
                 .ok_or_else(|| format!("fan group '{}' not found", group_id.0))?;
-            slew_rates.insert(group_id.clone(), group.slew_normal);
-            let starting = current_commands
-                .get(group_id)
-                .copied()
-                .unwrap_or(group.floor);
-            current_duties.insert(group_id.clone(), starting);
+            let pace = Pace {
+                normal: group.slew_normal,
+                emergency: group.slew_emergency,
+                dwell: Duration::ZERO,
+            };
+            paces.insert(group_id.clone(), pace);
+            let starting = control.duty(group_id).unwrap_or(group.floor);
+            ramps.insert(group_id.clone(), Ramp::resting_at(starting));
         }
         let mut step_duties: Vec<HashMap<GroupId, DutyCycle>> = Vec::new();
         for (step_idx, fraction) in params.duty_steps.iter().enumerate() {
@@ -226,11 +226,11 @@ impl CharacterizationJob {
             groups: params.groups,
             duty_steps: params.duty_steps,
             step_duties,
-            slew_rates,
+            paces,
             hold_secs: params.hold_secs,
             csv_path: csv_path.clone(),
             csv_file,
-            current_duties,
+            ramps,
             panic_thresholds,
             sensor_columns,
             current_step: 0,
@@ -300,19 +300,14 @@ impl CharacterizationJob {
         let mut all_caught_up = true;
         for group in &self.groups {
             let target = self.step_duties[self.current_step][group];
-            let current = self.current_duties[group];
-            let rate = self.slew_rates[group];
-            let next = SlewLimiter {
-                normal_rate: rate,
-                // Emergency rate is irrelevant: we're never in emergency here.
-                emergency_rate: rate,
-            }
-            .apply(current, target, elapsed, false);
-            if next != target {
+            let Some(ramp) = self.ramps.get_mut(group) else {
+                continue;
+            };
+            ramp.advance(target, &self.paces[group], elapsed, now, false);
+            if ramp.duty() != target {
                 all_caught_up = false;
             }
-            self.current_duties.insert(group.clone(), next);
-            overrides.insert(group.clone(), next);
+            overrides.insert(group.clone(), ramp.duty());
         }
 
         let phase = if all_caught_up {
@@ -415,7 +410,11 @@ impl CharacterizationJob {
     fn emit_terminal(&self, _now: Instant, termination: Termination) -> JobTickOutcome {
         // The terminal row uses the most recent overrides so the file ends on
         // a coherent state — we don't move duties further on the way out.
-        let overrides = self.current_duties.clone();
+        let overrides = self
+            .ramps
+            .iter()
+            .map(|(group, ramp)| (group.clone(), ramp.duty()))
+            .collect();
         JobTickOutcome {
             overrides,
             step_index: self
@@ -524,7 +523,7 @@ hard_limit_c = 95.0
         let err = CharacterizationJob::start(
             params(vec![0.1, 0.5], 2),
             &cfg,
-            &FanCommands::new(),
+            &ControllerState::initial(&cfg),
             dir.path(),
             Instant::now(),
         )
@@ -538,7 +537,7 @@ hard_limit_c = 95.0
         let err = CharacterizationJob::start(
             params(vec![], 2),
             &cfg(),
-            &FanCommands::new(),
+            &ControllerState::initial(&cfg()),
             dir.path(),
             Instant::now(),
         )
@@ -553,7 +552,7 @@ hard_limit_c = 95.0
         let (mut job, result) = CharacterizationJob::start(
             params(vec![0.3, 0.5, 0.7], 2),
             &cfg,
-            &FanCommands::new(),
+            &ControllerState::initial(&cfg),
             dir.path(),
             Instant::now(),
         )
@@ -596,7 +595,7 @@ hard_limit_c = 95.0
         let (mut job, _) = CharacterizationJob::start(
             params(vec![0.3, 0.5], 5),
             &cfg,
-            &FanCommands::new(),
+            &ControllerState::initial(&cfg),
             dir.path(),
             Instant::now(),
         )
@@ -618,7 +617,7 @@ hard_limit_c = 95.0
         let (mut job, _) = CharacterizationJob::start(
             params(vec![0.3, 0.5], 5),
             &cfg,
-            &FanCommands::new(),
+            &ControllerState::initial(&cfg),
             dir.path(),
             Instant::now(),
         )

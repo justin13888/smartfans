@@ -60,6 +60,11 @@ pub async fn control_tick(ctx: &mut LoopCtx, now: Instant) -> Result<(), Control
             .for_each(|duty| *duty = DutyCycle::MAX);
     }
 
+    // Whoever decided these duties, control carries on from them.
+    for (group, duty) in &commands {
+        ctx.ctrl_state.resume_from(group, *duty);
+    }
+
     // Heartbeat before the writes: it reflects this tick's intent. The tachs
     // and bad writes are the previous tick's.
     let heartbeat = build_heartbeat(ctx, &readings, &commands, now);
@@ -526,6 +531,24 @@ primary = "front"
 
             control_tick(&mut ctx, Instant::now()).await.expect("tick");
             assert!(ctx.overrides.is_empty(), "expired override should be gone");
+        }
+
+        #[tokio::test]
+        async fn a_fan_slows_gently_after_an_override() {
+            let (mut ctx, mock, _state, _dir) = loop_ctx(&[("k10temp:Tctl", 60.0)]);
+            let start = Instant::now();
+            let pinned = ActiveOverride {
+                fraction: 0.8,
+                expires_at: start + Duration::from_secs(2),
+            };
+            ctx.overrides.insert(GroupId::from("front"), pinned);
+            let mut duties = Vec::new();
+            for second in 0..5 {
+                let now = start + Duration::from_secs(second);
+                control_tick(&mut ctx, now).await.expect("tick");
+                duties.extend(mock.duty_log().values().map(|duty| duty.0));
+            }
+            assert_eq!(duties, [204, 204, 202, 200, 198]);
         }
     }
 }

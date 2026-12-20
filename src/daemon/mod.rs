@@ -187,6 +187,7 @@ pub async fn run(
                     failures += 1;
                     tracing::error!(%error, failures, "control tick failed; fans at full speed");
                     actuator.full_speed();
+                    ctx.resume_from_full_speed();
                     if failures >= ctx.config.daemon.max_consecutive_failures {
                         break Err(DaemonError::ControlLoop(error));
                     }

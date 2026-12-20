@@ -61,9 +61,8 @@ pub(super) async fn apply(ctx: &mut LoopCtx, command: Command, source: &ConfigSo
             let outcome = if ctx.characterization.is_some() {
                 Err("a characterization job is already running".to_owned())
             } else {
-                let duties = &ctx.ctrl_state.current_duty;
                 let (config, dir) = (&ctx.config, &source.state_dir);
-                CharacterizationJob::start(params, config, duties, dir, Instant::now())
+                CharacterizationJob::start(params, config, &ctx.ctrl_state, dir, Instant::now())
             };
             let _ = reply.send(outcome.map(|(job, started)| {
                 tracing::info!(csv = %job.csv_path().display(), "characterization started");

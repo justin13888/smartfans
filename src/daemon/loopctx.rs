@@ -146,10 +146,8 @@ impl LoopCtx {
         let new: HashSet<_> = resolved.all_channels().into_iter().collect();
 
         let mut ctrl_state = ControllerState::initial(&config);
-        for (group, duty) in &self.ctrl_state.current_duty {
-            if let Some(initial) = ctrl_state.current_duty.get_mut(group) {
-                *initial = *duty;
-            }
+        for (group, ramp) in &self.ctrl_state.ramps {
+            ctrl_state.resume_from(group, ramp.duty());
         }
         let acquired = take_channels(&resolved, &config, self.actuator.as_ref(), &mut ctrl_state)
             .and_then(|()| {
@@ -175,6 +173,14 @@ impl LoopCtx {
         self.config = config;
         self.overrides.clear();
         Ok(())
+    }
+
+    /// Note that every fan was just forced to full speed, so that control comes
+    /// down from there slowly if the next tick works.
+    pub(crate) fn resume_from_full_speed(&mut self) {
+        for (id, group) in &self.config.fan_groups {
+            self.ctrl_state.resume_from(id, group.ceiling);
+        }
     }
 
     /// Hand channels back to the firmware. One that will not go back is left
@@ -205,8 +211,9 @@ fn take_channels(
             if let Some(mode) = group.pwm_mode {
                 actuator.set_mode(channel, mode)?;
             }
-            if let Some(duty) = ctrl_state.current_duty.get_mut(id) {
-                *duty = running.max(*duty).clamp(group.floor, group.ceiling);
+            if let Some(duty) = ctrl_state.duty(id) {
+                let start = running.max(duty).clamp(group.floor, group.ceiling);
+                ctrl_state.resume_from(id, start);
             }
         }
     }
