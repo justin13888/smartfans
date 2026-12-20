@@ -21,24 +21,18 @@ hardware_wait_secs = 1
 max_sensor_misses = 3
 
 [sensors]
-cpu = { id = "k10temp:Tctl", average_secs = 0 }
+cpu = { id = "k10temp:Tctl", average_secs = 0, target_c = 60.0, ceiling_c = 85.0, limit_c = 95.0 }
 
 [[fan_group]]
 id = "case"
 channels = [{ hwmon = "nct6798", pwm = 1 }]
+cools = ["cpu"]
 floor = 60
 ceiling = 200
 slew_normal = 50.0
 slew_emergency = 100.0
 dwell_secs = 1
 
-[[rule]]
-sensor = "cpu"
-target_c = 60.0
-ceiling_c = 85.0
-hard_limit_c = 95.0
-hysteresis_c = 2.0
-primary = "case"
 "#;
 
 /// A daemon running on fake hardware.
@@ -361,7 +355,7 @@ fn a_reload_changes_the_hard_limit_too() {
     let stricter = CONFIG
         .replace("target_c = 60.0", "target_c = 20.0")
         .replace("ceiling_c = 85.0", "ceiling_c = 40.0")
-        .replace("hard_limit_c = 95.0", "hard_limit_c = 45.0");
+        .replace("limit_c = 95.0", "limit_c = 45.0");
     assert!(rig.reload(&stricter).success());
     rig.wait_for_full_speed();
 

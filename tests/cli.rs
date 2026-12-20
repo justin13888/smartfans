@@ -9,11 +9,12 @@ use smartfans::testkit::FakeSysfs;
 /// A configuration matching the chips that [`FakeSysfs::typical`] creates.
 const CONFIG: &str = r#"
 [sensors]
-cpu = "k10temp:Tctl"
+cpu = { id = "k10temp:Tctl", target_c = 75.0, ceiling_c = 90.0, limit_c = 95.0 }
 
 [[fan_group]]
 id = "front"
 channels = [{ hwmon = "nct6798", pwm = 1 }]
+cools = ["cpu"]
 tach_channel = { hwmon = "nct6798", fan = 1 }
 floor = 60
 ceiling = 255
@@ -21,12 +22,6 @@ slew_normal = 2.0
 slew_emergency = 50.0
 dwell_secs = 30
 
-[[rule]]
-sensor = "cpu"
-target_c = 75.0
-ceiling_c = 90.0
-hysteresis_c = 2.0
-primary = "front"
 "#;
 
 /// A running `smartfansd`, killed when this guard is dropped.
@@ -62,6 +57,8 @@ fn start_daemon() -> Daemon {
         .arg(&hwmon)
         .arg("--run-dir")
         .arg(&run_dir)
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
         .arg("--socket")
         .arg(&socket)
         .stdout(Stdio::null())
@@ -201,7 +198,18 @@ fn check_config_compares_with_the_hardware() {
         .arg(&hwmon)
         .assert()
         .success()
-        .stdout(predicates::str::contains("has no hard_limit_c"));
+        .stdout(predicates::str::contains(
+            "fans rise from 75°C, full at 90°C, limit 95°C",
+        ));
+
+    // This chip reports no critical temperature, so somebody has to say.
+    std::fs::write(&config, CONFIG.replace(", limit_c = 95.0", "")).expect("write");
+    check_config(&config)
+        .args(["--hardware", "--hwmon-root"])
+        .arg(&hwmon)
+        .assert()
+        .code(1)
+        .stdout(predicates::str::contains("so set limit_c"));
 
     let wrong = CONFIG
         .replace("k10temp:Tctl", "k10temp:Nope")

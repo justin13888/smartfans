@@ -1,18 +1,13 @@
 [sensors]
-cpu = "k10temp:Tctl"
+cpu = { id = "k10temp:Tctl", target_c = 70.0, ceiling_c = 90.0 }
 
 [[fan_group]]
 id = "front"
 channels = [{ hwmon = "nct6798", pwm = 1 }]
+cools = ["cpu"]
 floor = 60
 ceiling = 240
 slew_normal = -1.0
 slew_emergency = 50.0
 dwell_secs = 30
 
-[[rule]]
-sensor = "cpu"
-target_c = 70.0
-ceiling_c = 90.0
-hysteresis_c = 2.0
-primary = "front"

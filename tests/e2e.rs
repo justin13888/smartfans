@@ -10,11 +10,12 @@ use smartfans::testkit::FakeSysfs;
 /// A one-group configuration matching the fake tree built below.
 const CONFIG: &str = r#"
 [sensors]
-cpu = "k10temp:Tctl"
+cpu = { id = "k10temp:Tctl", target_c = 75.0, ceiling_c = 90.0, limit_c = 95.0 }
 
 [[fan_group]]
 id = "front"
 channels = [{ hwmon = "nct6798", pwm = 1 }]
+cools = ["cpu"]
 tach_channel = { hwmon = "nct6798", fan = 1 }
 floor = 60
 ceiling = 255
@@ -22,12 +23,6 @@ slew_normal = 4.0
 slew_emergency = 60.0
 dwell_secs = 5
 
-[[rule]]
-sensor = "cpu"
-target_c = 75.0
-ceiling_c = 90.0
-hysteresis_c = 2.0
-primary = "front"
 "#;
 
 /// Read a sysfs-style file and return its trimmed contents.

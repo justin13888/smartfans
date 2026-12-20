@@ -4,7 +4,7 @@
 use std::fmt;
 use std::path::Path;
 
-use crate::config::Config;
+use crate::config::{Config, Thresholds};
 use crate::hwmon::Catalogue;
 use crate::sensor::{self, RealHwmonSource, SensorDescriptor, SensorSource as _};
 
@@ -63,23 +63,15 @@ impl fmt::Display for Report {
 /// Returns [`DaemonError`] if the hwmon tree itself cannot be read.
 pub fn check(config: &Config, hwmon_root: Option<&Path>) -> Result<Report, DaemonError> {
     let mut report = Report::default();
-    let sensors = match hwmon_root {
-        Some(root) => {
-            let sensors = RealHwmonSource::new(root).discover()?;
-            check_sensors(config, &sensors, &mut report);
-            check_channels(config, &Catalogue::scan(root)?, &mut report);
-            sensors
-        }
-        None => Vec::new(),
-    };
-    for rule in &config.rules {
-        let reported = sensor::find(&sensors, &rule.sensor_id).and_then(|s| s.limits.crit);
-        if rule.hard_limit_c.is_none() && reported.is_none_or(|crit| crit.0 <= rule.ceiling_c.0) {
-            let alias = &rule.sensor_alias;
-            report.add(
-                Verdict::Weak,
-                format!("the rule for '{alias}' has no hard_limit_c"),
-            );
+    if let Some(root) = hwmon_root {
+        let sensors = RealHwmonSource::new(root).discover()?;
+        check_sensors(config, &sensors, &mut report);
+        check_channels(config, &Catalogue::scan(root)?, &mut report);
+    }
+    for name in config.sensors.keys() {
+        if !config.cooled_sensors().any(|(cooled, _)| cooled == name) {
+            let text = format!("no fan group cools '{name}', so it is never read");
+            report.add(Verdict::Weak, text);
         }
     }
     for (id, group) in &config.fan_groups {
@@ -95,12 +87,25 @@ pub fn check(config: &Config, hwmon_root: Option<&Path>) -> Result<Report, Daemo
 
 /// Look up every configured sensor.
 fn check_sensors(config: &Config, available: &[SensorDescriptor], report: &mut Report) {
-    for (alias, spec) in &config.sensors {
-        let id = &spec.id;
-        if sensor::find(available, id).is_some() {
-            report.add(Verdict::Good, format!("sensor '{alias}' is {id}"));
-        } else {
-            report.add(Verdict::Broken, format!("sensor '{alias}': no {id} here"));
+    let mut resolved = config.clone();
+    if let Err(error) = resolved.adopt_reported_limits(available) {
+        report.add(Verdict::Broken, error.to_string());
+    }
+    for (name, sensor) in &resolved.sensors {
+        let id = &sensor.spec.id;
+        if sensor::find(available, id).is_none() {
+            report.add(Verdict::Broken, format!("sensor '{name}': no {id} here"));
+        } else if sensor.limit_c.is_some() {
+            let Thresholds {
+                target,
+                ceiling,
+                limit,
+            } = sensor.thresholds();
+            let text = format!(
+                "sensor '{name}' is {id}: fans rise from {target}°C, full at {ceiling}°C, \
+                 limit {limit}°C"
+            );
+            report.add(Verdict::Good, text);
         }
     }
 }

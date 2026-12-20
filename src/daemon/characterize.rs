@@ -115,11 +115,11 @@ pub(crate) struct CharacterizationJob {
     csv_file: File,
     /// Each group's duty, starting from where the controller had it.
     ramps: HashMap<GroupId, Ramp>,
-    /// Per-rule snapshot of `(sensor_id, panic_threshold_celsius)`. Used per
+    /// Snapshot of `(sensor_id, panic_threshold_celsius)`. Used per
     /// tick to detect a sensor crossing without re-reading the config.
     panic_thresholds: Vec<(SensorId, f32)>,
     /// Sensor IDs covered by the CSV, in column order. Snapshotted from
-    /// config.rules at start so the schema stays stable for the whole job.
+    /// the config at start so the schema stays stable for the whole job.
     sensor_columns: Vec<SensorId>,
     /// Current step index. Advances when `step_started_at + hold_secs` elapses.
     current_step: usize,
@@ -205,21 +205,19 @@ impl CharacterizationJob {
             .map_err(|err| format!("opening CSV {}: {err}", csv_path.display()))?;
 
         let panic_thresholds = config
-            .rules
-            .iter()
-            .map(|rule| {
-                let limit = rule.hard_limit_c.map_or(rule.ceiling_c.0 + 10.0, |hl| hl.0);
+            .cooled_sensors()
+            .map(|(_, sensor)| {
+                let limit = sensor.thresholds().limit.0;
                 let effective = params
                     .abort_on_sensor_c
                     .map_or(limit, |override_c| limit.min(override_c));
-                (rule.sensor_id.clone(), effective)
+                (sensor.spec.id.clone(), effective)
             })
             .collect::<Vec<_>>();
 
         let sensor_columns = config
-            .rules
-            .iter()
-            .map(|rule| rule.sensor_id.clone())
+            .cooled_sensors()
+            .map(|(_, sensor)| sensor.spec.id.clone())
             .collect::<Vec<_>>();
 
         let job = Self {
@@ -443,11 +441,12 @@ fn open_csv_file(path: &Path, groups: &[GroupId], config: &Config) -> std::io::R
             header.push(',');
             header.push_str(&format!("group_{}_tach_rpm", group.0));
         }
-        for rule in &config.rules {
+        for (_, sensor) in config.cooled_sensors() {
+            let id = &sensor.spec.id;
             header.push(',');
-            header.push_str(&format!("sensor_{}_celsius", rule.sensor_id.0));
+            header.push_str(&format!("sensor_{}_celsius", id));
             header.push(',');
-            header.push_str(&format!("sensor_{}_smoothed_celsius", rule.sensor_id.0));
+            header.push_str(&format!("sensor_{}_smoothed_celsius", id));
         }
         header.push('\n');
         file.write_all(header.as_bytes())?;
@@ -464,24 +463,18 @@ mod tests {
 
     const CONFIG: &str = r#"
 [sensors]
-cpu = "k10temp:Tctl"
+cpu = { id = "k10temp:Tctl", target_c = 70.0, ceiling_c = 85.0, limit_c = 95.0 }
 
 [[fan_group]]
 id = "front"
 channels = [{ hwmon = "nct6798", pwm = 1 }]
+cools = ["cpu"]
 floor = 60
 ceiling = 240
 slew_normal = 50.0
 slew_emergency = 200.0
 dwell_secs = 1
 
-[[rule]]
-sensor = "cpu"
-target_c = 70.0
-ceiling_c = 85.0
-hysteresis_c = 2.0
-primary = "front"
-hard_limit_c = 95.0
 "#;
 
     fn temp_dir() -> tempfile::TempDir {
@@ -601,7 +594,7 @@ hard_limit_c = 95.0
         )
         .expect("start");
         let now = Instant::now() + Duration::from_secs(1);
-        // 96.0 exceeds the rule's hard_limit_c of 95.0.
+        // 96.0 exceeds the limit of 95.0.
         let outcome = job.advance(now, &readings(96.0));
         assert!(matches!(
             outcome.terminal,

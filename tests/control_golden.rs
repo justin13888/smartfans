@@ -28,12 +28,13 @@ use smartfans::sensor::{ReplayHwmonSource, SensorSource};
 /// The controller configuration the golden file was recorded against.
 const CONFIG: &str = r#"
 [sensors]
-cpu = "k10temp:Tctl"
-gpu = "amdgpu:junction"
+cpu = { id = "k10temp:Tctl", target_c = 70.0, ceiling_c = 92.0 }
+gpu = { id = "amdgpu:junction", target_c = 65.0, ceiling_c = 95.0, curve = { type = "quadratic" } }
 
 [[fan_group]]
 id = "front"
 channels = [{ hwmon = "nct6798", pwm = 1 }]
+cools = ["cpu"]
 floor = 60
 ceiling = 240
 slew_normal = 3.0
@@ -43,28 +44,13 @@ dwell_secs = 5
 [[fan_group]]
 id = "top"
 channels = [{ hwmon = "nct6798", pwm = 2 }]
+cools = [{ sensor = "cpu", weight = 0.5 }, "gpu"]
 floor = 50
 ceiling = 240
 slew_normal = 3.0
 slew_emergency = 60.0
 dwell_secs = 5
 
-[[rule]]
-sensor = "cpu"
-target_c = 70.0
-ceiling_c = 92.0
-curve = { type = "linear" }
-hysteresis_c = 2.0
-primary = "front"
-secondary = { group = "top", weight = 0.5 }
-
-[[rule]]
-sensor = "gpu"
-target_c = 65.0
-ceiling_c = 95.0
-curve = { type = "quadratic" }
-hysteresis_c = 2.0
-primary = "top"
 "#;
 
 /// Absolute path to the golden-data directory.

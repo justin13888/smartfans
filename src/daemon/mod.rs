@@ -122,13 +122,15 @@ pub async fn run(
     health: Health,
     shutdown: CancellationToken,
 ) -> Result<(), DaemonError> {
+    let mut config = config;
+    config.adopt_reported_limits(&sensor.discover()?)?;
     let config = Arc::new(config);
     let shared_toml = Arc::new(RwLock::new(config_toml));
 
     let (commands, mut inbox) = mpsc::channel::<Command>(32);
 
     let (watchdog, safety_verdict, _monitor) = safety::spawn(
-        resolve::safety_config_from(&config, &sensor.discover()?, &health),
+        resolve::safety_config_from(&config),
         Arc::clone(&actuator),
         health.clone(),
         sysnotify::watchdog_ping,

@@ -1,86 +1,66 @@
-# smartfans reference configuration — install to /etc/smartfans/config.toml.
+# smartfans configuration: copy to /etc/smartfans/config.toml.
 #
-# The goal is acoustic: keep temperatures adequate while holding a steady,
-# quiet noise floor. Tune `target_c` well below the throttle point, keep
-# `slew_normal` slow, and let the hard limits be the backstop.
-#
-# Discover the sensor IDs and fan-group channels for your hardware with:
-#   smartfansctl sensors
+# You say which fans cool which parts. Everything else has a default that is
+# meant to be left alone. List this machine's sensors and fans with
+# `smartfansctl sensors`, and check the result with
+# `smartfansd check-config --hardware`.
 
-[daemon]
-# Control-loop interval, milliseconds.
-poll_interval_ms = 1000
-# Consecutive control-loop failures before the supervisor gives up.
-max_consecutive_failures = 5
-# IPC socket path (group-owned by `smartfans`, mode 0660).
-ipc_socket_path = "/run/smartfans/sock"
-
-[telemetry]
-# Metrics for node_exporter's textfile collector. Let the unit write there with
-# ReadWritePaths= in a drop-in.
-# prometheus_textfile = "/var/lib/node_exporter/textfile_collector/smartfans.prom"
-# A row for every sensor and fan on every tick, kept to about 128 MiB.
-# csv_path = "/var/log/smartfans/telemetry.csv"
-
-# Short aliases for the stable "{chip}:{label}" sensor IDs. Readings are averaged
-# over 30 seconds, so that short spikes do not move the fans; ceilings and hard
-# limits are not. To change that: cpu = { id = "k10temp:Tctl", average_secs = 60 }
+# The parts to keep cool. Fans leave their floor 25 °C below a part's limit and
+# reach their ceiling 8 °C below it. The limit is what the part's driver reports.
+# Where that is nothing, as for AMD CPUs, set it.
 [sensors]
-cpu_tctl = "k10temp:Tctl"
-gpu_junction = "amdgpu:junction"
-nvme_composite = "nvme:Composite"
+cpu = { id = "k10temp:Tctl", limit_c = 95 }
+gpu = "amdgpu:junction"
+nvme = "nvme:Composite"
 
-# A fan group is one or more PWM channels driven together. `floor` must sit
-# above the fans' stall threshold; `ceiling` is normally 255. If a fan ignores
-# its duty, set `pwm_mode` to "dc" (3-pin) or "pwm" (4-pin).
+# Fans that run at the same speed, and what their airflow cools. `weight` is for
+# parts they only help with.
 [[fan_group]]
 id = "front_intake"
 channels = [{ hwmon = "nct6798", pwm = 1 }]
 tach_channel = { hwmon = "nct6798", fan = 1 }
-floor = 60
-ceiling = 255
-slew_normal = 2.0
-slew_emergency = 50.0
-dwell_secs = 30
+cools = ["nvme", "gpu", { sensor = "cpu", weight = 0.5 }]
 
 [[fan_group]]
 id = "top_exhaust"
 channels = [{ hwmon = "nct6798", pwm = 2 }]
 tach_channel = { hwmon = "nct6798", fan = 2 }
-floor = 50
-ceiling = 255
-slew_normal = 2.0
-slew_emergency = 50.0
-dwell_secs = 30
+cools = ["cpu"]
 
-# A rule maps a sensor to fan groups. Below `target_c` the group sits at its
-# floor; between target and ceiling it follows `curve`; above `ceiling_c` it
-# goes to full speed. Reaching `hard_limit_c` forces every fan to full speed until
-# a restart; it defaults to the critical temperature the sensor reports.
-[[rule]]
-sensor = "cpu_tctl"
-target_c = 75.0
-ceiling_c = 90.0
-curve = { type = "linear" }
-hysteresis_c = 2.0
-hard_limit_c = 95.0
-primary = "front_intake"
-secondary = { group = "top_exhaust", weight = 0.4 }
-
-[[rule]]
-sensor = "gpu_junction"
-target_c = 70.0
-ceiling_c = 95.0
-curve = { type = "quadratic" }
-hysteresis_c = 3.0
-hard_limit_c = 105.0
-primary = "top_exhaust"
-secondary = { group = "front_intake", weight = 0.3 }
-
-[[rule]]
-sensor = "nvme_composite"
-target_c = 55.0
-ceiling_c = 70.0
-curve = { type = "linear" }
-hysteresis_c = 2.0
-primary = "front_intake"
+# Optional settings, shown with their defaults.
+#
+# For a sensor:
+#   target_c, ceiling_c      where the fans leave the floor and reach the ceiling
+#   curve = { type = "linear" }   or "quadratic", or "piecewise" with points
+#   average_secs = 30        short spikes do not move the fans; the ceiling and
+#                            the limit ignore this and go by the reading itself
+#   hysteresis_c = 2.0       how far the average must move before the fans may
+#   poll_secs                the default depends on the device
+#   stuck_after_secs         treat a reading that never changes as a failure
+#
+# For a fan group:
+#   floor = 60               slowest duty, of 255; every fan must still turn
+#   ceiling = 255            fastest duty
+#   slew_normal = 2.0        duty steps per second
+#   slew_emergency = 50.0    the same past a sensor's ceiling
+#   dwell_secs = 30          rest after a change
+#   pwm_mode                 "dc" (3-pin) or "pwm" (4-pin), if the fan ignores
+#                            its duty
+#
+# [daemon]
+# poll_interval_ms = 1000
+# max_consecutive_failures = 5
+# hardware_wait_secs = 60
+# ipc_socket_path = "/run/smartfans/sock"
+#
+# [safety]
+# max_sensor_misses = 5
+# heartbeat_timeout_secs = 5
+# stall_tolerance_secs = 10
+#
+# [telemetry]
+# A row for every sensor and fan on every tick, kept to about 128 MiB.
+# csv_path = "/var/log/smartfans/telemetry.csv"
+# Metrics for node_exporter's textfile collector. Let the unit write there with
+# ReadWritePaths= in a drop-in.
+# prometheus_textfile = "/var/lib/node_exporter/textfile_collector/smartfans.prom"

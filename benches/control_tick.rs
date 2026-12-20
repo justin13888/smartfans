@@ -18,16 +18,17 @@ use smartfans::types::{Celsius, SensorId, SensorReading, SensorReadings};
 
 const CONFIG: &str = r#"
 [sensors]
-cpu = "k10temp:Tctl"
-gpu = "amdgpu:junction"
-nvme = "nvme:Composite"
-ccd1 = "k10temp:Tccd1"
-ccd2 = "k10temp:Tccd2"
-vrm = "nct6798:VRM"
+cpu = { id = "k10temp:Tctl", target_c = 70.0, ceiling_c = 90.0 }
+gpu = { id = "amdgpu:junction", target_c = 65.0, ceiling_c = 95.0 }
+nvme = { id = "nvme:Composite", target_c = 60.0, ceiling_c = 75.0, hysteresis_c = 1.5 }
+ccd1 = { id = "k10temp:Tccd1", target_c = 70.0, ceiling_c = 92.0 }
+ccd2 = { id = "k10temp:Tccd2", target_c = 70.0, ceiling_c = 92.0 }
+vrm = { id = "nct6798:VRM", target_c = 65.0, ceiling_c = 85.0 }
 
 [[fan_group]]
 id = "front_intake"
 channels = [{ hwmon = "nct6798", pwm = 1 }]
+cools = ["cpu", "ccd1"]
 floor = 60
 ceiling = 240
 slew_normal = 4.0
@@ -37,6 +38,7 @@ dwell_secs = 1
 [[fan_group]]
 id = "top_exhaust"
 channels = [{ hwmon = "nct6798", pwm = 2 }]
+cools = [{ sensor = "cpu", weight = 0.5 }, "ccd2"]
 floor = 50
 ceiling = 240
 slew_normal = 4.0
@@ -46,6 +48,7 @@ dwell_secs = 1
 [[fan_group]]
 id = "rear_exhaust"
 channels = [{ hwmon = "nct6798", pwm = 3 }]
+cools = ["gpu"]
 floor = 60
 ceiling = 240
 slew_normal = 4.0
@@ -55,6 +58,7 @@ dwell_secs = 1
 [[fan_group]]
 id = "bottom_intake"
 channels = [{ hwmon = "nct6798", pwm = 4 }]
+cools = ["nvme"]
 floor = 50
 ceiling = 220
 slew_normal = 4.0
@@ -64,6 +68,7 @@ dwell_secs = 1
 [[fan_group]]
 id = "side_intake"
 channels = [{ hwmon = "nct6798", pwm = 5 }]
+cools = [{ sensor = "gpu", weight = 0.4 }]
 floor = 50
 ceiling = 220
 slew_normal = 4.0
@@ -73,55 +78,13 @@ dwell_secs = 1
 [[fan_group]]
 id = "vrm_aux"
 channels = [{ hwmon = "nct6798", pwm = 6 }]
+cools = ["vrm"]
 floor = 40
 ceiling = 200
 slew_normal = 4.0
 slew_emergency = 120.0
 dwell_secs = 1
 
-[[rule]]
-sensor = "cpu"
-target_c = 70.0
-ceiling_c = 90.0
-hysteresis_c = 2.0
-primary = "front_intake"
-secondary = { group = "top_exhaust", weight = 0.5 }
-
-[[rule]]
-sensor = "gpu"
-target_c = 65.0
-ceiling_c = 95.0
-hysteresis_c = 2.0
-primary = "rear_exhaust"
-secondary = { group = "side_intake", weight = 0.4 }
-
-[[rule]]
-sensor = "nvme"
-target_c = 60.0
-ceiling_c = 75.0
-hysteresis_c = 1.5
-primary = "bottom_intake"
-
-[[rule]]
-sensor = "ccd1"
-target_c = 70.0
-ceiling_c = 92.0
-hysteresis_c = 2.0
-primary = "front_intake"
-
-[[rule]]
-sensor = "ccd2"
-target_c = 70.0
-ceiling_c = 92.0
-hysteresis_c = 2.0
-primary = "top_exhaust"
-
-[[rule]]
-sensor = "vrm"
-target_c = 65.0
-ceiling_c = 85.0
-hysteresis_c = 2.0
-primary = "vrm_aux"
 "#;
 
 fn make_readings() -> SensorReadings {
@@ -161,7 +124,7 @@ fn bench_step(c: &mut Criterion) {
     let now = Instant::now();
     let state = warmed_state(&config, now);
 
-    c.bench_function("control_tick step (6 sensors, 6 groups, 6 rules)", |b| {
+    c.bench_function("control_tick step (6 sensors, 6 groups)", |b| {
         b.iter(|| {
             std::hint::black_box(controller.step(&readings, state.clone(), now));
         });

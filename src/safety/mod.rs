@@ -31,7 +31,7 @@ pub enum Fault {
         value: Celsius,
     },
 
-    /// A sensor a rule depends on cannot be read.
+    /// A sensor that some fans cool cannot be read.
     #[error("sensor {id} has failed {misses} consecutive reads")]
     SensorLost {
         /// The sensor.

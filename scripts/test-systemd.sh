@@ -69,22 +69,16 @@ in_box bash -euc "
     > /etc/systemd/system/smartfansd.service.d/fake.conf
   cat > /etc/smartfans/config.toml << 'EOF'
 [sensors]
-cpu = \"k10temp:Tctl\"
+cpu = { id = \"k10temp:Tctl\", limit_c = 95 }
 [[fan_group]]
 id = \"case\"
 channels = [{ hwmon = \"nct6798\", pwm = 1 }]
+cools = [\"cpu\"]
 floor = 60
 ceiling = 200
 slew_normal = 50.0
 slew_emergency = 100.0
 dwell_secs = 1
-[[rule]]
-sensor = \"cpu\"
-target_c = 60.0
-ceiling_c = 85.0
-hard_limit_c = 95.0
-hysteresis_c = 2.0
-primary = \"case\"
 EOF
   systemctl daemon-reload
   useradd --groups smartfans member

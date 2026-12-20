@@ -17,12 +17,13 @@ use smartfans::types::{Celsius, DutyCycle, GroupId, SensorId, SensorReading, Sen
 
 const CONFIG: &str = r#"
 [sensors]
-cpu = "k10temp:Tctl"
-gpu = "amdgpu:junction"
+cpu = { id = "k10temp:Tctl", target_c = 70.0, ceiling_c = 90.0, limit_c = 95.0 }
+gpu = { id = "amdgpu:junction", target_c = 65.0, ceiling_c = 95.0, limit_c = 100.0 }
 
 [[fan_group]]
 id = "front"
 channels = [{ hwmon = "nct6798", pwm = 1 }]
+cools = ["cpu"]
 floor = 60
 ceiling = 240
 slew_normal = 4.0
@@ -32,28 +33,13 @@ dwell_secs = 1
 [[fan_group]]
 id = "top"
 channels = [{ hwmon = "nct6798", pwm = 2 }]
+cools = [{ sensor = "cpu", weight = 0.5 }, "gpu"]
 floor = 50
 ceiling = 240
 slew_normal = 4.0
 slew_emergency = 120.0
 dwell_secs = 1
 
-[[rule]]
-sensor = "cpu"
-target_c = 70.0
-ceiling_c = 90.0
-hysteresis_c = 2.0
-primary = "front"
-secondary = { group = "top", weight = 0.5 }
-hard_limit_c = 95.0
-
-[[rule]]
-sensor = "gpu"
-target_c = 65.0
-ceiling_c = 95.0
-hysteresis_c = 2.0
-primary = "top"
-hard_limit_c = 100.0
 "#;
 
 fn cfg() -> Arc<Config> {
@@ -120,8 +106,8 @@ proptest! {
     /// `slew_normal * elapsed_secs + 1` (the `+1` covers rounding).
     #[test]
     fn slew_bound_under_normal_operation(
-        cpu in 50.0_f32..85.0,   // strictly below the rule ceiling of 90
-        gpu in 50.0_f32..90.0,   // strictly below the rule ceiling of 95
+        cpu in 50.0_f32..85.0,   // strictly below its ceiling of 90
+        gpu in 50.0_f32..90.0,   // strictly below its ceiling of 95
         elapsed_secs in 0.5_f32..3.0,
     ) {
         let controller = Controller::new(cfg());
@@ -143,7 +129,7 @@ proptest! {
         }
     }
 
-    /// A sensor at or above its rule's `ceiling_c` drives the binding group
+    /// A sensor at or above its `ceiling_c` drives every group that cools it
     /// to the group's ceiling (the controller doesn't stay below ceiling on
     /// emergency).
     #[test]
@@ -224,8 +210,8 @@ trait ControllerExt {
 impl ControllerExt for Controller {
     fn config_arc(&self) -> Arc<Config> {
         // The controller owns an `Arc<Config>`. We can't peek through to it
-        // without an accessor; re-parse the same CONFIG instead — the rules,
-        // groups, and IDs are identical to what `Controller::new` stored.
+        // without an accessor; re-parse the same CONFIG instead — the
+        // sensors, groups and IDs are identical to what `Controller::new` stored.
         cfg()
     }
 }

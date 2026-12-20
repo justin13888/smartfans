@@ -1,7 +1,7 @@
 //! Validation: convert a raw [`RawConfig`] into a checked [`Config`].
 //!
-//! Every cross-reference is resolved and every invariant from the design's
-//! validation rules is enforced before an `Ok(Config)` is returned.
+//! Every cross-reference is resolved and every invariant enforced before an
+//! `Ok(Config)` is returned.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -12,10 +12,10 @@ use crate::control::ResponseCurve;
 use crate::sensor::SensorSpec;
 use crate::types::{Celsius, DutyCycle, GroupId, SensorId};
 
-use super::schema::{RawConfig, RawSafety};
+use super::schema::{RawConfig, RawCooling, RawSafety};
 use super::{
-    ChannelSpec, Config, ConfigError, DaemonConfig, FanGroupConfig, RuleConfig, SafetySettings,
-    SecondaryGroup, TachChannel, TelemetryConfig,
+    ChannelSpec, Config, ConfigError, Cooling, DaemonConfig, FanGroupConfig, SafetySettings,
+    SensorConfig, TachChannel, TelemetryConfig,
 };
 
 /// Lowest permitted floor. Most fans stall somewhat above this; a group that
@@ -26,11 +26,13 @@ const MIN_FLOOR: u8 = 20;
 const POLL_INTERVAL_MS: std::ops::RangeInclusive<u64> = 100..=2_000;
 /// The unit's `TimeoutStartSec=` must be longer than this.
 const MAX_HARDWARE_WAIT_SECS: u32 = 300;
-/// Temperatures a rule may name.
-const RULE_TEMP_C: std::ops::RangeInclusive<f32> = 0.0..=150.0;
+/// Temperatures a sensor may be given.
+const TEMPERATURE_C: std::ops::RangeInclusive<f32> = 0.0..=150.0;
 /// A wider deadband than this would hide a real rise.
 const HYSTERESIS_C: std::ops::RangeInclusive<f32> = 0.0..=15.0;
 
+/// Sensors jitter by about a degree.
+const DEFAULT_HYSTERESIS_C: f32 = 2.0;
 /// Seconds a sensor is averaged over unless its entry says otherwise. A CPU
 /// jumps 20 °C for a few seconds many times an hour, and no fan needs to follow.
 const DEFAULT_AVERAGE_SECS: u32 = 30;
@@ -47,8 +49,7 @@ pub(super) fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
     let safety = validate_safety(&raw.safety)?;
     let fan_groups = validate_fan_groups(&raw)?;
     let sensors = validate_sensors(&raw)?;
-    let rules = validate_rules(&raw, &fan_groups, &sensors)?;
-    check_all_groups_referenced(&fan_groups, &rules)?;
+    check_edges(&fan_groups, &sensors)?;
 
     Ok(Config {
         daemon,
@@ -59,12 +60,11 @@ pub(super) fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
         },
         sensors,
         fan_groups,
-        rules,
     })
 }
 
 /// Validate and convert the `[sensors]` table.
-fn validate_sensors(raw: &RawConfig) -> Result<IndexMap<String, SensorSpec>, ConfigError> {
+fn validate_sensors(raw: &RawConfig) -> Result<IndexMap<String, SensorConfig>, ConfigError> {
     let mut ids = HashSet::new();
     raw.sensors
         .iter()
@@ -78,27 +78,113 @@ fn validate_sensors(raw: &RawConfig) -> Result<IndexMap<String, SensorSpec>, Con
                     alias: alias.clone(),
                 });
             }
-            if let Some(secs) = detail.average_secs
-                && secs > MAX_AVERAGE_SECS
-            {
+            let average = detail.average_secs.unwrap_or(DEFAULT_AVERAGE_SECS);
+            if average > MAX_AVERAGE_SECS {
                 return Err(ConfigError::OutOfRange {
                     field: format!("average_secs of sensor '{alias}'"),
-                    value: secs.into(),
+                    value: average.into(),
                     allowed: "at most 600",
                 });
             }
-            let spec = SensorSpec {
-                id: SensorId::from(detail.id),
-                poll_interval: detail
-                    .poll_secs
-                    .map(|secs| Duration::from_secs(secs.into())),
-                stuck_after: detail
-                    .stuck_after_secs
-                    .map(|secs| Duration::from_secs(secs.into())),
+            // These reject NaN too, which every comparison would let through.
+            let temperatures = [
+                ("limit_c", detail.limit_c),
+                ("target_c", detail.target_c),
+                ("ceiling_c", detail.ceiling_c),
+            ];
+            for (key, value) in temperatures {
+                if let Some(value) = value
+                    && !TEMPERATURE_C.contains(&value)
+                {
+                    return Err(ConfigError::OutOfRange {
+                        field: format!("{key} of sensor '{alias}'"),
+                        value: value.into(),
+                        allowed: "between 0 and 150",
+                    });
+                }
+            }
+            let hysteresis_c = detail.hysteresis_c.unwrap_or(DEFAULT_HYSTERESIS_C);
+            if !HYSTERESIS_C.contains(&hysteresis_c) {
+                return Err(ConfigError::OutOfRange {
+                    field: format!("hysteresis_c of sensor '{alias}'"),
+                    value: hysteresis_c.into(),
+                    allowed: "between 0 and 15",
+                });
+            }
+            let curve = detail.curve.unwrap_or_default();
+            validate_curve(&curve, alias)?;
+
+            let seconds = |secs: u32| Duration::from_secs(secs.into());
+            let sensor = SensorConfig {
+                spec: SensorSpec {
+                    id: SensorId::from(detail.id),
+                    poll_interval: detail.poll_secs.map(seconds),
+                    stuck_after: detail.stuck_after_secs.map(seconds),
+                },
+                limit_c: detail.limit_c.map(Celsius),
+                target_c: detail.target_c.map(Celsius),
+                ceiling_c: detail.ceiling_c.map(Celsius),
+                curve,
+                average: seconds(average),
+                hysteresis_c,
             };
-            Ok((alias.clone(), spec))
+            check_order(alias, &sensor)?;
+            Ok((alias.clone(), sensor))
         })
         .collect()
+}
+
+/// Check that a sensor's target, ceiling and limit are in that order.
+pub(super) fn check_order(name: &str, sensor: &SensorConfig) -> Result<(), ConfigError> {
+    let found = sensor.thresholds();
+    if found.target.0 < found.ceiling.0 && found.ceiling.0 < found.limit.0 {
+        Ok(())
+    } else {
+        Err(ConfigError::TemperatureOrder {
+            sensor: name.to_owned(),
+            target: found.target.0,
+            ceiling: found.ceiling.0,
+            limit: found.limit.0,
+        })
+    }
+}
+
+/// Check that every group cools something, and only sensors that exist.
+fn check_edges(
+    groups: &IndexMap<GroupId, FanGroupConfig>,
+    sensors: &IndexMap<String, SensorConfig>,
+) -> Result<(), ConfigError> {
+    if groups.is_empty() {
+        return Err(ConfigError::NoGroups);
+    }
+    for (id, group) in groups {
+        if group.cools.is_empty() {
+            return Err(ConfigError::CoolsNothing {
+                group: id.to_string(),
+            });
+        }
+        let mut seen = HashSet::new();
+        for Cooling { sensor, weight } in &group.cools {
+            if !sensors.contains_key(sensor) {
+                return Err(ConfigError::UndefinedSensor {
+                    group: id.to_string(),
+                    sensor: sensor.clone(),
+                });
+            }
+            if !seen.insert(sensor) {
+                let what = format!("sensor '{sensor}' in fan group '{id}'");
+                return Err(ConfigError::Duplicate(what));
+            }
+            if !weight.is_finite() || *weight <= 0.0 || *weight > 1.0 {
+                return Err(ConfigError::InvalidWeight {
+                    group: id.to_string(),
+                    sensor: sensor.clone(),
+                    weight: *weight,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validate and convert the `[daemon]` table.
@@ -233,6 +319,20 @@ fn validate_fan_groups(raw: &RawConfig) -> Result<IndexMap<GroupId, FanGroupConf
                         pwm_index: channel.pwm,
                     })
                     .collect(),
+                cools: group
+                    .cools
+                    .iter()
+                    .map(|cooling| match cooling {
+                        RawCooling::Sensor(sensor) => Cooling {
+                            sensor: sensor.clone(),
+                            weight: 1.0,
+                        },
+                        RawCooling::Weighted(edge) => Cooling {
+                            sensor: edge.sensor.clone(),
+                            weight: edge.weight,
+                        },
+                    })
+                    .collect(),
                 pwm_mode: group.pwm_mode,
                 tach_channel: group.tach_channel.as_ref().map(|tach| TachChannel {
                     hwmon_chip: tach.hwmon.clone(),
@@ -252,128 +352,10 @@ fn validate_fan_groups(raw: &RawConfig) -> Result<IndexMap<GroupId, FanGroupConf
     Ok(groups)
 }
 
-/// Validate and convert every `[[rule]]`.
-fn validate_rules(
-    raw: &RawConfig,
-    fan_groups: &IndexMap<GroupId, FanGroupConfig>,
-    sensors: &IndexMap<String, SensorSpec>,
-) -> Result<Vec<RuleConfig>, ConfigError> {
-    if raw.rule.is_empty() {
-        return Err(ConfigError::NoRules);
-    }
-    let mut rules = Vec::with_capacity(raw.rule.len());
-    for rule in &raw.rule {
-        let sensor =
-            sensors
-                .get(&rule.sensor)
-                .ok_or_else(|| ConfigError::UndefinedSensorInRule {
-                    alias: rule.sensor.clone(),
-                })?;
-
-        // These reject NaN too, which every comparison below would let through.
-        let temperatures = [
-            ("target_c", Some(rule.target_c)),
-            ("ceiling_c", Some(rule.ceiling_c)),
-            ("hard_limit_c", rule.hard_limit_c),
-        ];
-        for (key, value) in temperatures {
-            if let Some(value) = value
-                && !RULE_TEMP_C.contains(&value)
-            {
-                return Err(ConfigError::OutOfRange {
-                    field: format!("{key} of the rule for '{}'", rule.sensor),
-                    value: value.into(),
-                    allowed: "between 0 and 150",
-                });
-            }
-        }
-        if !HYSTERESIS_C.contains(&rule.hysteresis_c) {
-            return Err(ConfigError::OutOfRange {
-                field: format!("hysteresis_c of the rule for '{}'", rule.sensor),
-                value: rule.hysteresis_c.into(),
-                allowed: "between 0 and 15",
-            });
-        }
-        if rule.target_c >= rule.ceiling_c {
-            return Err(ConfigError::TargetAboveCeiling {
-                sensor: rule.sensor.clone(),
-                target: rule.target_c,
-                ceiling: rule.ceiling_c,
-            });
-        }
-        if let Some(limit) = rule.hard_limit_c
-            && limit <= rule.ceiling_c
-        {
-            return Err(ConfigError::HardLimitBelowCeiling {
-                sensor: rule.sensor.clone(),
-                limit,
-                ceiling: rule.ceiling_c,
-            });
-        }
-
-        require_group(fan_groups, &rule.primary, &rule.sensor)?;
-        let secondary = match &rule.secondary {
-            None => None,
-            Some(secondary) => {
-                require_group(fan_groups, &secondary.group, &rule.sensor)?;
-                if !secondary.weight.is_finite()
-                    || secondary.weight <= 0.0
-                    || secondary.weight > 1.0
-                {
-                    return Err(ConfigError::InvalidWeight {
-                        weight: secondary.weight,
-                    });
-                }
-                Some(SecondaryGroup {
-                    group: GroupId::from(secondary.group.clone()),
-                    weight: secondary.weight,
-                })
-            }
-        };
-
-        validate_curve(&rule.curve, &rule.sensor)?;
-
-        let average = raw.sensors[&rule.sensor]
-            .detail()
-            .average_secs
-            .unwrap_or(DEFAULT_AVERAGE_SECS);
-
-        rules.push(RuleConfig {
-            sensor_alias: rule.sensor.clone(),
-            sensor_id: sensor.id.clone(),
-            target_c: Celsius(rule.target_c),
-            ceiling_c: Celsius(rule.ceiling_c),
-            curve: rule.curve.clone(),
-            average: Duration::from_secs(average.into()),
-            hysteresis_c: rule.hysteresis_c,
-            hard_limit_c: rule.hard_limit_c.map(Celsius),
-            primary: GroupId::from(rule.primary.clone()),
-            secondary,
-        });
-    }
-    Ok(rules)
-}
-
-/// Return an [`ConfigError::UndefinedGroup`] if `group` is not a known group.
-fn require_group(
-    fan_groups: &IndexMap<GroupId, FanGroupConfig>,
-    group: &str,
-    sensor: &str,
-) -> Result<(), ConfigError> {
-    if fan_groups.contains_key(&GroupId::from(group.to_owned())) {
-        Ok(())
-    } else {
-        Err(ConfigError::UndefinedGroup {
-            sensor: sensor.to_owned(),
-            group: group.to_owned(),
-        })
-    }
-}
-
 /// Validate a piecewise curve: at least two breakpoints, strictly increasing
 /// temperatures, non-decreasing duty fractions, all duties in `[0, 1]`.
 ///
-/// The non-decreasing-duty requirement goes slightly beyond the written rule;
+/// The non-decreasing-duty requirement may look strict;
 /// it guarantees the controller's monotonicity property (raising a temperature
 /// can never lower a commanded duty).
 fn validate_curve(curve: &ResponseCurve, sensor: &str) -> Result<(), ConfigError> {
@@ -394,28 +376,6 @@ fn validate_curve(curve: &ResponseCurve, sensor: &str) -> Result<(), ConfigError
     Ok(())
 }
 
-/// Ensure every fan group is referenced by at least one rule.
-fn check_all_groups_referenced(
-    fan_groups: &IndexMap<GroupId, FanGroupConfig>,
-    rules: &[RuleConfig],
-) -> Result<(), ConfigError> {
-    let mut referenced: HashSet<&GroupId> = HashSet::new();
-    for rule in rules {
-        referenced.insert(&rule.primary);
-        if let Some(secondary) = &rule.secondary {
-            referenced.insert(&secondary.group);
-        }
-    }
-    for group_id in fan_groups.keys() {
-        if !referenced.contains(group_id) {
-            return Err(ConfigError::UnreferencedGroup {
-                group: group_id.0.clone(),
-            });
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::parse;
@@ -428,12 +388,13 @@ poll_interval_ms = 1000
 max_consecutive_failures = 5
 
 [sensors]
-cpu = "k10temp:Tctl"
-gpu = "amdgpu:junction"
+cpu = { id = "k10temp:Tctl", target_c = 75.0, ceiling_c = 90.0, limit_c = 95.0 }
+gpu = { id = "amdgpu:junction", curve = { type = "quadratic" }, hysteresis_c = 3.0 }
 
 [[fan_group]]
 id = "front"
 channels = [{ hwmon = "nct6798", pwm = 1 }]
+cools = ["cpu"]
 tach_channel = { hwmon = "nct6798", fan = 1 }
 floor = 60
 ceiling = 255
@@ -444,44 +405,22 @@ dwell_secs = 30
 [[fan_group]]
 id = "top"
 channels = [{ hwmon = "nct6798", pwm = 2 }]
+cools = ["gpu", { sensor = "cpu", weight = 0.4 }]
 floor = 50
 ceiling = 255
 slew_normal = 2.0
 slew_emergency = 50.0
 dwell_secs = 30
-
-[[rule]]
-sensor = "cpu"
-target_c = 75.0
-ceiling_c = 90.0
-hysteresis_c = 2.0
-hard_limit_c = 95.0
-primary = "front"
-secondary = { group = "top", weight = 0.4 }
-
-[[rule]]
-sensor = "gpu"
-target_c = 70.0
-ceiling_c = 95.0
-curve = { type = "quadratic" }
-hysteresis_c = 3.0
-primary = "top"
 "#;
 
     #[test]
     fn valid_config_passes() {
         let config = parse(VALID).expect("valid config");
         assert_eq!(config.fan_groups.len(), 2);
-        assert_eq!(config.rules.len(), 2);
-        assert_eq!(config.rules[0].hard_limit_c, Some(Celsius(95.0)));
-        assert_eq!(
-            config.rules[0]
-                .secondary
-                .as_ref()
-                .expect("secondary")
-                .weight,
-            0.4,
-        );
+        assert_eq!(config.sensors["cpu"].limit_c, Some(Celsius(95.0)));
+        let top = &config.fan_groups[&GroupId::from("top")];
+        let edges: Vec<_> = top.cools.iter().map(|c| (&*c.sensor, c.weight)).collect();
+        assert_eq!(edges, [("gpu", 1.0), ("cpu", 0.4)]);
     }
 
     #[test]
@@ -530,68 +469,47 @@ primary = "top"
     }
 
     #[test]
-    fn rule_with_undefined_sensor_alias_is_rejected() {
-        let toml = VALID.replace(r#"sensor = "cpu""#, r#"sensor = "ghost""#);
+    fn cooling_an_undefined_sensor_is_rejected() {
+        let toml = VALID.replace(r#"cools = ["cpu"]"#, r#"cools = ["ghost"]"#);
         assert!(matches!(
             parse(&toml),
-            Err(ConfigError::UndefinedSensorInRule { .. }),
+            Err(ConfigError::UndefinedSensor { .. }),
         ));
     }
 
     #[test]
-    fn target_above_ceiling_is_rejected() {
-        let toml = VALID.replace("target_c = 75.0", "target_c = 99.0");
+    fn a_group_must_cool_something_and_only_once() {
+        let toml = VALID.replace(r#"cools = ["cpu"]"#, "cools = []");
         assert!(matches!(
             parse(&toml),
-            Err(ConfigError::TargetAboveCeiling { .. }),
+            Err(ConfigError::CoolsNothing { .. })
         ));
+        let toml = VALID.replace(r#"cools = ["cpu"]"#, r#"cools = ["cpu", "cpu"]"#);
+        assert!(matches!(parse(&toml), Err(ConfigError::Duplicate(_))));
     }
 
     #[test]
-    fn hard_limit_below_ceiling_is_rejected() {
-        let toml = VALID.replace("hard_limit_c = 95.0", "hard_limit_c = 85.0");
-        assert!(matches!(
-            parse(&toml),
-            Err(ConfigError::HardLimitBelowCeiling { .. }),
-        ));
+    fn temperatures_out_of_order_are_rejected() {
+        for (from, to) in [
+            ("target_c = 75.0", "target_c = 99.0"),
+            ("limit_c = 95.0", "limit_c = 85.0"),
+        ] {
+            assert!(matches!(
+                parse(&VALID.replace(from, to)),
+                Err(ConfigError::TemperatureOrder { .. }),
+            ));
+        }
     }
 
     #[test]
-    fn rule_with_unknown_primary_group_is_rejected() {
-        let toml = VALID.replace(r#"primary = "front""#, r#"primary = "ghost""#);
-        assert!(matches!(
-            parse(&toml),
-            Err(ConfigError::UndefinedGroup { .. })
-        ));
-    }
-
-    #[test]
-    fn secondary_weight_out_of_range_is_rejected() {
-        let toml = VALID.replace("weight = 0.4", "weight = 1.5");
-        assert!(matches!(
-            parse(&toml),
-            Err(ConfigError::InvalidWeight { .. })
-        ));
-        let zero = VALID.replace("weight = 0.4", "weight = 0.0");
-        assert!(matches!(
-            parse(&zero),
-            Err(ConfigError::InvalidWeight { .. })
-        ));
-    }
-
-    #[test]
-    fn unreferenced_group_is_rejected() {
-        // Drop the rule that references the "top" group.
-        let toml = VALID.replace(
-            "[[rule]]\nsensor = \"gpu\"\ntarget_c = 70.0\nceiling_c = 95.0\ncurve = { type = \"quadratic\" }\nhysteresis_c = 3.0\nprimary = \"top\"\n",
-            "",
-        );
-        // Also drop the secondary so "top" is truly unreferenced.
-        let toml = toml.replace(r#"secondary = { group = "top", weight = 0.4 }"#, "");
-        assert!(matches!(
-            parse(&toml),
-            Err(ConfigError::UnreferencedGroup { .. })
-        ));
+    fn a_weight_out_of_range_is_rejected() {
+        for weight in ["1.5", "0.0", "nan"] {
+            let toml = VALID.replace("weight = 0.4", &format!("weight = {weight}"));
+            assert!(matches!(
+                parse(&toml),
+                Err(ConfigError::InvalidWeight { .. })
+            ));
+        }
     }
 
     #[test]
@@ -638,7 +556,7 @@ primary = "top"
         );
         let config = parse(&toml).expect("valid piecewise");
         assert!(matches!(
-            config.rules[1].curve,
+            config.sensors["gpu"].curve,
             ResponseCurve::Piecewise { .. },
         ));
     }

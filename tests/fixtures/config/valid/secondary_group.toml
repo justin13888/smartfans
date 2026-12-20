@@ -1,10 +1,11 @@
 [sensors]
-cpu = "k10temp:Tctl"
-gpu = "amdgpu:junction"
+cpu = { id = "k10temp:Tctl", target_c = 70.0, ceiling_c = 90.0 }
+gpu = { id = "amdgpu:junction", target_c = 70.0, ceiling_c = 90.0 }
 
 [[fan_group]]
 id = "front_intake"
 channels = [{ hwmon = "nct6798", pwm = 1 }]
+cools = ["cpu"]
 floor = 60
 ceiling = 240
 slew_normal = 2.0
@@ -14,23 +15,10 @@ dwell_secs = 30
 [[fan_group]]
 id = "top_exhaust"
 channels = [{ hwmon = "nct6798", pwm = 2 }]
+cools = [{ sensor = "cpu", weight = 0.4 }, "gpu"]
 floor = 60
 ceiling = 240
 slew_normal = 2.0
 slew_emergency = 50.0
 dwell_secs = 30
 
-[[rule]]
-sensor = "cpu"
-target_c = 70.0
-ceiling_c = 90.0
-hysteresis_c = 2.0
-primary = "front_intake"
-secondary = { group = "top_exhaust", weight = 0.4 }
-
-[[rule]]
-sensor = "gpu"
-target_c = 70.0
-ceiling_c = 90.0
-hysteresis_c = 2.0
-primary = "top_exhaust"

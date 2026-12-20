@@ -4,18 +4,16 @@
 //! name* (so it survives `hwmonN` renumbering across boots). At daemon startup
 //! those names are resolved against the live hwmon tree into [`PwmChannel`]s.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 
 use indexmap::IndexMap;
 
 use crate::actuator::Actuator;
 use crate::config::{Config, ConfigError};
-use crate::health::{Health, Severity};
 use crate::hwmon::{Catalogue, HwmonError};
 use crate::safety::SafetyConfig;
-use crate::sensor::{self, SensorDescriptor};
-use crate::types::{Celsius, GroupId, PwmChannel, SensorId};
+use crate::types::{GroupId, PwmChannel};
 
 use super::DaemonError;
 
@@ -115,47 +113,16 @@ pub fn resolve_channels(
 }
 
 /// Derive the monitor's thresholds.
-///
-/// A rule without a `hard_limit_c` uses the critical temperature its sensor
-/// reports, if any. When rules share a sensor the lowest limit wins.
 #[must_use]
-pub fn safety_config_from(
-    config: &Config,
-    available: &[SensorDescriptor],
-    health: &Health,
-) -> SafetyConfig {
-    let mut unlimited = Vec::new();
-    let mut hard_limits: HashMap<SensorId, Celsius> = HashMap::new();
-    for rule in &config.rules {
-        let reported = || {
-            sensor::find(available, &rule.sensor_id)
-                .and_then(|sensor| sensor.limits.crit)
-                .filter(|crit| crit.0 > rule.ceiling_c.0)
-        };
-        let Some(limit) = rule.hard_limit_c.or_else(reported) else {
-            unlimited.push(rule.sensor_alias.clone());
-            continue;
-        };
-        hard_limits
-            .entry(rule.sensor_id.clone())
-            .and_modify(|lowest| lowest.0 = lowest.0.min(limit.0))
-            .or_insert(limit);
-    }
-    if unlimited.is_empty() {
-        health.clear("no-limit");
-    } else {
-        health.raise(
-            "no-limit",
-            Severity::Warning,
-            format!("No hard limit for: {}", unlimited.join(", ")),
-            "Its driver reports none, so set hard_limit_c in the configuration",
-        );
-    }
+pub fn safety_config_from(config: &Config) -> SafetyConfig {
     SafetyConfig {
         max_sensor_misses: config.safety.max_sensor_misses,
         heartbeat_timeout: config.safety.heartbeat_timeout,
         stall_tolerance: config.safety.stall_tolerance,
-        hard_limits,
+        hard_limits: config
+            .cooled_sensors()
+            .map(|(_, sensor)| (sensor.spec.id.clone(), sensor.thresholds().limit))
+            .collect(),
     }
 }
 
@@ -163,16 +130,17 @@ pub fn safety_config_from(
 mod tests {
     use super::*;
     use crate::config;
-    use crate::sensor::{RealHwmonSource, SensorSource as _};
     use crate::testkit::FakeSysfs;
+    use crate::types::{Celsius, SensorId};
 
     const CONFIG: &str = r#"
 [sensors]
-cpu = "k10temp:Tctl"
+cpu = { id = "k10temp:Tctl", target_c = 75.0, ceiling_c = 90.0, limit_c = 95.0 }
 
 [[fan_group]]
 id = "front"
 channels = [{ hwmon = "nct6798", pwm = 1 }]
+cools = ["cpu"]
 tach_channel = { hwmon = "nct6798", fan = 1 }
 floor = 60
 ceiling = 255
@@ -180,13 +148,6 @@ slew_normal = 2.0
 slew_emergency = 50.0
 dwell_secs = 30
 
-[[rule]]
-sensor = "cpu"
-target_c = 75.0
-ceiling_c = 90.0
-hard_limit_c = 95.0
-hysteresis_c = 2.0
-primary = "front"
 "#;
 
     #[test]
@@ -216,30 +177,11 @@ primary = "front"
     }
 
     #[test]
-    fn safety_config_folds_rule_hard_limits() {
-        let cfg = config::parse(CONFIG).expect("config");
-        let safety = safety_config_from(&cfg, &[], &Health::default());
-        assert_eq!(
-            safety.hard_limits[&SensorId::from("k10temp:Tctl")],
-            Celsius(95.0),
-        );
-    }
-
-    #[test]
-    fn a_rule_without_a_limit_uses_the_one_its_sensor_reports() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut tree = FakeSysfs::create(dir.path()).expect("tree");
-        let chip = tree.add_chip("k10temp").expect("chip");
-        chip.add_temp(1, Some("Tctl"), 50_000).expect("temp");
-        chip.write_raw("temp1_crit", "98000").expect("crit");
-        let available = RealHwmonSource::new(dir.path())
-            .discover()
-            .expect("discover");
-        let cfg = config::parse(&CONFIG.replace("hard_limit_c = 95.0", "")).expect("config");
-        assert_eq!(
-            safety_config_from(&cfg, &available, &Health::default()).hard_limits
-                [&SensorId::from("k10temp:Tctl")],
-            Celsius(98.0),
-        );
+    fn the_monitor_gets_every_cooled_sensors_limit() {
+        let unused = CONFIG.replace("[sensors]", "[sensors]\ndisk = \"nvme:Composite\"");
+        let cfg = config::parse(&unused).expect("config");
+        let limits = safety_config_from(&cfg).hard_limits;
+        let expected = (SensorId::from("k10temp:Tctl"), Celsius(95.0));
+        assert_eq!(limits.into_iter().collect::<Vec<_>>(), [expected]);
     }
 }

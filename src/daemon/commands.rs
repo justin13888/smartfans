@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::RwLock;
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, SensorConfig};
 use crate::health::{Health, Severity};
 use crate::ipc::{Command, ReloadOutcome, ReloadSource, Reply};
 use crate::types::{GroupId, unix_millis_now};
@@ -165,25 +165,16 @@ fn check_client_config(active: &Config, proposed: &Config) -> Result<(), String>
             "[daemon], [safety] and [telemetry] can only be changed in the file".to_owned(),
         );
     }
-    for rule in &active.rules {
-        let limit = |config: &Config| {
-            let limits = config
-                .rules
-                .iter()
-                .filter(|r| r.sensor_id == rule.sensor_id);
-            limits
-                .filter_map(|r| r.hard_limit_c.map(|limit| limit.0))
-                .reduce(f32::min)
-        };
-        let loosened = match (limit(active), limit(proposed)) {
-            (Some(old), Some(new)) => new > old,
-            (Some(_), None) => true,
-            (None, _) => !proposed.rules.iter().any(|r| r.sensor_id == rule.sensor_id),
-        };
-        if loosened {
+    for (name, sensor) in active.cooled_sensors() {
+        let same = |(_, other): &(&String, &SensorConfig)| other.spec.id == sensor.spec.id;
+        let Some((_, proposed)) = proposed.cooled_sensors().find(same) else {
             return Err(format!(
-                "the rule or hard limit for '{}' can only be raised or removed in the file",
-                rule.sensor_alias,
+                "'{name}' can only be left uncooled by editing the file"
+            ));
+        };
+        if proposed.thresholds().limit.0 > sensor.thresholds().limit.0 {
+            return Err(format!(
+                "the limit of '{name}' can only be raised in the file"
             ));
         }
     }
@@ -211,6 +202,11 @@ async fn reload(
         .daemon
         .ipc_socket_path
         .clone_from(&ctx.config.daemon.ipc_socket_path);
+    let available = ctx.sensor.discover().map_err(|error| error.to_string())?;
+    config
+        .validate_sensor_ids(&available)
+        .and_then(|()| config.adopt_reported_limits(&available))
+        .map_err(|error| error.to_string())?;
     if from_client {
         check_client_config(&ctx.config, &config)?;
     }
@@ -237,9 +233,10 @@ mod tests {
     #[test]
     fn clients_may_tune_but_not_loosen_safeguards() {
         assert!(allowed("target_c = 75.0", "target_c = 70.0"));
-        assert!(allowed("hard_limit_c = 95.0", "hard_limit_c = 92.0"));
-        assert!(!allowed("hard_limit_c = 95.0", "hard_limit_c = 99.0"));
-        assert!(!allowed("hard_limit_c = 95.0", ""));
+        assert!(allowed("limit_c = 95.0", "limit_c = 92.0"));
+        assert!(!allowed("limit_c = 95.0", "limit_c = 99.0"));
+        // Without one, the driver's applies, if it is not higher.
+        assert!(allowed(", limit_c = 95.0", ""));
         assert!(!allowed(
             "poll_interval_ms = 1000",
             "poll_interval_ms = 2000"
@@ -253,10 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn clients_may_not_stop_watching_a_sensor() {
-        let rule = ACTIVE.rfind("[[rule]]").expect("a last rule");
-        let active = config::parse(ACTIVE).expect("active");
-        let proposed = config::parse(&ACTIVE[..rule]).expect("proposed");
-        assert!(check_client_config(&active, &proposed).is_err());
+    fn clients_may_not_stop_cooling_a_sensor() {
+        assert!(!allowed(r#", "nvme_composite"]"#, "]"));
     }
 }

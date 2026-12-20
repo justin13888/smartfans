@@ -100,8 +100,7 @@ pub enum Request {
         /// Seconds to hold each step before advancing.
         hold_secs: u32,
         /// Optional per-job sensor panic temperature, °C. `None` defaults to
-        /// the minimum of each rule's `hard_limit_c` (or `ceiling_c + 10`
-        /// when no hard limit is configured).
+        /// each sensor's own limit.
         abort_on_sensor_c: Option<f32>,
     },
     /// Cancel any in-progress characterization job. Groups under test return
@@ -179,7 +178,7 @@ pub struct DaemonState {
     pub commands: HashMap<GroupId, f32>,
     /// Most-recent tachometer reading per group (RPM).
     pub tachs: HashMap<GroupId, Option<u32>>,
-    /// The binding (maximum-demand) rule's sensor alias per group.
+    /// The sensor each group follows, unless it is at its floor.
     pub binding_rules: HashMap<GroupId, String>,
     /// What is wrong, and what happened lately.
     #[serde(default)]

@@ -31,16 +31,13 @@ pub(crate) struct RawConfig {
     /// The `[[fan_group]]` array.
     #[serde(default)]
     pub fan_group: Vec<RawFanGroup>,
-    /// The `[[rule]]` array.
-    #[serde(default)]
-    pub rule: Vec<RawRule>,
 }
 
 /// A `[sensors]` entry: a bare ID, or a table with options.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
     untagged,
-    expecting = "expected a sensor ID or a table with `id` and optional `poll_secs`, `average_secs` and `stuck_after_secs`"
+    expecting = "expected a sensor ID or a table with `id` and optionally `limit_c`, `target_c`, `ceiling_c`, `curve`, `hysteresis_c`, `average_secs`, `poll_secs` and `stuck_after_secs`"
 )]
 pub(crate) enum RawSensor {
     /// `cpu = "k10temp:Tctl"`
@@ -55,6 +52,22 @@ pub(crate) enum RawSensor {
 pub(crate) struct RawSensorDetail {
     /// Sensor ID.
     pub id: String,
+    /// Temperature at which the part is at risk, if its driver reports none or
+    /// a wrong one.
+    #[serde(default)]
+    pub limit_c: Option<f32>,
+    /// Temperature up to which the fans stay at their floor.
+    #[serde(default)]
+    pub target_c: Option<f32>,
+    /// Temperature at which the fans reach their ceiling.
+    #[serde(default)]
+    pub ceiling_c: Option<f32>,
+    /// How demand grows between target and ceiling.
+    #[serde(default)]
+    pub curve: Option<ResponseCurve>,
+    /// How far the average must move before the fans may, degrees Celsius.
+    #[serde(default)]
+    pub hysteresis_c: Option<f32>,
     /// Seconds between hardware reads.
     #[serde(default)]
     pub poll_secs: Option<u32>,
@@ -72,6 +85,11 @@ impl RawSensor {
         match self {
             Self::Id(id) => RawSensorDetail {
                 id: id.clone(),
+                limit_c: None,
+                target_c: None,
+                ceiling_c: None,
+                curve: None,
+                hysteresis_c: None,
                 poll_secs: None,
                 average_secs: None,
                 stuck_after_secs: None,
@@ -148,6 +166,8 @@ pub(crate) struct RawFanGroup {
     pub id: String,
     /// PWM channels driven together.
     pub channels: Vec<RawChannel>,
+    /// The sensors this group's airflow cools.
+    pub cools: Vec<RawCooling>,
     /// Optional tachometer channel for health monitoring.
     #[serde(default)]
     pub tach_channel: Option<RawTachChannel>,
@@ -155,15 +175,45 @@ pub(crate) struct RawFanGroup {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pwm_mode: Option<PwmMode>,
     /// Minimum duty cycle (PWM 0-255).
+    #[serde(default = "default_floor")]
     pub floor: u8,
     /// Maximum duty cycle (PWM 0-255).
+    #[serde(default = "default_ceiling")]
     pub ceiling: u8,
     /// Normal-operation slew rate, PWM steps per second.
+    #[serde(default = "default_slew_normal")]
     pub slew_normal: f32,
     /// Emergency slew rate, PWM steps per second.
+    #[serde(default = "default_slew_emergency")]
     pub slew_emergency: f32,
-    /// Minimum seconds between duty changes.
+    /// Seconds to rest after a change.
+    #[serde(default = "default_dwell_secs")]
     pub dwell_secs: u32,
+}
+
+/// Every common fan still turns at this duty, and is quiet.
+fn default_floor() -> u8 {
+    60
+}
+
+/// Full speed.
+fn default_ceiling() -> u8 {
+    255
+}
+
+/// Slow enough that nobody notices a change: 100 seconds from floor to ceiling.
+fn default_slew_normal() -> f32 {
+    2.0
+}
+
+/// Four seconds from floor to ceiling.
+fn default_slew_emergency() -> f32 {
+    50.0
+}
+
+/// Long enough to see what a change did.
+fn default_dwell_secs() -> u32 {
+    30
 }
 
 /// One PWM channel reference inside a fan group.
@@ -186,37 +236,25 @@ pub(crate) struct RawTachChannel {
     pub fan: u8,
 }
 
-/// One `[[rule]]` entry.
+/// One entry of a fan group's `cools`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RawRule {
-    /// Sensor alias from `[sensors]`.
-    pub sensor: String,
-    /// Temperature below which the fan group stays at its floor.
-    pub target_c: f32,
-    /// Temperature at which the fan group reaches its ceiling.
-    pub ceiling_c: f32,
-    /// Response curve between target and ceiling.
-    #[serde(default)]
-    pub curve: ResponseCurve,
-    /// Hysteresis deadband, degrees Celsius.
-    pub hysteresis_c: f32,
-    /// Optional hard panic threshold (must exceed `ceiling_c`).
-    #[serde(default)]
-    pub hard_limit_c: Option<f32>,
-    /// Fan group that receives this rule's full demand.
-    pub primary: String,
-    /// Optional fan group that receives a weighted fraction of the demand.
-    #[serde(default)]
-    pub secondary: Option<RawSecondary>,
+#[serde(
+    untagged,
+    expecting = "expected a sensor's name or a table with `sensor` and `weight`"
+)]
+pub(crate) enum RawCooling {
+    /// `cools = ["cpu"]`
+    Sensor(String),
+    /// `cools = [{ sensor = "cpu", weight = 0.5 }]`
+    Weighted(RawWeightedCooling),
 }
 
-/// The optional `secondary` table of a rule.
+/// The table form of a `cools` entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct RawSecondary {
-    /// Secondary fan group identifier.
-    pub group: String,
-    /// Demand weight, in `(0.0, 1.0]`.
+pub(crate) struct RawWeightedCooling {
+    /// Name from `[sensors]`.
+    pub sensor: String,
+    /// Share of the sensor's demand this group answers, in `(0.0, 1.0]`.
     pub weight: f32,
 }

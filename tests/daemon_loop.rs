@@ -16,29 +16,25 @@ use tokio::sync::RwLock;
 
 const CONFIG_ONE_GROUP: &str = r#"
 [sensors]
-cpu = "k10temp:Tctl"
+cpu = { id = "k10temp:Tctl", target_c = 70.0, ceiling_c = 90.0 }
 [[fan_group]]
 id = "front"
 channels = [{ hwmon = "nct6798", pwm = 1 }]
+cools = ["cpu"]
 floor = 60
 ceiling = 255
 slew_normal = 6.0
 slew_emergency = 80.0
 dwell_secs = 1
-[[rule]]
-sensor = "cpu"
-target_c = 70.0
-ceiling_c = 90.0
-hysteresis_c = 2.0
-primary = "front"
 "#;
 
 const CONFIG_TWO_GROUPS: &str = r#"
 [sensors]
-cpu = "k10temp:Tctl"
+cpu = { id = "k10temp:Tctl", target_c = 70.0, ceiling_c = 90.0 }
 [[fan_group]]
 id = "front"
 channels = [{ hwmon = "nct6798", pwm = 1 }]
+cools = ["cpu"]
 floor = 60
 ceiling = 255
 slew_normal = 6.0
@@ -47,18 +43,12 @@ dwell_secs = 1
 [[fan_group]]
 id = "rear"
 channels = [{ hwmon = "nct6798", pwm = 2 }]
+cools = [{ sensor = "cpu", weight = 0.5 }]
 floor = 50
 ceiling = 255
 slew_normal = 6.0
 slew_emergency = 80.0
 dwell_secs = 1
-[[rule]]
-sensor = "cpu"
-target_c = 70.0
-ceiling_c = 90.0
-hysteresis_c = 2.0
-primary = "front"
-secondary = { group = "rear", weight = 0.5 }
 "#;
 
 /// Build a fake `nct6798` chip with two PWM channels and two fans.

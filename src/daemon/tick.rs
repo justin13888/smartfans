@@ -5,10 +5,10 @@
 //! (so the monitor reflects this tick's intent), then the duties are written,
 //! telemetry recorded, and the shared [`DaemonState`] snapshot updated.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use crate::config::Config;
+use crate::config::{Config, FanGroupConfig};
 use crate::health::{HealthReport, Severity};
 use crate::ipc::{DaemonState, SensorSnapshot};
 use crate::safety::Heartbeat;
@@ -46,7 +46,7 @@ pub async fn control_tick(ctx: &mut LoopCtx, now: Instant) -> Result<(), Control
     ctx.overrides.retain(|_, over| now < over.expires_at);
 
     // The controller always runs — even under an override — so the snapshot
-    // shows the computed duty and the binding rule stays live.
+    // shows the computed duty and what it follows stays live.
     let (mut commands, next_state) = ctx.controller.step(&readings, ctx.ctrl_state.clone(), now);
     ctx.ctrl_state = next_state;
     apply_overrides(&mut commands, &ctx.overrides, &ctx.config, &readings);
@@ -153,9 +153,8 @@ fn update_miss_counts(
     config: &Config,
     readings: &SensorReadings,
 ) {
-    // Several rules may share a sensor, which is still only one miss.
-    let watched: HashSet<_> = config.rules.iter().map(|rule| &rule.sensor_id).collect();
-    for id in watched {
+    for (_, sensor) in config.cooled_sensors() {
+        let id = &sensor.spec.id;
         let count = miss.entry(id.clone()).or_insert(0);
         if readings.contains_key(id) {
             *count = 0;
@@ -175,23 +174,27 @@ fn apply_overrides(
     readings: &SensorReadings,
 ) {
     for (group, over) in overrides {
-        let too_hot = config.rules.iter().any(|rule| {
-            let cooled_by_group = rule.primary == *group
-                || rule.secondary.as_ref().is_some_and(|s| s.group == *group);
-            cooled_by_group
-                && readings
-                    .get(&rule.sensor_id)
-                    .is_none_or(|reading| reading.value.0 >= rule.ceiling_c.0)
-        });
-        if too_hot {
-            continue;
-        }
-        if let Some(group_config) = config.fan_groups.get(group) {
+        if let Some(group_config) = config.fan_groups.get(group)
+            && !too_hot_to_override(group_config, config, readings)
+        {
             let duty = DutyCycle::from_fraction(over.fraction)
                 .clamp(group_config.floor, group_config.ceiling);
             commands.insert(group.clone(), duty);
         }
     }
+}
+
+/// Whether a sensor that a group cools is past its ceiling or unreadable.
+fn too_hot_to_override(group: &FanGroupConfig, config: &Config, readings: &SensorReadings) -> bool {
+    let mut sensors = group
+        .cools
+        .iter()
+        .filter_map(|c| config.sensors.get(&c.sensor));
+    sensors.any(|sensor| {
+        readings
+            .get(&sensor.spec.id)
+            .is_none_or(|reading| reading.value.0 >= sensor.thresholds().ceiling.0)
+    })
 }
 
 /// Write every group's duty to every one of its channels, noting which writes
@@ -324,7 +327,6 @@ fn build_daemon_state(
     tachs: &HashMap<GroupId, Option<Rpm>>,
     now: Instant,
 ) -> DaemonState {
-    let binding = ctx.controller.binding_rules(readings, &ctx.ctrl_state);
     DaemonState {
         observing: ctx.actuator.observes_only(),
         timestamp_ms: unix_millis_now(),
@@ -356,9 +358,15 @@ fn build_daemon_state(
             .iter()
             .map(|(group, tach)| (group.clone(), tach.map(|rpm| rpm.0)))
             .collect(),
-        binding_rules: binding
+        // At its floor, a group follows nothing.
+        binding_rules: ctx
+            .ctrl_state
+            .demands
             .iter()
-            .map(|(group, sensor)| (group.clone(), alias_for(&ctx.config, sensor)))
+            .filter_map(|(id, demands)| {
+                let (group, highest) = (ctx.config.fan_groups.get(id)?, demands.first()?);
+                (highest.duty > group.floor).then(|| (id.clone(), highest.sensor.clone()))
+            })
             .collect(),
         health: HealthReport::clone(&ctx.health.report()),
         safety_status: ctx.safety_verdict.borrow().status(),
@@ -375,15 +383,6 @@ fn build_daemon_state(
     }
 }
 
-/// Find the configured alias for a sensor id, falling back to the id itself.
-fn alias_for(config: &Config, sensor_id: &SensorId) -> String {
-    config
-        .rules
-        .iter()
-        .find(|rule| &rule.sensor_id == sensor_id)
-        .map_or_else(|| sensor_id.0.clone(), |rule| rule.sensor_alias.clone())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,27 +391,27 @@ mod tests {
 
     const CONFIG: &str = r#"
 [sensors]
-cpu = "k10temp:Tctl"
+cpu = { id = "k10temp:Tctl", target_c = 75.0, ceiling_c = 90.0 }
 [[fan_group]]
 id = "front"
 channels = [{ hwmon = "nct6798", pwm = 1 }]
+cools = ["cpu"]
 floor = 60
 ceiling = 255
 slew_normal = 2.0
 slew_emergency = 50.0
 dwell_secs = 30
-[[rule]]
-sensor = "cpu"
-target_c = 75.0
-ceiling_c = 90.0
-hysteresis_c = 2.0
-primary = "front"
 "#;
 
     #[test]
     fn miss_counts_increment_then_reset() {
-        let second_rule = &CONFIG[CONFIG.find("[[rule]]").expect("rule")..];
-        let cfg = config::parse(&format!("{CONFIG}{second_rule}")).expect("config");
+        let second_group = r#"
+[[fan_group]]
+id = "rear"
+channels = [{ hwmon = "nct6798", pwm = 2 }]
+cools = ["cpu"]
+"#;
+        let cfg = config::parse(&format!("{CONFIG}{second_group}")).expect("config");
         let mut miss = HashMap::new();
         let id = SensorId::from("k10temp:Tctl");
 
@@ -464,13 +463,6 @@ primary = "front"
         // Heat, or not knowing, outranks the override.
         assert_eq!(pinned(&at(90.0)), DutyCycle(100));
         assert_eq!(pinned(&SensorReadings::new()), DutyCycle(100));
-    }
-
-    #[test]
-    fn alias_for_resolves_the_rule_alias() {
-        let cfg = config::parse(CONFIG).expect("config");
-        assert_eq!(alias_for(&cfg, &SensorId::from("k10temp:Tctl")), "cpu",);
-        assert_eq!(alias_for(&cfg, &SensorId::from("unknown")), "unknown",);
     }
 
     mod loop_tests {

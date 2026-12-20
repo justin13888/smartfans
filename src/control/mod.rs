@@ -4,10 +4,9 @@
 //! timing passed in explicitly — so the whole control algorithm can be tested
 //! deterministically and exhaustively.
 //!
-//! The algorithm, per rule: average and hysteresis-filter the sensor, evaluate the
-//! response curve, scale the result into the fan group's `[floor, ceiling]`
-//! band, and mix competing rules per group by taking the **maximum** demand.
-//! Then per group: a [`Ramp`] moves the duty there at the slew rate and rests
+//! Per sensor: average the readings, ignore small changes, and evaluate the
+//! response curve. Per group: scale each cooled sensor's result into the group's
+//! `[floor, ceiling]` band and take the **maximum**. Then a [`Ramp`] moves the duty there at the slew rate and rests
 //! for the dwell time once it arrives.
 
 mod curve;
@@ -18,11 +17,12 @@ pub use curve::{PiecewisePoint, ResponseCurve};
 pub use filter::{AverageFilter, HysteresisFilter};
 pub use ramp::{Pace, Ramp};
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::config::Config;
+use crate::config::{Config, Cooling, FanGroupConfig, SensorConfig, Thresholds};
 use crate::types::{Celsius, DutyCycle, FanCommands, GroupId, SensorId, SensorReadings};
 
 /// All state carried from one control tick to the next.
@@ -39,6 +39,8 @@ pub struct ControllerState {
     pub ramps: HashMap<GroupId, Ramp>,
     /// Whether each group is currently in emergency (ceiling-crossed) mode.
     pub emergency: HashMap<GroupId, bool>,
+    /// What each sensor asks of each group that cools it, highest first.
+    pub demands: HashMap<GroupId, Vec<Demand>>,
     /// Timestamp of the previous tick (`None` before the first tick).
     pub last_tick: Option<Instant>,
 }
@@ -61,6 +63,7 @@ impl ControllerState {
                 .keys()
                 .map(|id| (id.clone(), false))
                 .collect(),
+            demands: HashMap::new(),
             last_tick: None,
         }
     }
@@ -83,6 +86,17 @@ impl ControllerState {
     }
 }
 
+/// What one sensor asks of one group.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Demand {
+    /// The sensor's name.
+    pub sensor: String,
+    /// The duty it asks for.
+    pub duty: DutyCycle,
+    /// Whether it is past its ceiling, which makes the group hurry.
+    pub emergency: bool,
+}
+
 /// The fan control engine.
 ///
 /// Stateless: all mutable state lives in [`ControllerState`]. Re-create the
@@ -92,17 +106,12 @@ pub struct Controller {
     config: Arc<Config>,
 }
 
-/// Per-group demand result, shared by [`Controller::step`] and
-/// [`Controller::binding_rules`].
-struct DemandResult {
-    /// Group → (maximum demanded duty, the sensor that produced it).
-    best: HashMap<GroupId, (DutyCycle, SensorId)>,
-    /// Group → whether any rule places it in emergency mode.
-    emergency: HashMap<GroupId, bool>,
-    /// Updated running average per sensor.
-    averaged: HashMap<SensorId, Celsius>,
-    /// Updated smoothed temperature per sensor.
-    smoothed: HashMap<SensorId, Celsius>,
+/// A sensor after filtering.
+struct Filtered {
+    /// What its curve asks for, in `[0, 1]`.
+    fraction: f32,
+    /// The latest reading, or the average if it cannot be read.
+    hottest: Celsius,
 }
 
 impl Controller {
@@ -127,150 +136,130 @@ impl Controller {
         let elapsed = state.last_tick.map_or(0.0, |last| {
             now.saturating_duration_since(last).as_secs_f32()
         });
-        let demands = self.evaluate_demands(readings, &state, elapsed);
+        let mut next = ControllerState {
+            averaged: HashMap::new(),
+            smoothed: HashMap::new(),
+            ramps: HashMap::new(),
+            emergency: HashMap::new(),
+            demands: HashMap::new(),
+            last_tick: Some(now),
+        };
+        let filtered: HashMap<&str, Filtered> = self
+            .config
+            .cooled_sensors()
+            .filter_map(|(name, sensor)| {
+                let filtered = filter(sensor, readings, &state, &mut next, elapsed)?;
+                Some((name.as_str(), filtered))
+            })
+            .collect();
 
         let mut commands = FanCommands::new();
-        let mut ramps = HashMap::new();
-        for (group_id, group) in &self.config.fan_groups {
-            let emergency = demands.emergency.get(group_id).copied().unwrap_or(false);
-            let demand = demands
-                .best
-                .get(group_id)
-                .map_or(group.floor, |(duty, _)| *duty);
-            let mut ramp = state
-                .ramps
-                .get(group_id)
-                .cloned()
-                .unwrap_or_else(|| Ramp::resting_at(group.floor));
+        for (id, group) in &self.config.fan_groups {
+            let was_emergency = state.emergency.get(id).copied().unwrap_or(false);
+            let mut demands = self.demands(group, &filtered, was_emergency);
+            // Ties go to whichever sensor is listed first.
+            demands.sort_by_key(|demand| Reverse(demand.duty));
+            let emergency = demands.iter().any(|demand| demand.emergency);
+            let demand = demands.first().map_or(group.floor, |demand| demand.duty);
             let pace = Pace {
                 normal: group.slew_normal,
                 emergency: group.slew_emergency,
                 dwell: Duration::from_secs(group.dwell_secs.into()),
             };
+            let mut ramp = state
+                .ramps
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| Ramp::resting_at(group.floor));
             ramp.advance(demand, &pace, elapsed, now, emergency);
-            commands.insert(
-                group_id.clone(),
-                ramp.duty().clamp(group.floor, group.ceiling),
-            );
-            ramps.insert(group_id.clone(), ramp);
+            let duty = ramp.duty().clamp(group.floor, group.ceiling);
+            commands.insert(id.clone(), duty);
+            next.ramps.insert(id.clone(), ramp);
+            next.emergency.insert(id.clone(), emergency);
+            next.demands.insert(id.clone(), demands);
         }
-
-        let new_state = ControllerState {
-            averaged: demands.averaged,
-            smoothed: demands.smoothed,
-            ramps,
-            emergency: demands.emergency,
-            last_tick: Some(now),
-        };
-        (commands, new_state)
+        (commands, next)
     }
 
-    /// Identify the rule that is the binding (maximum-demand) constraint for
-    /// each fan group. Used by the IPC state snapshot and the TUI debug tab.
-    #[must_use]
-    pub fn binding_rules(
+    /// What each sensor asks of a group.
+    fn demands(
         &self,
-        readings: &SensorReadings,
-        state: &ControllerState,
-    ) -> HashMap<GroupId, SensorId> {
-        self.evaluate_demands(readings, state, 0.0)
-            .best
-            .into_iter()
-            .map(|(group, (_, sensor))| (group, sensor))
-            .collect()
-    }
-
-    /// Compute, per group, the maximum demanded duty (and its sensor) and the
-    /// emergency state, along with the updated smoothed temperatures.
-    fn evaluate_demands(
-        &self,
-        readings: &SensorReadings,
-        state: &ControllerState,
-        elapsed: f32,
-    ) -> DemandResult {
-        let mut averaged: HashMap<SensorId, Celsius> = HashMap::new();
-        let mut smoothed: HashMap<SensorId, Celsius> = HashMap::new();
-        let mut best: HashMap<GroupId, (DutyCycle, SensorId)> = HashMap::new();
-        let mut emergency: HashMap<GroupId, bool> = self
-            .config
-            .fan_groups
-            .keys()
-            .map(|id| (id.clone(), false))
-            .collect();
-
-        for rule in &self.config.rules {
-            let raw = readings.get(&rule.sensor_id).map(|reading| reading.value);
-            let average = match (raw, state.averaged.get(&rule.sensor_id)) {
-                (Some(raw), Some(previous)) => {
-                    let filter = AverageFilter {
-                        window: rule.average,
-                    };
-                    filter.apply(raw, *previous, elapsed)
-                }
-                (Some(raw), None) => raw,
-                (None, Some(previous)) => *previous,
-                // A sensor never yet seen contributes nothing this tick.
-                (None, None) => continue,
+        group: &FanGroupConfig,
+        filtered: &HashMap<&str, Filtered>,
+        was_emergency: bool,
+    ) -> Vec<Demand> {
+        let mut demands = Vec::with_capacity(group.cools.len());
+        for Cooling {
+            sensor: name,
+            weight,
+        } in &group.cools
+        {
+            let (Some(sensor), Some(found)) =
+                (self.config.sensors.get(name), filtered.get(name.as_str()))
+            else {
+                continue;
             };
-            averaged.insert(rule.sensor_id.clone(), average);
-            let steady = state
-                .smoothed
-                .get(&rule.sensor_id)
-                .map_or(average, |previous| {
-                    let filter = HysteresisFilter {
-                        deadband: rule.hysteresis_c,
-                    };
-                    filter.apply(average, *previous)
-                });
-            smoothed.insert(rule.sensor_id.clone(), steady);
-            // Past the ceiling, neither filter may hold the fans back.
-            let hottest = raw.unwrap_or(average);
-            let temp = if hottest.0 >= rule.ceiling_c.0 {
-                hottest
+            // A group in an emergency only leaves it once the sensor is clearly
+            // below its ceiling again.
+            let margin = if was_emergency {
+                sensor.hysteresis_c / 2.0
             } else {
-                steady
+                0.0
             };
-            let fraction = rule.curve.evaluate(temp, rule.target_c, rule.ceiling_c);
-
-            let targets = std::iter::once((&rule.primary, 1.0_f32)).chain(
-                rule.secondary
-                    .iter()
-                    .map(|secondary| (&secondary.group, secondary.weight)),
-            );
-            for (group_id, weight) in targets {
-                let Some(group) = self.config.fan_groups.get(group_id) else {
-                    continue;
-                };
-                let demand = scale_demand(group.floor, group.ceiling, fraction, weight);
-                let replace = best
-                    .get(group_id)
-                    .is_none_or(|(current, _)| demand > *current);
-                if replace {
-                    best.insert(group_id.clone(), (demand, rule.sensor_id.clone()));
-                }
-
-                // Emergency is per-group and latched: a group already in
-                // emergency only leaves it once the sensor drops below
-                // `ceiling - hysteresis/2`.
-                let was_emergency = state.emergency.get(group_id).copied().unwrap_or(false);
-                let threshold = if was_emergency {
-                    rule.ceiling_c.0 - rule.hysteresis_c / 2.0
-                } else {
-                    rule.ceiling_c.0
-                };
-                if hottest.0 >= threshold {
-                    emergency.insert(group_id.clone(), true);
-                }
-            }
+            demands.push(Demand {
+                sensor: name.clone(),
+                duty: scale_demand(group.floor, group.ceiling, found.fraction, *weight),
+                emergency: found.hottest.0 >= sensor.thresholds().ceiling.0 - margin,
+            });
         }
-
-        DemandResult {
-            best,
-            emergency,
-            averaged,
-            smoothed,
-        }
+        demands
     }
+}
+
+/// Filter one sensor's reading, noting the new averages in `next`. `None` if it
+/// has never been read, in which case it asks for nothing: the safety monitor
+/// deals with it.
+fn filter(
+    sensor: &SensorConfig,
+    readings: &SensorReadings,
+    state: &ControllerState,
+    next: &mut ControllerState,
+    elapsed: f32,
+) -> Option<Filtered> {
+    let id = &sensor.spec.id;
+    let raw = readings.get(id).map(|reading| reading.value);
+    let average = match (raw, state.averaged.get(id).copied()) {
+        (Some(raw), Some(previous)) => {
+            let filter = AverageFilter {
+                window: sensor.average,
+            };
+            filter.apply(raw, previous, elapsed)
+        }
+        (only, previous) => only.or(previous)?,
+    };
+    let steady = state.smoothed.get(id).map_or(average, |previous| {
+        let filter = HysteresisFilter {
+            deadband: sensor.hysteresis_c,
+        };
+        filter.apply(average, *previous)
+    });
+    next.averaged.insert(id.clone(), average);
+    next.smoothed.insert(id.clone(), steady);
+
+    // Past the ceiling, neither filter may hold the fans back.
+    let Thresholds {
+        target, ceiling, ..
+    } = sensor.thresholds();
+    let hottest = raw.unwrap_or(average);
+    let acted_on = if hottest.0 >= ceiling.0 {
+        hottest
+    } else {
+        steady
+    };
+    Some(Filtered {
+        fraction: sensor.curve.evaluate(acted_on, target, ceiling),
+        hottest,
+    })
 }
 
 /// Scale a raw `[0, 1]` curve fraction (after applying `weight`) into a fan
@@ -292,15 +281,16 @@ mod tests {
     use crate::types::SensorReading;
     use proptest::prelude::*;
 
-    /// Two groups, three rules, with realistic (fast-emergency) slew rates.
+    /// Two groups that share a sensor, with realistic (fast-emergency) slew rates.
     const CONFIG: &str = r#"
 [sensors]
-cpu = "k10temp:Tctl"
-gpu = "amdgpu:junction"
+cpu = { id = "k10temp:Tctl", target_c = 70.0, ceiling_c = 90.0 }
+gpu = { id = "amdgpu:junction", target_c = 65.0, ceiling_c = 95.0 }
 
 [[fan_group]]
 id = "front"
 channels = [{ hwmon = "nct6798", pwm = 1 }]
+cools = ["cpu"]
 floor = 60
 ceiling = 240
 slew_normal = 4.0
@@ -310,26 +300,13 @@ dwell_secs = 1
 [[fan_group]]
 id = "top"
 channels = [{ hwmon = "nct6798", pwm = 2 }]
+cools = [{ sensor = "cpu", weight = 0.5 }, "gpu"]
 floor = 50
 ceiling = 240
 slew_normal = 4.0
 slew_emergency = 120.0
 dwell_secs = 1
 
-[[rule]]
-sensor = "cpu"
-target_c = 70.0
-ceiling_c = 90.0
-hysteresis_c = 2.0
-primary = "front"
-secondary = { group = "top", weight = 0.5 }
-
-[[rule]]
-sensor = "gpu"
-target_c = 65.0
-ceiling_c = 95.0
-hysteresis_c = 2.0
-primary = "top"
 "#;
 
     fn config() -> Arc<Config> {
@@ -398,7 +375,7 @@ primary = "top"
     #[test]
     fn max_mixing_takes_the_higher_demand() {
         let controller = Controller::new(config());
-        // Both rules drive "top": cpu as secondary (weight 0.5), gpu primary.
+        // Both sensors drive "top", the cpu at half weight.
         let hot_gpu = run_to_steady(
             &controller,
             &readings(&[("k10temp:Tctl", 50.0), ("amdgpu:junction", 90.0)]),
@@ -409,8 +386,6 @@ primary = "top"
             &readings(&[("k10temp:Tctl", 89.0), ("amdgpu:junction", 50.0)]),
             400,
         );
-        // The GPU (primary, full weight) at 90 should out-demand the CPU
-        // (secondary, half weight) on the "top" group.
         assert!(hot_gpu[&GroupId::from("top")] > hot_cpu[&GroupId::from("top")]);
     }
 
@@ -438,20 +413,20 @@ primary = "top"
         assert_eq!(commands[&GroupId::from("front")], DutyCycle(60));
     }
 
-    /// Seconds for the shipped example's `front_intake` to get from one duty to
+    /// Seconds for the shipped example's `top_exhaust` to get from one duty to
     /// another with the CPU held at a temperature.
     fn seconds_to_reach(temperature: f32, from: u8, to: u8) -> u64 {
         let config = config::parse(include_str!("../../dist/config.example.toml"));
         let controller = Controller::new(Arc::new(config.expect("example")));
-        let front = GroupId::from("front_intake");
+        let top = GroupId::from("top_exhaust");
         let mut state = ControllerState::initial(&controller.config);
-        state.resume_from(&front, DutyCycle(from));
+        state.resume_from(&top, DutyCycle(from));
         let start = Instant::now();
         for second in 0..7_200 {
             let now = start + Duration::from_secs(second);
             let (commands, next) =
                 controller.step(&readings(&[("k10temp:Tctl", temperature)]), state, now);
-            if commands[&front] == DutyCycle(to) {
+            if commands[&top] == DutyCycle(to) {
                 return second;
             }
             state = next;
@@ -462,7 +437,7 @@ primary = "top"
     /// With a dwell after every step of a ramp, this took 49 minutes.
     #[test]
     fn the_shipped_settings_cross_the_whole_range_within_two_minutes() {
-        assert!(seconds_to_reach(89.99, 60, 255) <= 120);
+        assert!(seconds_to_reach(86.99, 60, 255) <= 120);
         assert!(seconds_to_reach(40.0, 255, 60) <= 120);
     }
 
@@ -509,17 +484,16 @@ primary = "top"
     }
 
     #[test]
-    fn binding_rule_is_the_highest_demand_sensor() {
+    fn demands_say_which_sensor_wants_what() {
         let controller = Controller::new(config());
         let state = ControllerState::initial(&controller.config);
-        let binding = controller.binding_rules(
-            &readings(&[("k10temp:Tctl", 88.0), ("amdgpu:junction", 50.0)]),
-            &state,
-        );
-        assert_eq!(
-            binding[&GroupId::from("front")],
-            SensorId::from("k10temp:Tctl")
-        );
+        let hot_cpu = readings(&[("k10temp:Tctl", 80.0), ("amdgpu:junction", 50.0)]);
+        let (_, state) = controller.step(&hot_cpu, state, Instant::now());
+        let demands = &state.demands[&GroupId::from("top")];
+        let found: Vec<_> = demands.iter().map(|d| (&*d.sensor, d.duty.0)).collect();
+        // Half of half of 50..240 above the floor, and nothing for the GPU.
+        assert_eq!(found, [("cpu", 98), ("gpu", 50)]);
+        assert!(!demands[0].emergency);
     }
 
     /// A state two seconds into a run: floors as duty, no dwell lock, no

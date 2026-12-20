@@ -23,13 +23,14 @@ for one that has no way to write.
 
 ## From temperature to duty
 
-1. Each rule ignores changes smaller than its hysteresis.
-2. Below `target_c` the rule asks for the group's floor. From there to
-   `ceiling_c` it follows its curve.
-3. A group takes the highest duty any of its rules asks for.
-4. The duty moves no faster than the slew limit, and then holds for the dwell
-   time. Above `ceiling_c` dwell is skipped and the faster emergency slew
-   applies.
+1. Each sensor is averaged over 30 seconds, and changes smaller than its
+   hysteresis are ignored.
+2. Below its target, 25 °C under its limit, a sensor asks for the floor. From
+   there to its ceiling, 8 °C under the limit, it asks for proportionally more.
+3. A group takes the highest duty that any sensor it cools asks for.
+4. The duty moves there no faster than the slew limit, then rests for the dwell
+   time. Past a sensor's ceiling, averaging and dwell are skipped and the faster
+   emergency slew applies.
 
 The steps after the curve are what make the fans quiet. People notice a fan
 changing speed far more than a fan running.
@@ -46,7 +47,7 @@ configuration before it takes control.
 
 ## Clients and permissions
 
-Members of the `smartfans` group can read state, reload, replace rules and
+Members of the `smartfans` group can read state, reload, retune and
 override a group for up to a day. They cannot change the safety settings,
 choose where the daemon writes files, or hold a fan low once a sensor passes its
 ceiling.

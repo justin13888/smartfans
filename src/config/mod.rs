@@ -15,9 +15,9 @@ use indexmap::IndexMap;
 
 use crate::control::ResponseCurve;
 use crate::sensor::{self, SensorDescriptor, SensorSpec};
-use crate::types::{Celsius, DutyCycle, GroupId, PwmMode, SensorId};
+use crate::types::{Celsius, DutyCycle, GroupId, PwmMode};
 
-use validate::validate;
+use validate::{check_order, validate};
 
 /// Errors produced while loading or validating configuration.
 #[derive(Debug, thiserror::Error)]
@@ -49,22 +49,6 @@ pub enum ConfigError {
         alias: String,
     },
 
-    /// A rule references a sensor alias that is not defined.
-    #[error("rule references sensor alias '{alias}' not defined in [sensors]")]
-    UndefinedSensorInRule {
-        /// The undefined alias.
-        alias: String,
-    },
-
-    /// A rule references a fan group that does not exist.
-    #[error("rule for sensor '{sensor}' references unknown fan group '{group}'")]
-    UndefinedGroup {
-        /// The rule's sensor alias.
-        sensor: String,
-        /// The unknown group name.
-        group: String,
-    },
-
     /// A fan group's floor is not below its ceiling.
     #[error("fan group '{group}': floor ({floor}) must be less than ceiling ({ceiling})")]
     FloorAboveCeiling {
@@ -76,48 +60,54 @@ pub enum ConfigError {
         ceiling: u8,
     },
 
-    /// A rule's target temperature is not below its ceiling temperature.
-    #[error(
-        "rule for sensor '{sensor}': target_c ({target}) must be less than \
-         ceiling_c ({ceiling})"
-    )]
-    TargetAboveCeiling {
-        /// The rule's sensor alias.
+    /// A fan group cools a sensor that is not defined.
+    #[error("fan group '{group}' cools '{sensor}', which is not in [sensors]")]
+    UndefinedSensor {
+        /// The fan group.
+        group: String,
+        /// The unknown name.
         sensor: String,
-        /// The configured target.
-        target: f32,
-        /// The configured ceiling.
-        ceiling: f32,
     },
 
-    /// A rule's hard limit is not above its ceiling temperature.
-    #[error(
-        "rule for sensor '{sensor}': hard_limit_c ({limit}) must be greater \
-         than ceiling_c ({ceiling})"
-    )]
-    HardLimitBelowCeiling {
-        /// The rule's sensor alias.
-        sensor: String,
-        /// The configured hard limit.
-        limit: f32,
-        /// The configured ceiling.
-        ceiling: f32,
-    },
-
-    /// A fan group is not referenced by any rule.
-    #[error(
-        "fan group '{group}' has no rules pointing to it — all groups must be \
-         referenced by at least one rule (to declare an intentionally-\
-         uncontrolled group, add a no-op rule)"
-    )]
-    UnreferencedGroup {
-        /// The unreferenced group.
+    /// A fan group cools nothing.
+    #[error("fan group '{group}' cools nothing: list its sensors in `cools`")]
+    CoolsNothing {
+        /// The fan group.
         group: String,
     },
 
-    /// A secondary group weight is outside `(0.0, 1.0]`.
-    #[error("secondary group weight {weight} must be in (0.0, 1.0]")]
+    /// A sensor's temperatures are out of order.
+    #[error(
+        "sensor '{sensor}': target ({target}°C), ceiling ({ceiling}°C) and limit \
+         ({limit}°C) must increase in that order"
+    )]
+    TemperatureOrder {
+        /// The sensor's name.
+        sensor: String,
+        /// Where the fans leave their floor.
+        target: f32,
+        /// Where they reach their ceiling.
+        ceiling: f32,
+        /// Where the part is at risk.
+        limit: f32,
+    },
+
+    /// Nobody said how hot a part may get.
+    #[error("sensor '{sensor}': its driver reports no critical temperature, so set limit_c")]
+    NoLimit {
+        /// The sensor's name.
+        sensor: String,
+    },
+
+    /// A weight is outside `(0.0, 1.0]`.
+    #[error(
+        "fan group '{group}' cools '{sensor}' with weight {weight}, which must be in (0.0, 1.0]"
+    )]
     InvalidWeight {
+        /// The fan group.
+        group: String,
+        /// The sensor.
+        sensor: String,
         /// The offending weight.
         weight: f32,
     },
@@ -144,7 +134,7 @@ pub enum ConfigError {
          temp_c ascending and have at least 2 points"
     )]
     InvalidPiecewiseCurve {
-        /// The rule's sensor alias.
+        /// The sensor's name.
         sensor: String,
     },
 
@@ -171,8 +161,8 @@ pub enum ConfigError {
     },
 
     /// The configuration would control nothing.
-    #[error("no [[rule]] is defined, so there is nothing to control")]
-    NoRules,
+    #[error("no [[fan_group]] is defined, so there is nothing to control")]
+    NoGroups,
 
     /// `max_consecutive_failures` is zero.
     #[error("max_consecutive_failures must be > 0")]
@@ -191,12 +181,10 @@ pub struct Config {
     pub safety: SafetySettings,
     /// Telemetry files.
     pub telemetry: TelemetryConfig,
-    /// Sensors by alias, in declaration order.
-    pub sensors: IndexMap<String, SensorSpec>,
+    /// Sensors by name, in declaration order.
+    pub sensors: IndexMap<String, SensorConfig>,
     /// Fan groups, keyed by ID, in declaration order.
     pub fan_groups: IndexMap<GroupId, FanGroupConfig>,
-    /// Rules in declaration order.
-    pub rules: Vec<RuleConfig>,
 }
 
 /// Daemon-wide settings from the `[daemon]` table.
@@ -239,6 +227,8 @@ pub struct FanGroupConfig {
     pub id: GroupId,
     /// PWM channels driven together (resolved to paths at daemon startup).
     pub channels: Vec<ChannelSpec>,
+    /// What its airflow cools. Only whoever built the machine knows.
+    pub cools: Vec<Cooling>,
     /// Optional tachometer channel for health monitoring.
     pub tach_channel: Option<TachChannel>,
     /// How the headers drive their fans, if not as the firmware set them.
@@ -251,7 +241,7 @@ pub struct FanGroupConfig {
     pub slew_normal: f32,
     /// Emergency slew rate, PWM steps per second.
     pub slew_emergency: f32,
-    /// Minimum seconds between duty changes.
+    /// Seconds to rest after a change.
     pub dwell_secs: u32,
 }
 
@@ -273,38 +263,71 @@ pub struct TachChannel {
     pub fan_index: u8,
 }
 
-/// One configured control rule.
+/// A sensor, and how hot what it measures may get.
 #[derive(Debug, Clone, PartialEq)]
-pub struct RuleConfig {
-    /// The sensor alias as written in the TOML (kept for error messages).
-    pub sensor_alias: String,
-    /// Resolved sensor ID.
-    pub sensor_id: SensorId,
-    /// Temperature below which the fan group stays at its floor.
-    pub target_c: Celsius,
-    /// Temperature at which the fan group reaches its ceiling.
-    pub ceiling_c: Celsius,
-    /// Response curve between target and ceiling.
+pub struct SensorConfig {
+    /// Which sensor, and how to read it.
+    pub spec: SensorSpec,
+    /// Where the part is at risk, from the file or from its driver.
+    pub limit_c: Option<Celsius>,
+    /// Where the fans leave their floor, if not the default.
+    pub target_c: Option<Celsius>,
+    /// Where the fans reach their ceiling, if not the default.
+    pub ceiling_c: Option<Celsius>,
+    /// How demand grows between target and ceiling.
     pub curve: ResponseCurve,
-    /// How long to average the sensor over. Its ceiling and hard limit go by
-    /// the reading itself.
+    /// How long to average over. The ceiling and the limit go by the reading
+    /// itself.
     pub average: Duration,
-    /// Hysteresis deadband, degrees Celsius.
+    /// How far the average must move before the fans may, degrees Celsius.
     pub hysteresis_c: f32,
-    /// Optional hard panic threshold (always above `ceiling_c`).
-    pub hard_limit_c: Option<Celsius>,
-    /// Fan group receiving this rule's full demand.
-    pub primary: GroupId,
-    /// Optional fan group receiving a weighted fraction of the demand.
-    pub secondary: Option<SecondaryGroup>,
 }
 
-/// The optional secondary fan group of a rule.
+/// The temperatures that decide what the fans do about a sensor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Thresholds {
+    /// Up to here, the fans stay at their floor.
+    pub target: Celsius,
+    /// From here on, they go to their ceiling quickly.
+    pub ceiling: Celsius,
+    /// Reaching this forces every fan to full speed until a restart.
+    pub limit: Celsius,
+}
+
+/// Distance from the limit at which fans reach their ceiling.
+const CEILING_MARGIN: f32 = 8.0;
+/// Distance from the ceiling at which fans leave their floor. Wide, because a
+/// gentle slope is what keeps them steady.
+const TARGET_MARGIN: f32 = 17.0;
+/// Assumed for a sensor that is missing and so cannot report its own limit.
+const CAUTIOUS_LIMIT: f32 = 80.0;
+/// Critical temperatures worth believing. Some firmware reports 0 or 65261.
+const PLAUSIBLE_LIMIT_C: std::ops::RangeInclusive<f32> = 50.0..=130.0;
+
+impl SensorConfig {
+    /// The temperatures in force.
+    #[must_use]
+    pub fn thresholds(&self) -> Thresholds {
+        let limit = self.limit_c.unwrap_or_else(|| {
+            let above_ceiling = self.ceiling_c.map_or(0.0, |ceiling| ceiling.0 + 5.0);
+            Celsius(CAUTIOUS_LIMIT.max(above_ceiling))
+        });
+        let ceiling = self.ceiling_c.unwrap_or(Celsius(limit.0 - CEILING_MARGIN));
+        let target = self.target_c.unwrap_or(Celsius(ceiling.0 - TARGET_MARGIN));
+        Thresholds {
+            target,
+            ceiling,
+            limit,
+        }
+    }
+}
+
+/// A sensor that a fan group cools.
 #[derive(Debug, Clone, PartialEq)]
-pub struct SecondaryGroup {
-    /// Secondary fan group identifier.
-    pub group: GroupId,
-    /// Demand weight, in `(0.0, 1.0]`.
+pub struct Cooling {
+    /// The sensor's name.
+    pub sensor: String,
+    /// Share of the sensor's demand the group answers, in `(0.0, 1.0]`.
     pub weight: f32,
 }
 
@@ -320,13 +343,59 @@ impl Config {
     /// Returns [`ConfigError::UnknownSensorAlias`] for the first alias whose
     /// sensor ID is not available.
     pub fn validate_sensor_ids(&self, available: &[SensorDescriptor]) -> Result<(), ConfigError> {
-        for (alias, SensorSpec { id, .. }) in &self.sensors {
+        for (alias, sensor) in &self.sensors {
+            let id = &sensor.spec.id;
             if sensor::find(available, id).is_none() {
                 return Err(ConfigError::UnknownSensorAlias {
                     alias: alias.clone(),
                     id: id.0.clone(),
                 });
             }
+        }
+        Ok(())
+    }
+
+    /// The sensors some group cools. The others are never read, so naming a
+    /// disk does not keep it awake.
+    pub fn cooled_sensors(&self) -> impl Iterator<Item = (&String, &SensorConfig)> {
+        self.sensors.iter().filter(|(name, _)| {
+            let mut edges = self.fan_groups.values().flat_map(|group| &group.cools);
+            edges.any(|cooling| cooling.sensor == **name)
+        })
+    }
+
+    /// Use the critical temperature a sensor's driver reports wherever the file
+    /// does not say.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::NoLimit`] if a sensor that is present reports
+    /// none, or [`ConfigError::TemperatureOrder`] if what it reports contradicts
+    /// the file.
+    pub fn adopt_reported_limits(
+        &mut self,
+        available: &[SensorDescriptor],
+    ) -> Result<(), ConfigError> {
+        let cooled: Vec<_> = self
+            .cooled_sensors()
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in cooled {
+            let Some(config) = self.sensors.get_mut(&name) else {
+                continue;
+            };
+            // A missing sensor is dealt with when it cannot be read.
+            let Some(found) = sensor::find(available, &config.spec.id) else {
+                continue;
+            };
+            if config.limit_c.is_none() {
+                let reported = found.limits.crit;
+                config.limit_c = reported.filter(|crit| PLAUSIBLE_LIMIT_C.contains(&crit.0));
+                if config.limit_c.is_none() {
+                    return Err(ConfigError::NoLimit { sensor: name });
+                }
+            }
+            check_order(&name, config)?;
         }
         Ok(())
     }
@@ -357,6 +426,7 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
 mod tests {
     use super::*;
     use crate::sensor::{MockHwmonSource, SensorSource as _};
+    use crate::types::SensorId;
     use std::io::Write;
 
     const MINIMAL: &str = r#"
@@ -366,17 +436,7 @@ cpu = "k10temp:Tctl"
 [[fan_group]]
 id = "front"
 channels = [{ hwmon = "nct6798", pwm = 1 }]
-floor = 60
-ceiling = 255
-slew_normal = 2.0
-slew_emergency = 50.0
-dwell_secs = 30
-[[rule]]
-sensor = "cpu"
-target_c = 75.0
-ceiling_c = 90.0
-hysteresis_c = 2.0
-primary = "front"
+cools = ["cpu"]
 "#;
 
     #[test]
@@ -384,8 +444,8 @@ primary = "front"
         let config = parse(MINIMAL).expect("parse");
         assert_eq!(config.daemon.poll_interval_ms, 1000);
         assert_eq!(config.fan_groups.len(), 1);
-        assert_eq!(config.rules.len(), 1);
-        assert_eq!(config.sensors["cpu"].id, SensorId::from("k10temp:Tctl"),);
+        let cpu = &config.sensors["cpu"];
+        assert_eq!(cpu.spec.id, SensorId::from("k10temp:Tctl"));
     }
 
     #[test]
@@ -408,7 +468,7 @@ primary = "front"
         file.write_all(MINIMAL.as_bytes()).expect("write");
         file.flush().expect("flush");
         let config = load(file.path()).expect("load");
-        assert_eq!(config.rules.len(), 1);
+        assert_eq!(config.fan_groups.len(), 1);
     }
 
     #[test]
@@ -425,6 +485,40 @@ primary = "front"
         assert!(matches!(
             config.validate_sensor_ids(&available("other:sensor")),
             Err(ConfigError::UnknownSensorAlias { .. }),
+        ));
+    }
+
+    #[test]
+    fn thresholds_follow_from_the_limit_the_driver_reports() {
+        let mut sensors = MockHwmonSource::from_static(&[("k10temp:Tctl", 40.0)])
+            .discover()
+            .expect("discover");
+        let mut config = parse(MINIMAL).expect("parse");
+        assert!(matches!(
+            config.adopt_reported_limits(&sensors),
+            Err(ConfigError::NoLimit { .. }),
+        ));
+        sensors[0].limits.crit = Some(Celsius(65_261.85));
+        assert!(config.adopt_reported_limits(&sensors).is_err());
+
+        sensors[0].limits.crit = Some(Celsius(95.0));
+        config.adopt_reported_limits(&sensors).expect("adopt");
+        let found = config.sensors["cpu"].thresholds();
+        let temperatures = (found.target.0, found.ceiling.0, found.limit.0);
+        assert_eq!(temperatures, (70.0, 87.0, 95.0));
+    }
+
+    #[test]
+    fn a_reported_limit_that_contradicts_the_file_is_an_error() {
+        let mut sensors = MockHwmonSource::from_static(&[("k10temp:Tctl", 40.0)])
+            .discover()
+            .expect("discover");
+        sensors[0].limits.crit = Some(Celsius(85.0));
+        let hot = r#"cpu = { id = "k10temp:Tctl", ceiling_c = 90 }"#;
+        let toml = MINIMAL.replace(r#"cpu = "k10temp:Tctl""#, hot);
+        assert!(matches!(
+            parse(&toml).expect("parse").adopt_reported_limits(&sensors),
+            Err(ConfigError::TemperatureOrder { .. }),
         ));
     }
 

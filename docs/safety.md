@@ -45,7 +45,7 @@ are also kept in `/var/lib/smartfans/events.jsonl`.
 
 - **A kernel hang or power fault.** Nothing in user space runs.
 - **A fan that is unplugged or broken.** It is reported if it has a tachometer.
-- **Heat nothing measures.** Only sensors with a rule are watched.
+- **Heat nothing measures.** Only sensors that a fan group cools are watched.
 - **A floor below what the fan needs to turn.** Configured floors under 20 of
   255 are refused, but many fans need more.
 - **Running without the unit.** The crash and hang protection comes from
@@ -53,9 +53,9 @@ are also kept in `/var/lib/smartfans/events.jsonl`.
 
 ## Choosing limits
 
-`hard_limit_c` defaults to the critical temperature the sensor's driver reports.
-Set it yourself where there is none; `smartfansd check-config --hardware` tells
-you which.
+A sensor's limit is the critical temperature its driver reports. Where there is
+none, as for AMD CPUs, the daemon refuses to start until you set `limit_c`;
+`smartfansd check-config --hardware` tells you which need it.
 
 To find a safe floor, run `smartfansctl characterize start` under a normal load. It
 steps a group through a range of duties and logs the temperatures and fan

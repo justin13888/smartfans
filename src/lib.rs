@@ -41,12 +41,12 @@ pub use actuator::{
     Actuator, ActuatorError, Interference, MockActuator, ObservingActuator, RealHwmonActuator,
 };
 pub use config::{
-    ChannelSpec, Config, ConfigError, DaemonConfig, FanGroupConfig, RuleConfig, SecondaryGroup,
-    TachChannel,
+    ChannelSpec, Config, ConfigError, Cooling, DaemonConfig, FanGroupConfig, SensorConfig,
+    TachChannel, Thresholds,
 };
 pub use control::{
-    AverageFilter, Controller, ControllerState, HysteresisFilter, Pace, PiecewisePoint, Ramp,
-    ResponseCurve,
+    AverageFilter, Controller, ControllerState, Demand, HysteresisFilter, Pace, PiecewisePoint,
+    Ramp, ResponseCurve,
 };
 pub use health::{Event, Health, HealthReport, Problem, Severity};
 pub use ipc::{

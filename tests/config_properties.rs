@@ -2,30 +2,25 @@
 //!
 //! Goal: every valid TOML, when parsed and validated, is rejected if a
 //! load-bearing invariant is broken (target ≥ ceiling, floor ≥ ceiling,
-//! weight outside `(0, 1]`, hard-limit ≤ ceiling, …).
+//! weight outside `(0, 1]`, limit ≤ ceiling, …).
 
 use proptest::prelude::*;
 use smartfans::config::{self, ConfigError};
 
 const VALID_BASE: &str = r#"
 [sensors]
-cpu = "k10temp:Tctl"
+cpu = { id = "k10temp:Tctl", target_c = {target_c}, ceiling_c = {ceiling_c} }
 
 [[fan_group]]
 id = "front"
 channels = [{ hwmon = "nct6798", pwm = 1 }]
+cools = ["cpu"]
 floor = {floor}
 ceiling = {ceiling}
 slew_normal = 2.0
 slew_emergency = 50.0
 dwell_secs = 30
 
-[[rule]]
-sensor = "cpu"
-target_c = {target_c}
-ceiling_c = {ceiling_c}
-hysteresis_c = 2.0
-primary = "front"
 "#;
 
 fn render(floor: u8, ceiling: u8, target_c: f32, ceiling_c: f32) -> String {
@@ -67,7 +62,7 @@ proptest! {
         prop_assert!(matched);
     }
 
-    /// target_c >= ceiling_c produces TargetAboveCeiling.
+    /// target_c >= ceiling_c produces TemperatureOrder.
     #[test]
     fn target_at_or_above_ceiling_is_rejected(
         target_c in 70.0_f32..90.0,
@@ -76,7 +71,7 @@ proptest! {
         let ceiling_c = target_c - delta;
         let toml = render(60, 200, target_c, ceiling_c);
         let err = config::parse(&toml).expect_err("should reject");
-        let matched = matches!(err, ConfigError::TargetAboveCeiling { .. });
+        let matched = matches!(err, ConfigError::TemperatureOrder { .. });
         prop_assert!(matched);
     }
 
@@ -103,7 +98,12 @@ proptest! {
 /// Malformed TOML always produces a structured `Parse` error, never a panic.
 #[test]
 fn malformed_toml_is_a_clean_error() {
-    let cases = ["this is = not = toml", "[broken", "key = ", "[[rule]]\n["];
+    let cases = [
+        "this is = not = toml",
+        "[broken",
+        "key = ",
+        "[[fan_group]]\n[",
+    ];
     for case in cases {
         let result = config::parse(case);
         assert!(

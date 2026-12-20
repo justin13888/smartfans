@@ -151,8 +151,6 @@ impl LoopCtx {
         config: Arc<Config>,
         hwmon_root: &Path,
     ) -> Result<(), DaemonError> {
-        let available = self.sensor.discover()?;
-        config.validate_sensor_ids(&available)?;
         let absent = Absent::for_actuator(self.actuator.as_ref());
         let resolved = resolve_channels(&config, hwmon_root, absent)?;
         let old: HashSet<_> = self.resolved.all_channels().into_iter().collect();
@@ -164,7 +162,7 @@ impl LoopCtx {
         }
         let acquired = take_channels(&resolved, &config, self.actuator.as_ref(), &mut ctrl_state)
             .and_then(|()| {
-                let safety = safety_config_from(&config, &available, &self.health);
+                let safety = safety_config_from(&config);
                 Ok(self.watchdog.reconfigure(safety)?)
             });
         if let Err(error) = acquired {
@@ -176,8 +174,11 @@ impl LoopCtx {
         report_absent(&resolved, &config, &self.health);
         self.release(old.difference(&new));
         self.sensor.watch(&watched(&config));
-        self.miss_counts
-            .retain(|id, _| config.rules.iter().any(|rule| rule.sensor_id == *id));
+        self.miss_counts.retain(|id, _| {
+            config
+                .cooled_sensors()
+                .any(|(_, sensor)| sensor.spec.id == *id)
+        });
         self.tach_misses.clear();
         if config.telemetry != self.config.telemetry {
             self.outputs = Outputs::new(config.telemetry.clone(), self.health.clone());
@@ -267,13 +268,8 @@ fn report_absent(resolved: &ResolvedChannels, config: &Config, health: &Health) 
     }
 }
 
-/// The sensors some rule depends on. Aliases nothing uses are never read, so
-/// naming a disk does not keep it awake.
+/// What to read, and how.
 fn watched(config: &Config) -> Vec<SensorSpec> {
-    config
-        .sensors
-        .values()
-        .filter(|spec| config.rules.iter().any(|rule| rule.sensor_id == spec.id))
-        .cloned()
-        .collect()
+    let sensors = config.cooled_sensors();
+    sensors.map(|(_, sensor)| sensor.spec.clone()).collect()
 }

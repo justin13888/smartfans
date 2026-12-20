@@ -1,7 +1,7 @@
 [sensors]
-cpu = "k10temp:Tctl"
-gpu = "amdgpu:junction"
-nvme = "nvme:Composite"
+cpu = { id = "k10temp:Tctl", target_c = 70.0, ceiling_c = 90.0 }
+gpu = { id = "amdgpu:junction", target_c = 65.0, ceiling_c = 95.0 }
+nvme = { id = "nvme:Composite", target_c = 60.0, ceiling_c = 75.0, hysteresis_c = 1.5 }
 
 [[fan_group]]
 id = "front"
@@ -9,6 +9,7 @@ channels = [
   { hwmon = "nct6798", pwm = 1 },
   { hwmon = "nct6799", pwm = 1 },
 ]
+cools = ["cpu", "nvme"]
 floor = 60
 ceiling = 240
 slew_normal = 2.0
@@ -18,29 +19,10 @@ dwell_secs = 30
 [[fan_group]]
 id = "rear"
 channels = [{ hwmon = "nct6799", pwm = 2 }]
+cools = ["gpu"]
 floor = 60
 ceiling = 240
 slew_normal = 2.0
 slew_emergency = 50.0
 dwell_secs = 30
 
-[[rule]]
-sensor = "cpu"
-target_c = 70.0
-ceiling_c = 90.0
-hysteresis_c = 2.0
-primary = "front"
-
-[[rule]]
-sensor = "gpu"
-target_c = 65.0
-ceiling_c = 95.0
-hysteresis_c = 2.0
-primary = "rear"
-
-[[rule]]
-sensor = "nvme"
-target_c = 60.0
-ceiling_c = 75.0
-hysteresis_c = 1.5
-primary = "front"

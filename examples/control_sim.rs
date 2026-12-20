@@ -18,24 +18,18 @@ use smartfans::types::{GroupId, SensorId};
 
 const CONFIG: &str = r#"
 [sensors]
-cpu = "k10temp:Tctl"
+cpu = { id = "k10temp:Tctl", target_c = 70.0, ceiling_c = 90.0, hysteresis_c = 3.0 }
 
 [[fan_group]]
 id = "case"
 channels = [{ hwmon = "nct6798", pwm = 1 }]
+cools = ["cpu"]
 floor = 80
 ceiling = 240
 slew_normal = 12.0
 slew_emergency = 120.0
 dwell_secs = 1
 
-[[rule]]
-sensor = "cpu"
-target_c = 70.0
-ceiling_c = 90.0
-curve = { type = "linear" }
-hysteresis_c = 3.0
-primary = "case"
 "#;
 
 fn main() -> eyre::Result<()> {
