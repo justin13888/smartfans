@@ -91,7 +91,11 @@ impl SensorSource for RealHwmonSource {
             for watched in state.watched.iter_mut().filter(|w| w.found.is_none()) {
                 watched.found = super::find(&available, &watched.spec.id).cloned();
                 if let Some(found) = &watched.found {
-                    tracing::info!(sensor = %watched.spec.id, path = %found.sysfs_path.display(), "sensor found");
+                    tracing::info!(
+                        "found sensor {} at {}",
+                        watched.spec.id,
+                        found.sysfs_path.display()
+                    );
                 }
             }
         }

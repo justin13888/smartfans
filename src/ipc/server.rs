@@ -98,10 +98,7 @@ impl IpcServer {
             "Only root can use the socket, as its permissions could not be set",
             "Check that the smartfans group exists",
         );
-        tracing::info!(
-            socket = %self.socket_path.display(),
-            "ipc server listening",
-        );
+        tracing::info!("listening on {}", self.socket_path.display());
 
         let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         loop {

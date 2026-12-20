@@ -26,7 +26,7 @@ struct Cli {
     #[arg(long)]
     socket: Option<PathBuf>,
     /// Print machine-readable JSON instead of human-readable text.
-    #[arg(long)]
+    #[arg(long, global = true)]
     json: bool,
     /// The command to run.
     #[command(subcommand)]
