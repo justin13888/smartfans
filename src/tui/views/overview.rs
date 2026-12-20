@@ -153,7 +153,7 @@ fn fan_tile(
 }
 
 /// A sensor as a graph with a title.
-fn sensor_tile(
+pub(in crate::tui) fn sensor_tile(
     frame: &mut Frame,
     area: Rect,
     view: &View,

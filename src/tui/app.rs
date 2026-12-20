@@ -12,9 +12,10 @@ use ratatui::widgets::{Clear, Paragraph, Wrap};
 use crate::client::{Level, News, View};
 use crate::types::GroupId;
 
+use super::orders::Order;
 use super::parts::{parts, seconds};
 use super::style::{panel, quiet, strong, symbol};
-use super::views::overview;
+use super::views::{fans, overview};
 
 /// How long the answer to a command stays on screen.
 const MESSAGE: Duration = Duration::from_secs(8);
@@ -24,11 +25,13 @@ const MESSAGE: Duration = Duration::from_secs(8);
 pub enum Tab {
     /// What is hot, what the fans do about it, and why.
     Overview,
+    /// One fan group, from the readings to the fans.
+    Fans,
 }
 
 impl Tab {
     /// Every view and its name, in order.
-    const ALL: [(Self, &'static str); 1] = [(Self::Overview, "Overview")];
+    const ALL: [(Self, &'static str); 2] = [(Self::Overview, "Overview"), (Self::Fans, "Fans")];
 }
 
 /// Something to do that needs the terminal or the daemon.
@@ -36,6 +39,17 @@ impl Tab {
 pub enum Effect {
     /// Leave.
     Quit,
+    /// Ask the daemon for something.
+    Ask(Order),
+}
+
+/// Something that is being typed.
+#[derive(Debug, Clone, PartialEq)]
+struct Prompt {
+    /// The fan group to pin.
+    group: GroupId,
+    /// The duty so far, as a percentage.
+    digits: String,
 }
 
 /// Everything the TUI shows.
@@ -47,6 +61,10 @@ pub struct App {
     pub tab: Tab,
     /// Which fan group is selected.
     selected: usize,
+    /// How much of the past the fans view shows.
+    past: fans::Past,
+    /// What is being typed, if anything.
+    prompt: Option<Prompt>,
     /// Whether the list of keys is shown.
     help: bool,
     /// The answer to the last command, whether it worked, and when it came.
@@ -59,6 +77,8 @@ impl Default for App {
             view: View::default(),
             tab: Tab::Overview,
             selected: 0,
+            past: fans::Past::default(),
+            prompt: None,
             help: false,
             message: None,
         }
@@ -99,6 +119,11 @@ impl App {
             self.help = false;
             return None;
         }
+        if self.prompt.is_some() {
+            return self.type_duty(key.code);
+        }
+        // An answer has been read by whoever goes on.
+        self.message = None;
         match key.code {
             KeyCode::Char('q') => return Some(Effect::Quit),
             KeyCode::Char('?' | 'h') => self.help = true,
@@ -113,6 +138,45 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => {
                 self.selected = (self.selected + 1).min(self.groups().saturating_sub(1));
+            }
+            code => return self.handle_own_key(code),
+        }
+        None
+    }
+
+    /// Handle a key that only means something in the current view.
+    fn handle_own_key(&mut self, code: KeyCode) -> Option<Effect> {
+        let group = self.group()?.clone();
+        match (self.tab, code) {
+            (Tab::Overview, KeyCode::Enter) => self.tab = Tab::Fans,
+            (Tab::Fans, KeyCode::Char('t')) => self.past = self.past.next(),
+            (Tab::Fans, KeyCode::Char('p')) => {
+                let digits = String::new();
+                self.prompt = Some(Prompt { group, digits });
+            }
+            (Tab::Fans, KeyCode::Char('c')) => return Some(Effect::Ask(Order::Unpin(group))),
+            (Tab::Fans, KeyCode::Char('i')) => return Some(Effect::Ask(Order::Identify(group))),
+            _ => {}
+        }
+        None
+    }
+
+    /// Handle a key while a duty is being typed.
+    fn type_duty(&mut self, code: KeyCode) -> Option<Effect> {
+        let prompt = self.prompt.as_mut()?;
+        match code {
+            KeyCode::Char(digit @ '0'..='9') => {
+                prompt.digits.push(digit);
+                if prompt.digits.parse::<u32>().unwrap_or(u32::MAX) > 100 {
+                    prompt.digits.pop();
+                }
+            }
+            KeyCode::Backspace => drop(prompt.digits.pop()),
+            KeyCode::Esc => self.prompt = None,
+            KeyCode::Enter => {
+                let Prompt { group, digits } = self.prompt.take()?;
+                let duty: f32 = digits.parse().ok()?;
+                return Some(Effect::Ask(Order::Pin(group, duty / 100.0)));
             }
             _ => {}
         }
@@ -146,6 +210,9 @@ impl App {
             Some(state) => match self.tab {
                 Tab::Overview => {
                     overview::draw(frame, body, &self.view, state, self.selected);
+                }
+                Tab::Fans => {
+                    fans::draw(frame, body, &self.view, state, self.selected, self.past);
                 }
             },
         }
@@ -220,6 +287,14 @@ impl App {
 
     /// Every part that has to work, or the answer to the last command.
     fn draw_footer(&self, frame: &mut Frame, area: Rect, now: Instant) {
+        if let Some(Prompt { group, digits }) = &self.prompt {
+            let line = Line::from(vec![
+                strong(format!(" Hold {group} for an hour at: {digits}_ % ")),
+                quiet(" Enter to do it, Esc to leave it. Heat still comes first"),
+            ]);
+            frame.render_widget(line, area);
+            return;
+        }
         if let Some((outcome, at)) = &self.message
             && now.saturating_duration_since(*at) < MESSAGE
         {
@@ -250,7 +325,8 @@ impl App {
         let used = line.width() as u16;
         frame.render_widget(line, area);
         let keys = match self.tab {
-            Tab::Overview => "↑↓ select  ? keys  q quit ",
+            Tab::Overview => "↑↓ select  Enter open  ? keys  q quit ",
+            Tab::Fans => "t time  p pin  c cancel  i identify  ? keys ",
         };
         let width = keys.chars().count() as u16;
         let keys = if used + width < area.width {
@@ -298,6 +374,11 @@ fn draw_help(frame: &mut Frame, area: Rect) {
     let keys = [
         ("1-5, ←→", "change view"),
         ("↑↓", "select a fan group, or scroll"),
+        ("Enter", "open the selected fan group"),
+        ("t", "Fans: 5 minutes, an hour or a day"),
+        ("p", "Fans: pin to a duty for an hour"),
+        ("c", "Fans: cancel the pin"),
+        ("i", "Fans: full speed for 10 s, to see which it is"),
         ("?", "this list"),
         ("q", "quit; the daemon goes on"),
     ];

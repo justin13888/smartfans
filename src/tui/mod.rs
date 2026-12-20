@@ -8,6 +8,7 @@
 
 mod app;
 mod graph;
+mod orders;
 mod parts;
 mod style;
 #[cfg(test)]
@@ -30,6 +31,7 @@ use tokio::sync::mpsc;
 use crate::client::{News, follow};
 
 pub use app::{App, Effect, Tab};
+pub use orders::Order;
 
 /// How often to redraw if nothing happens, so that ages go on.
 const REDRAW: Duration = Duration::from_millis(500);
@@ -99,7 +101,8 @@ async fn event_loop(
     socket: PathBuf,
 ) -> Result<(), TuiError> {
     let mut app = App::default();
-    let mut news = follow(socket, "smartfans-tui");
+    let mut news = follow(socket.clone(), "smartfans-tui");
+    let (answer, mut answers) = mpsc::unbounded_channel();
     let mut keys = read_keys();
     let mut redraw = tokio::time::interval(REDRAW);
     loop {
@@ -111,6 +114,13 @@ async fn event_loop(
                 Some(Input::Resized) => {}
                 Some(Input::Key(key)) => match app.handle_key(key) {
                     Some(Effect::Quit) => return Ok(()),
+                    Some(Effect::Ask(order)) => {
+                        let (socket, answer) = (socket.clone(), answer.clone());
+                        tokio::spawn(async move {
+                            // Nobody waits for it any more if the TUI is closing.
+                            drop(answer.send(orders::carry_out(&socket, order).await));
+                        });
+                    }
                     None => {}
                 },
             },
@@ -118,6 +128,7 @@ async fn event_loop(
                 let ended = || News::Lost("the connection task ended".to_owned());
                 app.apply(event.unwrap_or_else(ended), Instant::now());
             }
+            Some(outcome) = answers.recv() => app.answered(outcome, Instant::now()),
             _ = redraw.tick() => {}
         }
     }

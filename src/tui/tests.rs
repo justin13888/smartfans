@@ -13,7 +13,7 @@ use crate::ipc::Update;
 use crate::testkit::{Scenario, SimulatedPc};
 use crate::types::unix_millis_now;
 
-use super::{App, Effect};
+use super::{App, Effect, Order, Tab};
 
 /// A view of a simulated PC after a while.
 fn app() -> App {
@@ -182,4 +182,45 @@ fn it_opens_without_a_daemon() {
         text(&app, 80, 24);
     }
     assert_eq!(press(&mut app, KeyCode::Char('q')), Some(Effect::Quit));
+}
+
+#[test]
+fn the_fans_view_explains_every_step() {
+    let mut app = app();
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.tab, Tab::Fans);
+    for (width, height) in SIZES.into_iter().skip(3) {
+        let drawn = text(&app, width, height);
+        for needed in [
+            "averaged", "asks for", "goal", "duty", "written", "turning", "RPM",
+        ] {
+            assert!(
+                drawn.contains(needed),
+                "{needed} at {width}x{height}:\n{drawn}"
+            );
+        }
+    }
+    press(&mut app, KeyCode::Char('t'));
+    assert!(text(&app, 100, 40).contains("last hour"));
+}
+
+#[test]
+fn a_pin_is_typed_checked_and_can_be_left() {
+    let mut app = app();
+    press(&mut app, KeyCode::Char('2'));
+    press(&mut app, KeyCode::Char('p'));
+    // 1005 % makes no sense, and q is not a digit, nor does it quit now.
+    for key in ['1', '0', '0', '5', 'q'] {
+        assert_eq!(press(&mut app, KeyCode::Char(key)), None);
+    }
+    assert!(text(&app, 100, 30).contains("at: 100_ %"));
+    press(&mut app, KeyCode::Backspace);
+    let pin = Effect::Ask(Order::Pin("front".into(), 0.1));
+    assert_eq!(press(&mut app, KeyCode::Enter), Some(pin));
+
+    press(&mut app, KeyCode::Char('p'));
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Down);
+    let cancel = Effect::Ask(Order::Unpin("rear".into()));
+    assert_eq!(press(&mut app, KeyCode::Char('c')), Some(cancel));
 }
