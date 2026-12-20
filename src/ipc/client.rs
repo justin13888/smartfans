@@ -1,6 +1,6 @@
 //! A client's end of the socket.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use tokio::net::UnixStream;
@@ -159,41 +159,33 @@ impl<T: Transport> IpcClient<T> {
         .await
     }
 
-    /// Start a characterization. Returns the CSV path and how many seconds it
-    /// takes.
+    /// Measure how much `groups` cool each sensor, or all groups if empty.
+    /// Returns how many seconds it takes.
     ///
     /// # Errors
     ///
-    /// Returns [`IpcError::DaemonError`] if the daemon rejects the job.
-    pub async fn start_characterization(
+    /// Returns [`IpcError::DaemonError`] if this is not possible now.
+    pub async fn calibrate(
         &mut self,
         groups: Vec<GroupId>,
-        duty_steps: Vec<f32>,
-        hold_secs: u32,
-        abort_on_sensor_c: Option<f32>,
-    ) -> Result<(PathBuf, u64), IpcError> {
-        let request = Request::StartCharacterization {
-            groups,
-            duty_steps,
-            hold_secs,
-            abort_on_sensor_c,
-        };
-        match self.request(request).await? {
-            Response::CharacterizationStarted {
-                csv_path,
-                total_secs,
-            } => Ok((csv_path, total_secs)),
+        hold_secs: Option<u32>,
+    ) -> Result<u64, IpcError> {
+        match self
+            .request(Request::Calibrate { groups, hold_secs })
+            .await?
+        {
+            Response::CalibrationStarted { total_secs } => Ok(total_secs),
             other => Err(unexpected(other)),
         }
     }
 
-    /// Cancel the characterization in progress, if any.
+    /// Stop the calibration in progress, if any.
     ///
     /// # Errors
     ///
     /// Returns [`IpcError`] if the connection breaks.
-    pub async fn cancel_characterization(&mut self) -> Result<(), IpcError> {
-        self.command(Request::CancelCharacterization).await
+    pub async fn cancel_calibration(&mut self) -> Result<(), IpcError> {
+        self.command(Request::CancelCalibration).await
     }
 
     /// Send a request that has no interesting answer.

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ipc::{DaemonState, GroupState};
 
-use super::{GroupSignals, SensorTuning};
+use super::{GroupCalibration, GroupSignals, SensorTuning};
 
 /// Minutes to watch before saying anything.
 const ENOUGH_MINUTES: f32 = 60.0;
@@ -19,6 +19,9 @@ const COOL: f32 = 8.0;
 /// Least distance to keep between target and ceiling. Any steeper and small
 /// changes in temperature move the fans a lot.
 const GENTLE: f32 = 10.0;
+
+/// Least effect worth speeding fans up for, in degrees Celsius.
+const WORTHWHILE: f32 = 2.0;
 
 /// The conclusion about a fan group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,11 +149,42 @@ pub(super) fn judge(
     )
 }
 
+/// What a calibration says about the configuration.
+pub(super) fn notes(group: &GroupState, measured: &GroupCalibration) -> Vec<String> {
+    let id = &group.id;
+    let mut notes = Vec::new();
+    if let (Some(low), Some(high)) = (measured.low_rpm, measured.high_rpm)
+        && high <= low + low / 10
+    {
+        notes.push(format!(
+            "{id} did not speed up ({low} RPM at the low duty, {high} at the high one), so its \
+             header may ignore smartfans"
+        ));
+    }
+    for effect in &measured.effects {
+        let cools = group.cools.iter().any(|edge| edge.sensor == effect.sensor);
+        match (cools, effect.is_measurable()) {
+            (true, false) => notes.push(format!(
+                "{id} has no measurable effect on {}. If that stays so under load, remove it from \
+                 its cools",
+                effect.sensor,
+            )),
+            // A small effect is not worth any noise.
+            (false, true) if effect.cooler >= WORTHWHILE => notes.push(format!(
+                "{id} also cools {}, by {:.0} °C. Consider adding it to its cools",
+                effect.sensor, effect.cooler,
+            )),
+            _ => {}
+        }
+    }
+    notes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testkit::sample_state;
-    use crate::tuning::SensorSignals;
+    use crate::tuning::{Effect, SensorSignals};
 
     /// Judge the sample's first group, which follows a CPU with target 70,
     /// ceiling 87 and limit 95.
@@ -217,6 +251,31 @@ mod tests {
             cpu.highest = 70.0;
         });
         assert_eq!(advice.finding, Finding::WellTuned);
+    }
+
+    #[test]
+    fn a_calibration_corrects_the_list_of_what_is_cooled() {
+        let effect = |sensor: &str, cooler| Effect {
+            sensor: sensor.to_owned(),
+            cooler,
+            uncertainty: 0.5,
+            lag_secs: None,
+        };
+        let state = sample_state();
+        let measured = GroupCalibration {
+            id: state.groups[0].id.clone(),
+            at_ms: 0,
+            low: 0.25,
+            high: 0.75,
+            low_rpm: Some(900),
+            high_rpm: Some(910),
+            effects: vec![effect("cpu", 6.0), effect("gpu", 4.0), effect("disk", 0.1)],
+        };
+        let notes = notes(&state.groups[0], &measured);
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert!(notes[0].contains("did not speed up"));
+        assert!(notes[1].contains("also cools gpu, by 4 °C"));
+        assert!(notes[2].contains("no measurable effect on disk"));
     }
 
     #[test]

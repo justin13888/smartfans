@@ -17,8 +17,8 @@ pub use feed::Feed;
 pub use protocol::{PROTOCOL, Request, Response, Update, Welcome};
 pub use server::{IpcServer, serve_connection};
 pub use state::{
-    CharacterizationSnapshot, CoolingState, DaemonState, DecidedBy, GroupState, Motion,
-    PinnedState, ReloadOutcome, SensorState,
+    CalibrationState, CoolingState, DaemonState, DecidedBy, GroupState, Motion, PinnedState,
+    ReloadOutcome, SensorState,
 };
 pub use transport::{InMemoryTransport, MAX_FRAME_SIZE, Transport, UnixTransport};
 
@@ -98,29 +98,6 @@ pub enum ReloadSource {
     Inline(String),
 }
 
-/// Parameters for [`Request::StartCharacterization`], decoded into the form
-/// the daemon's main loop consumes.
-#[derive(Debug, Clone)]
-pub struct CharacterizationStartParams {
-    /// Fan groups to sweep.
-    pub groups: Vec<GroupId>,
-    /// Duty fractions to step through.
-    pub duty_steps: Vec<f32>,
-    /// Seconds to hold each step.
-    pub hold_secs: u32,
-    /// Per-job sensor panic temperature (`None` → derive from safety config).
-    pub abort_on_sensor_c: Option<f32>,
-}
-
-/// Result of a successful [`Command::StartCharacterization`].
-#[derive(Debug, Clone)]
-pub struct CharacterizationStartResult {
-    /// CSV path the job is writing to.
-    pub csv_path: PathBuf,
-    /// Estimated total duration.
-    pub total_secs: u64,
-}
-
 /// Carries the outcome of a [`Command`] back to whoever asked for it.
 pub type Reply<T> = tokio::sync::oneshot::Sender<Result<T, String>>;
 
@@ -146,13 +123,15 @@ pub enum Command {
         /// Told the outcome.
         reply: Reply<()>,
     },
-    /// Start a characterization sweep.
-    StartCharacterization {
-        /// What to sweep.
-        params: CharacterizationStartParams,
+    /// Start a calibration. Answered with how many seconds it takes.
+    Calibrate {
+        /// The groups to measure. Empty means all.
+        groups: Vec<GroupId>,
+        /// How long to hold each duty.
+        hold_secs: Option<u32>,
         /// Told the outcome.
-        reply: Reply<CharacterizationStartResult>,
+        reply: Reply<u64>,
     },
-    /// Stop the sweep in progress, if any.
-    CancelCharacterization,
+    /// Stop the calibration in progress, if any.
+    CancelCalibration,
 }

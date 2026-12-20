@@ -17,12 +17,13 @@ client → subscribe  { history_secs: 3600 }
 daemon → snapshot   { state, health, history }
 daemon → tick       { state }        after every tick
 daemon → health     { health }       when a problem appears or goes away
+daemon → tuning     { tuning }       once a minute
 daemon → alive                       after 2 s with nothing else to say
 ```
 
 Instead of subscribing, a client can send requests: `get_state`, `get_config`,
-`set_config`, `reload`, `override`, `start_characterization` and
-`cancel_characterization`. Each gets one answer. Once a connection subscribes it
+`set_config`, `reload`, `override`, `get_tuning`,
+`calibrate` and `cancel_calibration`. Each gets one answer. Once a connection subscribes it
 only carries updates, so a program that needs both opens two.
 
 ## What each part is for

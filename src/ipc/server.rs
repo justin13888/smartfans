@@ -19,8 +19,8 @@ use crate::tuning::TuningReport;
 
 use super::transport::{Transport, UnixTransport};
 use super::{
-    CharacterizationStartParams, Command, DaemonState, Feed, IpcError, KEEP_ALIVE, PROTOCOL,
-    ReloadSource, Reply, Request, Response, Update, Welcome,
+    Command, DaemonState, Feed, IpcError, KEEP_ALIVE, PROTOCOL, ReloadSource, Reply, Request,
+    Response, Update, Welcome,
 };
 
 /// Clients served at once. A daemon has one or two.
@@ -196,31 +196,19 @@ async fn answer(request: Request, feed: &Feed, commands: &mpsc::Sender<Command>)
             };
             ask(commands, command).await
         }
-        Request::StartCharacterization {
-            groups,
-            duty_steps,
-            hold_secs,
-            abort_on_sensor_c,
-        } => {
-            let params = CharacterizationStartParams {
+        Request::Calibrate { groups, hold_secs } => {
+            let command = |reply| Command::Calibrate {
                 groups,
-                duty_steps,
                 hold_secs,
-                abort_on_sensor_c,
+                reply,
             };
-            let command = |reply| Command::StartCharacterization { params, reply };
             match ask(commands, command).await {
-                Ok(job) => {
-                    return Response::CharacterizationStarted {
-                        csv_path: job.csv_path,
-                        total_secs: job.total_secs,
-                    };
-                }
+                Ok(total_secs) => return Response::CalibrationStarted { total_secs },
                 Err(message) => Err(message),
             }
         }
-        Request::CancelCharacterization => {
-            let sent = commands.send(Command::CancelCharacterization).await;
+        Request::CancelCalibration => {
+            let sent = commands.send(Command::CancelCalibration).await;
             sent.map_err(|_| SHUTTING_DOWN.to_owned())
         }
     };

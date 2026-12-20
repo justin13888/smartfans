@@ -62,5 +62,31 @@ pub fn render(report: &TuningReport) -> String {
             );
         }
     }
+    for group in &report.groups {
+        let Some(found) = &group.calibration else {
+            continue;
+        };
+        let _ = writeln!(
+            out,
+            "\nCalibration of {}, from {:.0} % to {:.0} %",
+            group.id,
+            found.low * 100.0,
+            found.high * 100.0,
+        );
+        for effect in &found.effects {
+            if effect.is_measurable() {
+                let _ = writeln!(
+                    out,
+                    "  {:<14} {:>5.1} °C cooler (± {:.1})",
+                    effect.sensor, effect.cooler, effect.uncertainty,
+                );
+            } else {
+                let _ = writeln!(out, "  {:<14} no measurable effect", effect.sensor);
+            }
+        }
+        for note in &group.notes {
+            let _ = writeln!(out, "  {note}");
+        }
+    }
     out
 }

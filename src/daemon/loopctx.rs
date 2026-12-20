@@ -18,7 +18,7 @@ use crate::tuning::Tuner;
 use crate::types::{GroupId, PwmChannel, Rpm, SensorId};
 
 use super::DaemonError;
-use super::characterize::CharacterizationJob;
+use super::calibrate::CalibrationJob;
 use super::outputs::Outputs;
 use super::resolve::{Absent, ResolvedChannels, resolve_channels, safety_config_from};
 
@@ -75,8 +75,8 @@ pub struct LoopCtx {
     pub(crate) bad_writes: Vec<PwmChannel>,
     /// When each recently troublesome channel last misbehaved.
     pub(crate) last_bad_write: HashMap<PwmChannel, Instant>,
-    /// In-progress characterization job, if any.
-    pub(crate) characterization: Option<CharacterizationJob>,
+    /// The calibration in progress.
+    pub(crate) calibration: Option<CalibrationJob>,
 }
 
 impl LoopCtx {
@@ -135,7 +135,7 @@ impl LoopCtx {
             last_tachs: HashMap::new(),
             bad_writes: Vec::new(),
             last_bad_write: HashMap::new(),
-            characterization: None,
+            calibration: None,
         })
     }
 

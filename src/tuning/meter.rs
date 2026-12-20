@@ -1,6 +1,6 @@
 //! [`Tuner`] — measures how control goes.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 
 use crate::health::Health;
@@ -9,8 +9,8 @@ use crate::telemetry::History;
 
 use super::log::Log;
 use super::{
-    DAY, GroupTuning, HOUR, Minute, SensorTuning, TuningReport, advice, day_of, group_signals,
-    sensor_signals,
+    DAY, GroupCalibration, GroupTuning, HOUR, Minute, SensorTuning, TuningReport, advice, day_of,
+    group_signals, sensor_signals,
 };
 
 /// Length of a [`Minute`].
@@ -28,7 +28,11 @@ pub struct Tuner {
     previous: Option<DaemonState>,
     /// The way each group moved last.
     direction: HashMap<String, Motion>,
-    /// Where finished minutes are saved, if anywhere.
+    /// The last calibration of each group.
+    calibrations: BTreeMap<String, GroupCalibration>,
+    /// Whether the report changed for another reason than a finished minute.
+    changed: bool,
+    /// Where all this is saved, if anywhere.
     log: Option<Log>,
 }
 
@@ -37,9 +41,10 @@ impl Tuner {
     /// saved, that is reported and measuring goes on without.
     #[must_use]
     pub fn open(path: PathBuf, health: &Health) -> Self {
-        let (log, minutes) = Log::open(path, health.clone());
+        let (log, minutes, calibrations) = Log::open(path, health.clone());
         Self {
             minutes,
+            calibrations,
             log: Some(log),
             ..Self::default()
         }
@@ -68,10 +73,19 @@ impl Tuner {
                 self.minutes.pop_front();
             }
         }
-        let first = self.previous.is_none();
+        let first = self.previous.is_none() || std::mem::take(&mut self.changed);
         self.add(state);
         self.previous = Some(state.clone());
         (finished || first).then(|| self.report(state))
+    }
+
+    /// Take in what a calibration measured.
+    pub fn calibrated(&mut self, measured: GroupCalibration) {
+        self.calibrations.insert(measured.id.0.clone(), measured);
+        self.changed = true;
+        if let Some(log) = &mut self.log {
+            log.save_calibrations(&self.calibrations);
+        }
     }
 
     /// The last 24 hours, with an entry per minute.
@@ -168,11 +182,14 @@ impl Tuner {
         let groups = state.groups.iter().map(|group| {
             let of = |length| window(length).filter_map(|m| m.groups.get(&group.id.0));
             let day = group_signals(of(DAY));
+            let calibration = self.calibrations.get(&group.id.0);
             GroupTuning {
                 id: group.id.clone(),
                 advice: advice::judge(state, group, &day, &sensors),
                 hour: group_signals(of(HOUR)),
                 day,
+                calibration: calibration.cloned(),
+                notes: calibration.map_or_else(Vec::new, |found| advice::notes(group, found)),
             }
         });
         TuningReport {

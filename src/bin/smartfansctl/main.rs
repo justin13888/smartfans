@@ -82,11 +82,20 @@ enum CliCommand {
         #[arg(long)]
         cancel: bool,
     },
-    /// Characterize fan groups: sweep duties, log a CSV.
-    Characterize {
-        /// Characterization action.
-        #[command(subcommand)]
-        action: CharacterizeAction,
+    /// Measure how much each fan group cools each sensor.
+    ///
+    /// Each group runs slow, fast and slow again, for five minutes each. Keep the
+    /// machine under a steady load meanwhile: an idle one has little heat to
+    /// carry away. See the result with `smartfansctl tuning`.
+    Calibrate {
+        /// Fan groups to measure [default: all].
+        groups: Vec<String>,
+        /// Seconds to hold each speed, 60 to 1800 [default: 300].
+        #[arg(long)]
+        hold_secs: Option<u32>,
+        /// Stop the calibration in progress.
+        #[arg(long, conflicts_with_all = ["groups", "hold_secs"])]
+        cancel: bool,
     },
 }
 
@@ -100,35 +109,6 @@ enum ConfigAction {
         /// Path to the TOML configuration file.
         file: PathBuf,
     },
-}
-
-/// A `smartfansctl characterize` action.
-#[derive(Debug, Subcommand)]
-enum CharacterizeAction {
-    /// Start a sweep on the listed fan groups.
-    Start {
-        /// Fan groups to sweep, comma-separated (e.g. `front_intake,top_exhaust`).
-        #[arg(long, value_delimiter = ',', required = true)]
-        groups: Vec<String>,
-        /// Duty fractions to step through, comma-separated (e.g. `0.2,0.4,0.6`).
-        #[arg(
-            long,
-            value_delimiter = ',',
-            required = true,
-            num_args = 1..,
-        )]
-        duty_steps: Vec<f32>,
-        /// Seconds to hold each step.
-        #[arg(long, default_value_t = 180)]
-        hold_secs: u32,
-        /// Per-job sensor panic temperature, °C.
-        #[arg(long)]
-        abort_on_sensor_c: Option<f32>,
-    },
-    /// Print the current characterization status.
-    Status,
-    /// Cancel any in-progress characterization job.
-    Cancel,
 }
 
 #[tokio::main]
@@ -229,48 +209,20 @@ async fn run() -> Result<ExitCode, String> {
                 eprintln!("Override set: {group} -> {percent}% for {timeout}s");
             }
         }
-        CliCommand::Characterize { action } => match action {
-            CharacterizeAction::Start {
-                groups,
-                duty_steps,
-                hold_secs,
-                abort_on_sensor_c,
-            } => {
-                let group_ids = groups.into_iter().map(GroupId::from).collect();
-                let (csv_path, total_secs) = client
-                    .start_characterization(group_ids, duty_steps, hold_secs, abort_on_sensor_c)
-                    .await
-                    .map_err(map_err)?;
-                eprintln!(
-                    "Characterization started: writing to {} (~{}s total)",
-                    csv_path.display(),
-                    total_secs,
-                );
-            }
-            CharacterizeAction::Status => {
-                let (state, _) = client.get_state().await.map_err(map_err)?;
-                let job = state.characterization;
-                if cli.json {
-                    let json = serde_json::to_string_pretty(&job).map_err(|err| err.to_string())?;
-                    println!("{json}");
-                } else if let Some(job) = job {
-                    println!(
-                        "step {} of {}: duty {:.0} %, {} s left; writing to {}",
-                        job.current_step + 1,
-                        job.total_steps,
-                        job.current_duty_fraction * 100.0,
-                        job.seconds_remaining_in_step,
-                        job.csv_path.display(),
-                    );
-                } else {
-                    println!("no characterization in progress");
-                }
-            }
-            CharacterizeAction::Cancel => {
-                client.cancel_characterization().await.map_err(map_err)?;
-                eprintln!("Characterization cancel requested.");
-            }
-        },
+        CliCommand::Calibrate { cancel: true, .. } => {
+            client.cancel_calibration().await.map_err(map_err)?;
+            eprintln!("The fans follow the temperatures again.");
+        }
+        CliCommand::Calibrate {
+            groups, hold_secs, ..
+        } => {
+            let groups = groups.into_iter().map(GroupId::from).collect();
+            let total = client.calibrate(groups, hold_secs).await.map_err(map_err)?;
+            eprintln!(
+                "Calibrating for {} min. Keep the load steady, then see: smartfansctl tuning",
+                total.div_ceil(60),
+            );
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

@@ -57,6 +57,6 @@ A sensor's limit is the critical temperature its driver reports. Where there is
 none, as for AMD CPUs, the daemon refuses to start until you set `limit_c`;
 `smartfansd check-config --hardware` tells you which need it.
 
-To find a safe floor, run `smartfansctl characterize start` under a normal load. It
-steps a group through a range of duties and logs the temperatures and fan
-speeds. Pick a duty at which every fan still turns and the temperatures settle.
+The default floor suits most fans. To try a lower one, set it and watch the fan
+speed in the TUI while the machine is idle. If any fan stops, go back up. Only
+fans with a `tach_channel` are watched for this afterwards.

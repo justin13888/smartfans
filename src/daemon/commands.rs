@@ -1,4 +1,4 @@
-//! Requests applied between ticks: reloads, overrides and characterization.
+//! Requests applied between ticks: reloads, overrides and calibration.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use crate::health::{Health, Severity};
 use crate::ipc::{Command, ReloadOutcome, ReloadSource, Reply};
 use crate::types::{GroupId, unix_millis_now};
 
-use super::characterize::CharacterizationJob;
+use super::calibrate::CalibrationJob;
 use super::loopctx::{ActiveOverride, LoopCtx};
 
 /// How long an override lasts if its sender does not say.
@@ -23,8 +23,6 @@ pub(super) struct ConfigSource {
     pub path: PathBuf,
     /// Root of the hwmon tree.
     pub hwmon_root: PathBuf,
-    /// Where characterization results go.
-    pub state_dir: PathBuf,
 }
 
 /// Apply one command and answer whoever sent it.
@@ -55,31 +53,51 @@ pub(super) fn apply(ctx: &mut LoopCtx, command: Command, source: &ConfigSource) 
             let outcome = set_override(ctx, group, duty_fraction, timeout_secs);
             answer(reply, outcome);
         }
-        Command::StartCharacterization { params, reply } => {
-            let outcome = if ctx.characterization.is_some() {
-                Err("a characterization job is already running".to_owned())
-            } else {
-                let (config, dir) = (&ctx.config, &source.state_dir);
-                CharacterizationJob::start(params, config, &ctx.ctrl_state, dir, Instant::now())
-            };
-            let outcome = outcome.map(|(job, started)| {
-                let path = job.csv_path().display().to_string();
-                ctx.health.note(
-                    Severity::Notice,
-                    format!("Characterization started: {path}"),
-                );
-                ctx.characterization = Some(job);
-                started
+        Command::Calibrate {
+            groups,
+            hold_secs,
+            reply,
+        } => {
+            let job = calibrate(ctx, &groups, hold_secs);
+            let outcome = job.map(|job| {
+                let total = job.total().as_secs();
+                let text = format!("Calibration started; it takes {} min", total.div_ceil(60));
+                ctx.health.note(Severity::Notice, text);
+                ctx.calibration = Some(job);
+                total
             });
             answer(reply, outcome);
         }
-        // The job writes its last row on the next tick, then goes away.
-        Command::CancelCharacterization => {
-            if let Some(job) = ctx.characterization.as_mut() {
+        Command::CancelCalibration => {
+            if let Some(job) = ctx.calibration.as_mut() {
                 job.cancel();
             }
         }
     }
+}
+
+/// Plan a calibration, if it would tell anything.
+fn calibrate(
+    ctx: &LoopCtx,
+    groups: &[GroupId],
+    hold_secs: Option<u32>,
+) -> Result<CalibrationJob, String> {
+    if ctx.calibration.is_some() {
+        return Err("a calibration is already running".to_owned());
+    }
+    if ctx.actuator.observes_only() {
+        return Err("the daemon only observes, so it cannot try out the fans".to_owned());
+    }
+    if ctx.safety_verdict.borrow().latched.is_some() {
+        return Err("the fans are at full speed until a restart".to_owned());
+    }
+    if let Some(pinned) = ctx.overrides.keys().next() {
+        return Err(format!("{pinned} is pinned; cancel that first"));
+    }
+    let now = Instant::now();
+    let readings = ctx.sensor.read(now).map_err(|error| error.to_string())?;
+    let (config, control) = (&ctx.config, &ctx.ctrl_state);
+    CalibrationJob::start(groups, hold_secs, config, control, &readings, now)
 }
 
 /// Answer a command. A client that left no longer cares.
@@ -182,8 +200,8 @@ fn check_client_config(active: &Config, proposed: &Config) -> Result<(), String>
 
 /// Replace the configuration, or explain why not and leave everything alone.
 fn reload(ctx: &mut LoopCtx, from: ReloadSource, source: &ConfigSource) -> Result<(), String> {
-    if ctx.characterization.is_some() {
-        return Err("cannot reload while a characterization is running".to_owned());
+    if ctx.calibration.is_some() {
+        return Err("cannot reload during a calibration; cancel it first".to_owned());
     }
     let from_client = matches!(from, ReloadSource::Inline(_));
     let text = match from {

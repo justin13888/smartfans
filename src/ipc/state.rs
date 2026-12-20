@@ -24,8 +24,8 @@ pub struct DaemonState {
     pub sensors: Vec<SensorState>,
     /// Every fan group, in the configuration's order.
     pub groups: Vec<GroupState>,
-    /// The characterization in progress.
-    pub characterization: Option<CharacterizationSnapshot>,
+    /// The calibration in progress.
+    pub calibration: Option<CalibrationState>,
     /// Whether the configuration in use is the file's. If not, a restart loses
     /// it.
     pub config_in_file: bool,
@@ -146,7 +146,7 @@ impl GroupState {
         let goal = percent(self.goal);
         let mut reason = match (self.decided_by, &self.pinned) {
             (DecidedBy::Fault, _) => return "full speed until smartfansd is restarted".to_owned(),
-            (DecidedBy::Characterization, _) => return "under test".to_owned(),
+            (DecidedBy::Calibration, _) => return "held for the calibration".to_owned(),
             (DecidedBy::Pin, pinned) => {
                 let secs = pinned.as_ref().map_or(0, |pinned| pinned.secs_left);
                 return format!("pinned for {} more min", secs.div_ceil(60));
@@ -212,8 +212,8 @@ pub enum DecidedBy {
     Controller,
     /// Somebody who pinned it.
     Pin,
-    /// The characterization in progress.
-    Characterization,
+    /// The calibration in progress.
+    Calibration,
     /// A fault that forced full speed.
     Fault,
 }
@@ -230,21 +230,19 @@ pub enum Motion {
     Falling,
 }
 
-/// A characterization in progress.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CharacterizationSnapshot {
-    /// Fan groups currently under test.
-    pub groups: Vec<GroupId>,
-    /// Zero-based index of the current step.
-    pub current_step: usize,
-    /// Number of steps in the job.
-    pub total_steps: usize,
-    /// Target duty fraction of the current step.
-    pub current_duty_fraction: f32,
-    /// Seconds remaining in the current step.
-    pub seconds_remaining_in_step: u32,
-    /// CSV output path.
-    pub csv_path: PathBuf,
+/// A calibration in progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalibrationState {
+    /// The group being measured.
+    pub group: GroupId,
+    /// Whether it runs at the higher of the two duties.
+    pub high: bool,
+    /// Which step this is, from 1.
+    pub step: u32,
+    /// How many there are.
+    pub steps: u32,
+    /// Seconds until all of it is done.
+    pub secs_left: u64,
 }
 
 /// How a configuration reload went.

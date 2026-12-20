@@ -12,11 +12,12 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use smartfans::health::{Health, HealthReport, Severity};
-use smartfans::ipc::{CharacterizationSnapshot, PROTOCOL, Request, Response, Update, Welcome};
+use smartfans::ipc::{CalibrationState, PROTOCOL, Request, Response, Update, Welcome};
 use smartfans::telemetry::History;
 use smartfans::testkit::sample_state;
 use smartfans::tuning::{
-    Advice, Finding, GroupSignals, GroupTuning, SensorSignals, SensorTuning, TuningReport,
+    Advice, Effect, Finding, GroupCalibration, GroupSignals, GroupTuning, SensorSignals,
+    SensorTuning, TuningReport,
 };
 use smartfans::types::GroupId;
 
@@ -59,6 +60,21 @@ fn tuning() -> TuningReport {
             },
             hour: group.clone(),
             day: group,
+            calibration: Some(GroupCalibration {
+                id: GroupId::from("front"),
+                at_ms: 1_700_000_000_000,
+                low: 0.25,
+                high: 0.75,
+                low_rpm: Some(600),
+                high_rpm: Some(1_400),
+                effects: vec![Effect {
+                    sensor: "cpu".to_owned(),
+                    cooler: 6.5,
+                    uncertainty: 0.5,
+                    lag_secs: Some(40.0),
+                }],
+            }),
+            notes: vec!["front also cools disk".to_owned()],
         }],
         sensors: vec![SensorTuning {
             name: "cpu".to_owned(),
@@ -103,15 +119,13 @@ fn requests() -> Vec<(&'static str, Request)> {
             },
         ),
         (
-            "start_characterization",
-            Request::StartCharacterization {
+            "calibrate",
+            Request::Calibrate {
                 groups: vec![front()],
-                duty_steps: vec![0.25, 0.5],
-                hold_secs: 180,
-                abort_on_sensor_c: None,
+                hold_secs: None,
             },
         ),
-        ("cancel_characterization", Request::CancelCharacterization),
+        ("cancel_calibration", Request::CancelCalibration),
     ]
 }
 
@@ -147,26 +161,22 @@ fn responses() -> Vec<(&'static str, Response)> {
             },
         ),
         (
-            "characterization_started",
-            Response::CharacterizationStarted {
-                csv_path: PathBuf::from("/tmp/x.csv"),
-                total_secs: 600,
-            },
+            "calibration_started",
+            Response::CalibrationStarted { total_secs: 1_800 },
         ),
     ]
 }
 
 fn updates() -> Vec<(&'static str, Update)> {
-    let mut sweeping = sample_state();
+    let mut calibrating = sample_state();
     let mut history = History::default();
-    history.push(&sweeping.frame());
-    sweeping.characterization = Some(CharacterizationSnapshot {
-        groups: vec![GroupId::from("front")],
-        current_step: 1,
-        total_steps: 5,
-        current_duty_fraction: 0.5,
-        seconds_remaining_in_step: 90,
-        csv_path: PathBuf::from("/tmp/x.csv"),
+    history.push(&calibrating.frame());
+    calibrating.calibration = Some(CalibrationState {
+        group: GroupId::from("front"),
+        high: true,
+        step: 2,
+        steps: 6,
+        secs_left: 1_400,
     });
     vec![
         (
@@ -182,7 +192,7 @@ fn updates() -> Vec<(&'static str, Update)> {
         (
             "tick",
             Update::Tick {
-                state: Box::new(sweeping),
+                state: Box::new(calibrating),
             },
         ),
         ("health", Update::Health { health: health() }),

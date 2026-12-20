@@ -1,6 +1,13 @@
 {
-  "cancel_characterization": {
-    "type": "cancel_characterization"
+  "calibrate": {
+    "groups": [
+      "front"
+    ],
+    "hold_secs": null,
+    "type": "calibrate"
+  },
+  "cancel_calibration": {
+    "type": "cancel_calibration"
   },
   "get_config": {
     "type": "get_config"
@@ -28,18 +35,6 @@
   "set_config": {
     "toml": "[sensors]",
     "type": "set_config"
-  },
-  "start_characterization": {
-    "abort_on_sensor_c": null,
-    "duty_steps": [
-      0.25,
-      0.5
-    ],
-    "groups": [
-      "front"
-    ],
-    "hold_secs": 180,
-    "type": "start_characterization"
   },
   "subscribe": {
     "history_secs": 3600,

@@ -21,7 +21,7 @@ use crate::types::{
 };
 
 use super::ControlLoopError;
-use super::characterize::{JobTickOutcome, Termination};
+use super::calibrate::Ended;
 use super::loopctx::{ActiveOverride, LoopCtx};
 
 /// How long a channel must behave before its trouble counts as over.
@@ -46,11 +46,7 @@ pub fn control_tick(ctx: &mut LoopCtx, now: Instant) -> Result<(), ControlLoopEr
     ctx.ctrl_state = next_state;
     apply_overrides(&mut commands, &ctx.overrides, &ctx.config, &readings);
 
-    // Characterization preempts the controller for its target groups (other
-    // groups continue normal closed-loop control). The job tick may decide to
-    // terminate; if so, the final CSV row is still written below with the
-    // post-actuator-write tach readings.
-    let job_outcome = advance_characterization(ctx, now, &readings, &mut commands);
+    calibrate(ctx, now, &readings, &mut commands);
 
     // The actuator enforces this too; here it keeps the reported duties true.
     if ctx.safety_verdict.borrow().latched.is_some() {
@@ -74,14 +70,8 @@ pub fn control_tick(ctx: &mut LoopCtx, now: Instant) -> Result<(), ControlLoopEr
     let tachs = read_tachs(ctx);
     ctx.last_tachs.clone_from(&tachs);
 
-    let swept: Vec<GroupId> = job_outcome
-        .iter()
-        .flat_map(|outcome| outcome.overrides.keys().cloned())
-        .collect();
-    finish_characterization(ctx, job_outcome, &readings, &commands, &tachs);
-
     ctx.tick += 1;
-    let state = describe(ctx, &readings, &commands, &tachs, &swept, now);
+    let state = describe(ctx, &readings, &commands, &tachs, now);
     ctx.outputs.record(&state, now);
     if let Some(report) = ctx.tuner.observe(&state) {
         ctx.feed.publish_tuning(report, ctx.tuner.day());
@@ -90,60 +80,38 @@ pub fn control_tick(ctx: &mut LoopCtx, now: Instant) -> Result<(), ControlLoopEr
     Ok(())
 }
 
-/// If a characterization job is active, advance it and apply its per-group
-/// duty overrides to `commands`. Returns the outcome so the caller can write
-/// the CSV row after tachs are sampled.
-fn advance_characterization(
+/// If a calibration is running, take in this tick's readings, and let it decide
+/// the duties unless it is over.
+fn calibrate(
     ctx: &mut LoopCtx,
     now: Instant,
     readings: &SensorReadings,
     commands: &mut FanCommands,
-) -> Option<JobTickOutcome> {
-    let job = ctx.characterization.as_mut()?;
-    let outcome = job.advance(now, readings);
-    for (group, duty) in &outcome.overrides {
-        commands.insert(group.clone(), *duty);
-    }
-    Some(outcome)
-}
-
-/// Write the characterization CSV row (now that tachs are available) and drop
-/// the job if this tick was terminal.
-fn finish_characterization(
-    ctx: &mut LoopCtx,
-    outcome: Option<JobTickOutcome>,
-    readings: &SensorReadings,
-    commands: &FanCommands,
-    tachs: &HashMap<GroupId, Option<Rpm>>,
 ) {
-    let Some(outcome) = outcome else { return };
-    let Some(job) = ctx.characterization.as_mut() else {
+    let Some(job) = &mut ctx.calibration else {
         return;
     };
-    if let Err(err) = job.write_csv_row(
-        &outcome,
-        commands,
-        readings,
-        &ctx.ctrl_state.smoothed,
-        tachs,
-    ) {
-        ctx.health.raise(
-            "characterization-csv",
-            Severity::Warning,
-            format!("The characterization is not being recorded: {err}"),
-            "Check that the disk is not full",
-        );
+    let (measured, ended) = if ctx.safety_verdict.borrow().latched.is_some() {
+        let reason = "every fan has to be at full speed".to_owned();
+        (None, Some(Ended::Aborted(reason)))
+    } else {
+        job.record(readings, &ctx.last_tachs, now)
+    };
+    if let Some(measured) = measured {
+        ctx.tuner.calibrated(measured);
     }
-    if let Some(termination) = outcome.terminal {
-        let severity = match termination {
-            Termination::SensorPanic { .. } => Severity::Warning,
-            Termination::Done | Termination::Cancelled => Severity::Notice,
-        };
-        let reason = termination.reason();
-        ctx.health
-            .note(severity, format!("Characterization ended: {reason}"));
-        ctx.health.clear("characterization-csv");
-        ctx.characterization = None;
+    match ended {
+        None => commands.extend(job.duties(now)),
+        Some(ended) => {
+            ctx.calibration = None;
+            match ended {
+                Ended::Done => ctx.health.note(Severity::Notice, "Calibration finished"),
+                Ended::Aborted(reason) => ctx.health.note(
+                    Severity::Warning,
+                    format!("Calibration stopped, because {reason}"),
+                ),
+            }
+        }
     }
 }
 
@@ -302,7 +270,6 @@ fn describe(
     readings: &SensorReadings,
     commands: &FanCommands,
     tachs: &HashMap<GroupId, Option<Rpm>>,
-    swept: &[GroupId],
     now: Instant,
 ) -> DaemonState {
     let sensors = ctx.config.cooled_sensors().map(|(name, sensor)| {
@@ -323,7 +290,7 @@ fn describe(
     });
     let groups = ctx.config.fan_groups.iter().map(|(id, group)| {
         let duty = commands.get(id).copied().unwrap_or(group.floor);
-        describe_group(ctx, readings, (id, group), duty, tachs, swept, now)
+        describe_group(ctx, readings, (id, group), duty, tachs, now)
     });
     DaemonState {
         tick: ctx.tick,
@@ -332,7 +299,7 @@ fn describe(
         observing: ctx.actuator.observes_only(),
         sensors: sensors.collect(),
         groups: groups.collect(),
-        characterization: ctx.characterization.as_ref().map(|job| job.snapshot(now)),
+        calibration: ctx.calibration.as_ref().and_then(|job| job.describe(now)),
         config_in_file: ctx.config_in_file,
         last_reload: ctx.last_reload,
         csv_path: ctx.config.telemetry.csv_path.clone(),
@@ -346,7 +313,6 @@ fn describe_group(
     (id, group): (&GroupId, &FanGroupConfig),
     duty: DutyCycle,
     tachs: &HashMap<GroupId, Option<Rpm>>,
-    swept: &[GroupId],
     now: Instant,
 ) -> GroupState {
     let demands = ctx
@@ -377,8 +343,8 @@ fn describe_group(
     });
     let decided_by = if ctx.safety_verdict.borrow().latched.is_some() {
         DecidedBy::Fault
-    } else if swept.contains(id) {
-        DecidedBy::Characterization
+    } else if ctx.calibration.is_some() {
+        DecidedBy::Calibration
     } else if pinned.as_ref().is_some_and(|pinned| !pinned.suspended) {
         DecidedBy::Pin
     } else {

@@ -5,7 +5,7 @@
 //! handling — and runs the control loop. If ticks fail, the fans go to full speed
 //! while it retries; if they keep failing, it exits and leaves them there.
 
-pub(crate) mod characterize;
+mod calibrate;
 pub mod check;
 mod commands;
 mod failsafe;
@@ -102,7 +102,7 @@ pub struct Paths {
     pub config: PathBuf,
     /// Root of the hwmon tree.
     pub hwmon: PathBuf,
-    /// Directory for characterization results.
+    /// Directory for the event log and what tuning has measured.
     pub state: PathBuf,
 }
 
@@ -165,7 +165,6 @@ pub async fn run(
     let source = ConfigSource {
         path: paths.config,
         hwmon_root: paths.hwmon,
-        state_dir: paths.state,
     };
     let mut failures = 0_u32;
     let mut ready = false;

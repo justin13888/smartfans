@@ -1,8 +1,7 @@
 {
-  "characterization_started": {
-    "csv_path": "/tmp/x.csv",
-    "total_secs": 600,
-    "type": "characterization_started"
+  "calibration_started": {
+    "total_secs": 1800,
+    "type": "calibration_started"
   },
   "config": {
     "toml": "[sensors]",
@@ -37,7 +36,7 @@
     },
     "state": {
       "at_ms": 1700000000250,
-      "characterization": null,
+      "calibration": null,
       "config_in_file": true,
       "csv_path": null,
       "groups": [
@@ -141,6 +140,22 @@
             "finding": "could_be_quieter",
             "reason": "cpu stays cool"
           },
+          "calibration": {
+            "at_ms": 1700000000000,
+            "effects": [
+              {
+                "cooler": 6.5,
+                "lag_secs": 40.0,
+                "sensor": "cpu",
+                "uncertainty": 0.5
+              }
+            ],
+            "high": 0.75,
+            "high_rpm": 1400,
+            "id": "front",
+            "low": 0.25,
+            "low_rpm": 600
+          },
           "day": {
             "at_ceiling": 0.0,
             "at_floor": 0.5,
@@ -171,7 +186,10 @@
             "movements": 16.0,
             "reversals": 6.0
           },
-          "id": "front"
+          "id": "front",
+          "notes": [
+            "front also cools disk"
+          ]
         }
       ],
       "sensors": [

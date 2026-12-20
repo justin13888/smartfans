@@ -366,6 +366,30 @@ fn a_reload_changes_the_hard_limit_too() {
 }
 
 #[test]
+fn heat_ends_a_calibration_and_gets_the_fans_back() {
+    let rig = Rig::start();
+    let calibrate = |group: &str| {
+        Command::new(env!("CARGO_BIN_EXE_smartfansctl"))
+            .arg("--socket")
+            .arg(rig.dir.path().join("sock"))
+            .args(["calibrate", group, "--hold-secs", "60"])
+            .status()
+            .expect("run smartfansctl")
+            .success()
+    };
+    assert!(!calibrate("nothing"), "there is no such group");
+    assert!(calibrate("case"));
+    rig.wait_for_status("held for the calibration");
+    assert!(!calibrate("case"), "one at a time");
+
+    // Past the sensor's ceiling, the controller wants the group's ceiling.
+    rig.cpu.add_temp(1, Some("Tctl"), 90_000).expect("heat");
+    rig.wait_for("the ceiling", |enable, duty| (enable, duty) == (1, 200));
+    assert!(!rig.status().contains("calibration"));
+    assert!(!calibrate("case"), "not while it is hot");
+}
+
+#[test]
 fn a_reload_the_hardware_cannot_satisfy_is_rejected() {
     let rig = Rig::start();
     for broken in [

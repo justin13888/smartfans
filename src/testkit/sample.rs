@@ -87,7 +87,7 @@ pub fn sample_state() -> DaemonState {
                 }),
             },
         ],
-        characterization: None,
+        calibration: None,
         config_in_file: true,
         last_reload: Some(ReloadOutcome {
             accepted: true,

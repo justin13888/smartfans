@@ -1,14 +1,9 @@
 //! [`FakeDaemon`] — the real server with nothing behind it, for client tests.
 
-use std::path::PathBuf;
-
 use tokio::sync::mpsc;
 
 use crate::health::Health;
-use crate::ipc::{
-    CharacterizationStartResult, Command, DaemonState, Feed, InMemoryTransport, IpcClient,
-    serve_connection,
-};
+use crate::ipc::{Command, DaemonState, Feed, InMemoryTransport, IpcClient, serve_connection};
 
 /// A daemon without a control loop. It accepts every command and does nothing.
 pub struct FakeDaemon {
@@ -55,13 +50,10 @@ impl FakeDaemon {
                     Command::Reload { reply, .. } | Command::Override { reply, .. } => {
                         drop(reply.send(outcome));
                     }
-                    Command::StartCharacterization { reply, .. } => {
-                        drop(reply.send(outcome.map(|()| CharacterizationStartResult {
-                            csv_path: PathBuf::from("/tmp/characterize.csv"),
-                            total_secs: 600,
-                        })));
+                    Command::Calibrate { reply, .. } => {
+                        drop(reply.send(outcome.map(|()| 600)));
                     }
-                    Command::CancelCharacterization => {}
+                    Command::CancelCalibration => {}
                 }
             }
         });

@@ -40,7 +40,7 @@ struct Args {
     /// Runtime directory for the lock and PWM-originals files.
     #[arg(long, global = true, default_value = "/run/smartfans")]
     run_dir: PathBuf,
-    /// Directory for characterization results.
+    /// Directory for the event log and what tuning has measured.
     #[arg(long, env = "STATE_DIRECTORY", default_value = "/var/lib/smartfans")]
     state_dir: PathBuf,
     /// Watch the sensors and show what would be done, without touching a fan.

@@ -3,6 +3,7 @@
 //! `docs/tuning.md` explains every signal and verdict.
 
 mod advice;
+mod calibration;
 mod log;
 mod meter;
 
@@ -14,6 +15,8 @@ use crate::telemetry::{History, TelemetryFrame};
 use crate::types::GroupId;
 
 pub use advice::{Advice, Finding};
+pub use calibration::{Effect, GroupCalibration};
+pub(crate) use calibration::{Readings, effect};
 pub use meter::Tuner;
 
 /// Minutes in the longer window, which is also how many are kept.
@@ -92,6 +95,10 @@ pub struct GroupTuning {
     pub hour: GroupSignals,
     /// The last 24 hours.
     pub day: GroupSignals,
+    /// What the last calibration measured.
+    pub calibration: Option<GroupCalibration>,
+    /// What the calibration says about the configuration.
+    pub notes: Vec<String>,
 }
 
 /// What a group's fans did over a while, as far as the controller decided it.

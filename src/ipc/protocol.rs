@@ -4,8 +4,6 @@
 //! Anything else needs a new [`PROTOCOL`]. `tests/fixtures/ipc` holds every
 //! message as it was, so a change that is not compatible fails a test.
 
-use std::path::PathBuf;
-
 use serde::{Deserialize, Serialize};
 
 use crate::health::HealthReport;
@@ -60,24 +58,16 @@ pub enum Request {
         /// Override lifetime in seconds. `None` means an hour; a day is the most.
         timeout_secs: Option<u64>,
     },
-    /// Start a characterization sweep on the listed fan groups. Other groups
-    /// continue normal closed-loop control. Rejected if a job is already
-    /// running or any step is outside a target group's `[floor, ceiling]`.
-    StartCharacterization {
-        /// Fan groups to sweep.
+    /// Measure how much fan groups cool each sensor, which takes minutes for
+    /// each. Refused while something is hot, or while only observing.
+    Calibrate {
+        /// The groups to measure. Empty means all.
         groups: Vec<GroupId>,
-        /// Duty fractions to step through, in `[0, 1]`. Each must lie within
-        /// every target group's `[floor, ceiling]` band once expanded.
-        duty_steps: Vec<f32>,
-        /// Seconds to hold each step before advancing.
-        hold_secs: u32,
-        /// Optional per-job sensor panic temperature, °C. `None` defaults to
-        /// each sensor's own limit.
-        abort_on_sensor_c: Option<f32>,
+        /// How long to hold each duty. `None` suits most machines.
+        hold_secs: Option<u32>,
     },
-    /// Cancel any in-progress characterization job. Groups under test return
-    /// to normal closed-loop control on the next tick.
-    CancelCharacterization,
+    /// Stop the calibration in progress, if any.
+    CancelCalibration,
 }
 
 /// The answer to one [`Request`].
@@ -110,11 +100,9 @@ pub enum Response {
         /// Why, for people.
         message: String,
     },
-    /// A characterization job started.
-    CharacterizationStarted {
-        /// Where its CSV rows go.
-        csv_path: PathBuf,
-        /// Estimated total job duration, seconds.
+    /// A calibration started.
+    CalibrationStarted {
+        /// How long it takes altogether.
         total_secs: u64,
     },
 }
