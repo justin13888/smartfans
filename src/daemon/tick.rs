@@ -16,9 +16,7 @@ use crate::ipc::{
     CoolingState, DaemonState, DecidedBy, GroupState, Motion, PinnedState, SensorState,
 };
 use crate::safety::Heartbeat;
-use crate::types::{
-    DutyCycle, FanCommands, GroupId, Rpm, SensorId, SensorReadings, unix_millis_now,
-};
+use crate::types::{DutyCycle, FanCommands, GroupId, Rpm, SensorId, SensorReadings};
 
 use super::ControlLoopError;
 use super::calibrate::Ended;
@@ -294,7 +292,7 @@ fn describe(
     });
     DaemonState {
         tick: ctx.tick,
-        at_ms: unix_millis_now(),
+        at_ms: (ctx.clock)(now),
         interval_ms: ctx.config.daemon.poll_interval_ms,
         observing: ctx.actuator.observes_only(),
         sensors: sensors.collect(),
@@ -469,7 +467,7 @@ cools = ["cpu"]
     }
 
     mod loop_tests {
-        use std::sync::Arc;
+        use std::sync::{Arc, OnceLock};
         use std::time::{Duration, Instant};
 
         use crate::actuator::{Actuator, MockActuator, Patience, RealHwmonActuator};
@@ -481,6 +479,7 @@ cools = ["cpu"]
         use crate::safety::{self, Fault, SafetyConfig};
         use crate::sensor::{MockHwmonSource, SensorSource};
         use crate::testkit::{FakeSysfs, Nct6687};
+        use crate::tuning::{Effect, GroupCalibration, SelfTuner};
         use crate::types::{Celsius, DutyCycle, GroupId, PwmChannel, SensorId};
 
         /// Build a loop context wired to a mock sensor and actuator.
@@ -598,6 +597,55 @@ cools = ["cpu"]
                 duties.extend(mock.duty_log().values().map(|duty| duty.0));
             }
             assert_eq!(duties, [204, 204, 202, 200, 198]);
+        }
+
+        /// The self-tuner wants something else than the curves here, and must not
+        /// get it.
+        #[tokio::test]
+        async fn the_self_tuner_cannot_move_a_fan() {
+            static START: OnceLock<Instant> = OnceLock::new();
+            let start = *START.get_or_init(Instant::now);
+            let mut runs = Vec::new();
+            for calibrated in [false, true] {
+                let (mut ctx, mock, feed, _dir) = loop_ctx(&[("k10temp:Tctl", 88.0)]);
+                ctx.clock = |now| {
+                    let start = START.get().copied().unwrap_or(now);
+                    now.saturating_duration_since(start).as_millis() as u64
+                };
+                if calibrated {
+                    ctx.tuner.calibrated(GroupCalibration {
+                        id: GroupId::from("front"),
+                        at_ms: 0,
+                        low: 0.25,
+                        high: 0.75,
+                        low_rpm: None,
+                        high_rpm: None,
+                        effects: vec![Effect {
+                            sensor: "cpu".to_owned(),
+                            cooler: 10.0,
+                            uncertainty: 0.5,
+                            lag_secs: Some(30.0),
+                        }],
+                    });
+                }
+                let mut duties = Vec::new();
+                for second in 0..600 {
+                    let now = start + Duration::from_secs(second);
+                    control_tick(&mut ctx, now).expect("tick");
+                    duties.extend(mock.duty_log().values().copied());
+                }
+                let report = feed.tuning().borrow().0.clone();
+                runs.push((duties, report.groups[0].self_tuner.clone()));
+            }
+            assert!(matches!(runs[0].1, SelfTuner::Waiting { .. }));
+            let SelfTuner::Compared(found) = &runs[1].1 else {
+                panic!("{:?}", runs[1].1);
+            };
+            assert!(
+                (found.tuner.duty - found.curves.duty).abs() > 0.02,
+                "{found:?}"
+            );
+            assert_eq!(runs[0].0, runs[1].0);
         }
 
         /// Run a loop against an `nct6687` until full speed latches, returning

@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 
-use smartfans::tuning::{Finding, TuningReport};
+use smartfans::tuning::{Finding, SelfTuner, TuningReport};
 
 /// Render the report for people.
 pub fn render(report: &TuningReport) -> String {
@@ -59,6 +59,37 @@ pub fn render(report: &TuningReport) -> String {
                 signals.highest,
                 signals.past_target * 100.0,
                 signals.past_ceiling * 100.0,
+            );
+        }
+    }
+    let _ = writeln!(out, "\nSelf-tuner (only a comparison; the curves decide)");
+    for group in &report.groups {
+        let found = match &group.self_tuner {
+            SelfTuner::Waiting { reason } => {
+                let _ = writeln!(out, "  {}: {reason}", group.id);
+                continue;
+            }
+            SelfTuner::Compared(found) => found,
+        };
+        let _ = writeln!(out, "  {:<16} curves   self-tuner", group.id.0);
+        for (what, curves, tuner) in [
+            ("average duty", found.curves.duty, found.tuner.duty),
+            ("at floor", found.curves.at_floor, found.tuner.at_floor),
+        ] {
+            let (curves, tuner) = (curves * 100.0, tuner * 100.0);
+            let _ = writeln!(out, "    {what:<13} {curves:>5.0} %   {tuner:>8.0} %");
+        }
+        for (what, curves, tuner) in [
+            ("moves per h", found.curves.movements, found.tuner.movements),
+            ("turns per h", found.curves.reversals, found.tuner.reversals),
+        ] {
+            let _ = writeln!(out, "    {what:<13} {curves:>5.0}     {tuner:>8.0}");
+        }
+        for part in &found.highest {
+            let _ = writeln!(
+                out,
+                "    {:<13} {:>5.0} °C  {:>8.0} °C at most",
+                part.sensor, part.curves, part.tuner,
             );
         }
     }

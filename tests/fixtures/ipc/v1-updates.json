@@ -248,7 +248,44 @@
           "id": "front",
           "notes": [
             "front also cools disk"
-          ]
+          ],
+          "self_tuner": {
+            "curves": {
+              "at_ceiling": 0.0,
+              "at_floor": 0.0,
+              "changes": 0.0,
+              "duty": 0.0,
+              "follows": [],
+              "minutes": 0.0,
+              "movements": 0.0,
+              "reversals": 0.0
+            },
+            "gain_scale": 0.5,
+            "highest": [
+              {
+                "curves": 84.0,
+                "sensor": "cpu",
+                "tuner": 82.5
+              }
+            ],
+            "hour": [
+              [
+                0.5,
+                0.375
+              ]
+            ],
+            "tuner": {
+              "at_ceiling": 0.0,
+              "at_floor": 0.0,
+              "changes": 0.0,
+              "duty": 0.0,
+              "follows": [],
+              "minutes": 0.0,
+              "movements": 0.0,
+              "reversals": 0.0
+            },
+            "type": "compared"
+          }
         }
       ],
       "sensors": [
@@ -435,7 +472,44 @@
           "id": "front",
           "notes": [
             "front also cools disk"
-          ]
+          ],
+          "self_tuner": {
+            "curves": {
+              "at_ceiling": 0.0,
+              "at_floor": 0.0,
+              "changes": 0.0,
+              "duty": 0.0,
+              "follows": [],
+              "minutes": 0.0,
+              "movements": 0.0,
+              "reversals": 0.0
+            },
+            "gain_scale": 0.5,
+            "highest": [
+              {
+                "curves": 84.0,
+                "sensor": "cpu",
+                "tuner": 82.5
+              }
+            ],
+            "hour": [
+              [
+                0.5,
+                0.375
+              ]
+            ],
+            "tuner": {
+              "at_ceiling": 0.0,
+              "at_floor": 0.0,
+              "changes": 0.0,
+              "duty": 0.0,
+              "follows": [],
+              "minutes": 0.0,
+              "movements": 0.0,
+              "reversals": 0.0
+            },
+            "type": "compared"
+          }
         }
       ],
       "sensors": [

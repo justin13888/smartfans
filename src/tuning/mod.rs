@@ -6,6 +6,7 @@ mod advice;
 mod calibration;
 mod log;
 mod meter;
+mod shadow;
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -34,6 +35,18 @@ struct Minute {
     /// By group.
     groups: BTreeMap<String, GroupMinute>,
     /// By sensor ID.
+    sensors: BTreeMap<String, SensorMinute>,
+    /// What the self-tuner would have done instead, if it had a say.
+    #[serde(default)]
+    shadow: ShadowMinute,
+}
+
+/// What the self-tuner would have done in a minute.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct ShadowMinute {
+    /// By group.
+    groups: BTreeMap<String, GroupMinute>,
+    /// The temperatures that this would have caused, by sensor ID.
     sensors: BTreeMap<String, SensorMinute>,
 }
 
@@ -99,6 +112,48 @@ pub struct GroupTuning {
     pub calibration: Option<GroupCalibration>,
     /// What the calibration says about the configuration.
     pub notes: Vec<String>,
+    /// How a self-tuner would have done. It never controls a fan.
+    pub self_tuner: SelfTuner,
+}
+
+/// How the self-tuner would have done.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SelfTuner {
+    /// It cannot tell, for this reason.
+    Waiting {
+        /// The reason, and what to do about it.
+        reason: String,
+    },
+    /// It was compared with the curves over the same time, up to 24 hours.
+    Compared(Box<Comparison>),
+}
+
+/// The curves and the self-tuner over the same time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Comparison {
+    /// What the curves did.
+    pub curves: GroupSignals,
+    /// What the self-tuner would have done.
+    pub tuner: GroupSignals,
+    /// The highest temperature of every part that the group cools.
+    pub highest: Vec<HighestPair>,
+    /// Factor on the self-tuner's gains. Below 1, it calmed itself down.
+    pub gain_scale: f32,
+    /// Average duties of the last hour's minutes, the curves' and the
+    /// self-tuner's.
+    pub hour: Vec<(f32, f32)>,
+}
+
+/// The highest temperature of a part.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HighestPair {
+    /// The sensor's name.
+    pub sensor: String,
+    /// What it was.
+    pub curves: f32,
+    /// What it would have been with the self-tuner.
+    pub tuner: f32,
 }
 
 /// What a group's fans did over a while, as far as the controller decided it.

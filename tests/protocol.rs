@@ -16,8 +16,8 @@ use smartfans::ipc::{CalibrationState, PROTOCOL, Request, Response, Update, Welc
 use smartfans::telemetry::History;
 use smartfans::testkit::sample_state;
 use smartfans::tuning::{
-    Advice, Effect, Finding, GroupCalibration, GroupSignals, GroupTuning, SensorSignals,
-    SensorTuning, TuningReport,
+    Advice, Comparison, Effect, Finding, GroupCalibration, GroupSignals, GroupTuning, HighestPair,
+    SelfTuner, SensorSignals, SensorTuning, TuningReport,
 };
 use smartfans::types::GroupId;
 
@@ -75,6 +75,17 @@ fn tuning() -> TuningReport {
                 }],
             }),
             notes: vec!["front also cools disk".to_owned()],
+            self_tuner: SelfTuner::Compared(Box::new(Comparison {
+                curves: GroupSignals::default(),
+                tuner: GroupSignals::default(),
+                highest: vec![HighestPair {
+                    sensor: "cpu".to_owned(),
+                    curves: 84.0,
+                    tuner: 82.5,
+                }],
+                gain_scale: 0.5,
+                hour: vec![(0.5, 0.375)],
+            })),
         }],
         sensors: vec![SensorTuning {
             name: "cpu".to_owned(),

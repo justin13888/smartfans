@@ -15,7 +15,7 @@ use crate::ipc::{Feed, ReloadOutcome};
 use crate::safety::{Verdict, WatchdogHandle};
 use crate::sensor::{SensorSource, SensorSpec};
 use crate::tuning::Tuner;
-use crate::types::{GroupId, PwmChannel, Rpm, SensorId};
+use crate::types::{GroupId, PwmChannel, Rpm, SensorId, unix_millis_now};
 
 use super::DaemonError;
 use super::calibrate::CalibrationJob;
@@ -77,6 +77,9 @@ pub struct LoopCtx {
     pub(crate) last_bad_write: HashMap<PwmChannel, Instant>,
     /// The calibration in progress.
     pub(crate) calibration: Option<CalibrationJob>,
+    /// Tells the time in Unix-epoch milliseconds, given this tick's instant.
+    /// Simulations have their own.
+    pub(crate) clock: fn(Instant) -> u64,
 }
 
 impl LoopCtx {
@@ -136,6 +139,7 @@ impl LoopCtx {
             bad_writes: Vec::new(),
             last_bad_write: HashMap::new(),
             calibration: None,
+            clock: |_| unix_millis_now(),
         })
     }
 
