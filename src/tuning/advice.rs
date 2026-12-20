@@ -42,6 +42,21 @@ pub enum Finding {
     OnlyObserving,
 }
 
+impl Finding {
+    /// The conclusion in a few words.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::WellTuned => "well tuned",
+            Self::Restless => "restless",
+            Self::CouldBeQuieter => "could be quieter",
+            Self::NotEnoughAirflow => "not enough airflow",
+            Self::NotEnoughData => "not enough data yet",
+            Self::OnlyObserving => "only observing",
+        }
+    }
+}
+
 /// The conclusion about a fan group, with its reason.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Advice {

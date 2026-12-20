@@ -129,7 +129,7 @@ pub fn judge(state: &DaemonState, health: &HealthReport, age: Duration) -> Verdi
         .filter_map(|sensor| Some((sensor.headroom()?, &sensor.name)))
         .min_by(|a, b| a.0.total_cmp(&b.0));
     let closest = closest.map_or_else(String::new, |(headroom, name)| {
-        format!(" · closest to its limit: {name}, {headroom:.0} °C away")
+        format!(" · closest to its limit: {name} ({headroom:.0} °C)")
     });
     if state.observing {
         let detail = format!("The firmware runs the fans; {groups} simulated{closest}");
@@ -180,7 +180,7 @@ mod tests {
     fn only_a_fresh_and_complete_state_is_good() {
         let verdict = judge(&good(), &HealthReport::default(), Duration::ZERO);
         assert_eq!(verdict.level, Level::Good);
-        let expected = "2 fan groups under control · closest to its limit: cpu, 14 °C away";
+        let expected = "2 fan groups under control · closest to its limit: cpu (14 °C)";
         assert_eq!(verdict.detail, expected);
 
         assert_eq!(level(&good(), 4), Level::Critical, "stale");

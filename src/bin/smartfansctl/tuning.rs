@@ -7,20 +7,13 @@
 
 use std::fmt::Write as _;
 
-use smartfans::tuning::{Finding, SelfTuner, TuningReport};
+use smartfans::tuning::{SelfTuner, TuningReport};
 
 /// Render the report for people.
 pub fn render(report: &TuningReport) -> String {
     let mut out = String::new();
     for group in &report.groups {
-        let finding = match group.advice.finding {
-            Finding::WellTuned => "well tuned",
-            Finding::Restless => "restless",
-            Finding::CouldBeQuieter => "could be quieter",
-            Finding::NotEnoughAirflow => "not enough airflow",
-            Finding::NotEnoughData => "not enough data yet",
-            Finding::OnlyObserving => "only observing",
-        };
+        let finding = group.advice.finding.name();
         let _ = writeln!(out, "{}: {finding}", group.id);
         let _ = writeln!(out, "  {}", group.advice.reason);
         if let Some(change) = &group.advice.change {

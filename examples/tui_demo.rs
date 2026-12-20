@@ -13,7 +13,7 @@
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use clap::builder::PossibleValuesParser;
@@ -21,8 +21,9 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::style::{Color, Modifier};
+use smartfans::client::follow;
 use smartfans::testkit::{Scenario, SimulatedPc};
-use smartfans::tui::{App, run_app};
+use smartfans::tui::App;
 use tokio_util::sync::CancellationToken;
 
 /// Try the TUI without any hardware.
@@ -34,6 +35,12 @@ struct Args {
     /// Draw it to this SVG file instead.
     #[arg(long)]
     draw: Option<PathBuf>,
+    /// Columns of the drawing.
+    #[arg(long, default_value_t = 100)]
+    width: u16,
+    /// Rows of the drawing.
+    #[arg(long, default_value_t = 26)]
+    height: u16,
 }
 
 /// The names of all scenarios.
@@ -54,17 +61,18 @@ async fn main() -> eyre::Result<()> {
     pc.calibrate();
     pc.run_for(past - Duration::from_secs(1_802));
     tokio::spawn(pc.serve(socket.clone(), CancellationToken::new()));
-    while !socket.exists() {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-
-    let mut app = App::new(&socket).await?;
     let Some(path) = args.draw else {
-        return Ok(run_app(app).await?);
+        return Ok(smartfans::tui::run(&socket).await?);
     };
-    app.refresh().await;
-    let mut terminal = Terminal::new(TestBackend::new(92, 17))?;
-    terminal.draw(|frame| app.draw(frame))?;
+
+    let mut app = App::default();
+    let mut news = follow(socket, "demo");
+    while app.view.state.as_ref().is_none_or(|state| state.tick == 0) {
+        let event = news.recv().await.expect("the simulation goes on");
+        app.apply(event, Instant::now());
+    }
+    let mut terminal = Terminal::new(TestBackend::new(args.width, args.height))?;
+    terminal.draw(|frame| app.draw(frame, Instant::now()))?;
     std::fs::write(path, svg(terminal.backend().buffer()))?;
     Ok(())
 }
