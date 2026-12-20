@@ -79,7 +79,7 @@ pub struct LoopCtx {
     pub(crate) calibration: Option<CalibrationJob>,
     /// Tells the time in Unix-epoch milliseconds, given this tick's instant.
     /// Simulations have their own.
-    pub(crate) clock: fn(Instant) -> u64,
+    pub(crate) clock: Box<dyn Fn(Instant) -> u64 + Send + Sync>,
 }
 
 impl LoopCtx {
@@ -139,7 +139,7 @@ impl LoopCtx {
             bad_writes: Vec::new(),
             last_bad_write: HashMap::new(),
             calibration: None,
-            clock: |_| unix_millis_now(),
+            clock: Box::new(|_| unix_millis_now()),
         })
     }
 

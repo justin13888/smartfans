@@ -18,7 +18,7 @@ const DEFAULT_OVERRIDE: Duration = Duration::from_secs(60 * 60);
 const MAX_OVERRIDE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Where configurations come from and what they are checked against.
-pub(super) struct ConfigSource {
+pub(crate) struct ConfigSource {
     /// The configuration file.
     pub path: PathBuf,
     /// Root of the hwmon tree.
@@ -26,7 +26,7 @@ pub(super) struct ConfigSource {
 }
 
 /// Apply one command and answer whoever sent it.
-pub(super) fn apply(ctx: &mut LoopCtx, command: Command, source: &ConfigSource) {
+pub(crate) fn apply(ctx: &mut LoopCtx, command: Command, source: &ConfigSource, now: Instant) {
     match command {
         Command::Reload {
             source: from,
@@ -50,7 +50,7 @@ pub(super) fn apply(ctx: &mut LoopCtx, command: Command, source: &ConfigSource) 
             timeout_secs,
             reply,
         } => {
-            let outcome = set_override(ctx, group, duty_fraction, timeout_secs);
+            let outcome = set_override(ctx, group, duty_fraction, timeout_secs, now);
             answer(reply, outcome);
         }
         Command::Calibrate {
@@ -58,7 +58,7 @@ pub(super) fn apply(ctx: &mut LoopCtx, command: Command, source: &ConfigSource) 
             hold_secs,
             reply,
         } => {
-            let job = calibrate(ctx, &groups, hold_secs);
+            let job = calibrate(ctx, &groups, hold_secs, now);
             let outcome = job.map(|job| {
                 let total = job.total().as_secs();
                 let text = format!("Calibration started; it takes {} min", total.div_ceil(60));
@@ -81,6 +81,7 @@ fn calibrate(
     ctx: &LoopCtx,
     groups: &[GroupId],
     hold_secs: Option<u32>,
+    now: Instant,
 ) -> Result<CalibrationJob, String> {
     if ctx.calibration.is_some() {
         return Err("a calibration is already running".to_owned());
@@ -94,7 +95,6 @@ fn calibrate(
     if let Some(pinned) = ctx.overrides.keys().next() {
         return Err(format!("{pinned} is pinned; cancel that first"));
     }
-    let now = Instant::now();
     let readings = ctx.sensor.read(now).map_err(|error| error.to_string())?;
     let (config, control) = (&ctx.config, &ctx.ctrl_state);
     CalibrationJob::start(groups, hold_secs, config, control, &readings, now)
@@ -138,6 +138,7 @@ fn set_override(
     group: GroupId,
     fraction: Option<f32>,
     timeout_secs: Option<u64>,
+    now: Instant,
 ) -> Result<(), String> {
     if !ctx.config.fan_groups.contains_key(&group) {
         return Err(format!("fan group '{group}' not found"));
@@ -161,7 +162,7 @@ fn set_override(
         Severity::Notice,
         format!("{group} pinned to {percent:.0} % for {minutes} min"),
     );
-    let expires_at = Instant::now() + lifetime;
+    let expires_at = now + lifetime;
     let pinned = ActiveOverride {
         fraction,
         expires_at,

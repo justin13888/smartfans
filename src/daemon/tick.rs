@@ -467,7 +467,7 @@ cools = ["cpu"]
     }
 
     mod loop_tests {
-        use std::sync::{Arc, OnceLock};
+        use std::sync::Arc;
         use std::time::{Duration, Instant};
 
         use crate::actuator::{Actuator, MockActuator, Patience, RealHwmonActuator};
@@ -603,15 +603,11 @@ cools = ["cpu"]
         /// get it.
         #[tokio::test]
         async fn the_self_tuner_cannot_move_a_fan() {
-            static START: OnceLock<Instant> = OnceLock::new();
-            let start = *START.get_or_init(Instant::now);
+            let start = Instant::now();
             let mut runs = Vec::new();
             for calibrated in [false, true] {
                 let (mut ctx, mock, feed, _dir) = loop_ctx(&[("k10temp:Tctl", 88.0)]);
-                ctx.clock = |now| {
-                    let start = START.get().copied().unwrap_or(now);
-                    now.saturating_duration_since(start).as_millis() as u64
-                };
+                ctx.clock = Box::new(move |now| (now - start).as_millis() as u64);
                 if calibrated {
                     ctx.tuner.calibrated(GroupCalibration {
                         id: GroupId::from("front"),

@@ -19,6 +19,7 @@ pub(crate) mod sysnotify;
 mod tick;
 mod watch;
 
+pub(crate) use commands::{ConfigSource, apply as apply_command};
 pub use failsafe::failsafe;
 pub use hardware::wait as wait_for_hardware;
 pub use loopctx::{ActiveOverride, LoopCtx};
@@ -40,8 +41,6 @@ use crate::safety;
 use crate::sensor::SensorSource;
 
 use crate::tuning::Tuner;
-
-use commands::ConfigSource;
 
 /// Errors that abort daemon startup or end the supervisor.
 #[derive(Debug, thiserror::Error)]
@@ -199,7 +198,7 @@ pub async fn run(
             },
             () = shutdown.cancelled() => break Ok(()),
             Some(command) = inbox.recv() => {
-                commands::apply(&mut ctx, command, &source);
+                apply_command(&mut ctx, command, &source, Instant::now());
                 if ctx.config.daemon.poll_interval_ms != period {
                     period = ctx.config.daemon.poll_interval_ms;
                     interval = ticker(period);

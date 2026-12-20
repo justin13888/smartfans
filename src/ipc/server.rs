@@ -78,7 +78,8 @@ impl IpcServer {
 
     /// Bind the socket and accept connections until `cancellation_token` fires.
     ///
-    /// Each accepted connection is served on its own Tokio task.
+    /// Each accepted connection is served on its own Tokio task, which ends then
+    /// too.
     ///
     /// # Errors
     ///
@@ -115,9 +116,13 @@ impl IpcServer {
                         };
                         let serving =
                             serve_connection(transport, self.feed.clone(), self.commands.clone());
+                        let stop = cancellation_token.clone();
                         tokio::spawn(async move {
                             let _slot = slot;
-                            match serving.await {
+                            let Some(outcome) = stop.run_until_cancelled(serving).await else {
+                                return;
+                            };
+                            match outcome {
                                 Ok(()) | Err(IpcError::ConnectionClosed) => {}
                                 Err(error) => {
                                     tracing::warn!("a client's connection failed: {error}");

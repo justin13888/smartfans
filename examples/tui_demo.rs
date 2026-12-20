@@ -1,8 +1,9 @@
-//! The TUI on made-up data, without a daemon.
+//! The TUI on a simulated PC, which runs the real control loop.
 //!
 //! ```text
-//! cargo run --example tui_demo                # try it
-//! cargo run --example tui_demo -- monitor.svg # draw it, for the README
+//! cargo run --example tui_demo                           # try it
+//! cargo run --example tui_demo -- --scenario stalled-fan # with trouble after 10 s
+//! cargo run --example tui_demo -- --draw monitor.svg     # draw it, for the README
 //! ```
 
 #![expect(
@@ -11,19 +12,54 @@
 )]
 
 use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::time::Duration;
 
+use clap::Parser;
+use clap::builder::PossibleValuesParser;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::style::{Color, Modifier};
-use smartfans::testkit::{FakeDaemon, sample_state};
+use smartfans::testkit::{Scenario, SimulatedPc};
 use smartfans::tui::{App, run_app};
+use tokio_util::sync::CancellationToken;
+
+/// Try the TUI without any hardware.
+#[derive(Parser)]
+struct Args {
+    /// What happens 10 seconds after the start.
+    #[arg(long, default_value = "daily", value_parser = scenarios())]
+    scenario: String,
+    /// Draw it to this SVG file instead.
+    #[arg(long)]
+    draw: Option<PathBuf>,
+}
+
+/// The names of all scenarios.
+fn scenarios() -> PossibleValuesParser {
+    Scenario::ALL.map(|(name, _)| name).into()
+}
 
 #[tokio::main]
 async fn main() -> eyre::Result<()> {
-    let daemon = FakeDaemon::new(sample_state());
-    let mut app = App::with_client(daemon.client().await);
-    let Some(path) = std::env::args().nth(1) else {
+    let args = Args::parse();
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("socket");
+    let scenario = Scenario::named(&args.scenario).unwrap_or_default();
+    // Enough of the past to fill the graphs and to judge the tuning by.
+    eprintln!("Simulating the last three hours...");
+    let past = Duration::from_secs(3 * 3_600);
+    let mut pc = SimulatedPc::new(dir.path(), scenario, past);
+    pc.calibrate();
+    pc.run_for(past - Duration::from_secs(1_802));
+    tokio::spawn(pc.serve(socket.clone(), CancellationToken::new()));
+    while !socket.exists() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let mut app = App::new(&socket).await?;
+    let Some(path) = args.draw else {
         return Ok(run_app(app).await?);
     };
     app.refresh().await;
