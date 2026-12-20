@@ -8,6 +8,7 @@ mod assess;
 mod monitor;
 
 pub use assess::Assessor;
+pub(crate) use assess::SPINNING_DUTY;
 pub use monitor::{MonitorGone, WatchdogHandle, spawn};
 
 use std::collections::HashMap;

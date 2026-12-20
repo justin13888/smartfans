@@ -7,7 +7,7 @@ Motherboards keep a computer cool by changing fan speed all the time, and the
 changing is what you hear. smartfans is a Linux daemon that keeps the fans slow
 and steady, and moves them only when a temperature really calls for it.
 
-![The smartfans monitor, showing four temperatures rising and three fan groups responding](docs/monitor.svg)
+![The smartfans TUI: graphs of two fan groups speeding up as three temperatures rise](docs/monitor.svg)
 
 - **Any sensor can drive any fan.** Let the drives steer the fans in front of
   them, not the CPU.

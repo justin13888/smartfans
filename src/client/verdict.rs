@@ -114,6 +114,15 @@ pub fn judge(state: &DaemonState, health: &HealthReport, age: Duration) -> Verdi
             "If it keeps failing, every fan goes to full speed",
         );
     }
+    if let Some(group) = state.groups.iter().find(|group| group.is_stopped()) {
+        let speed = group.rpm.map_or("has no readable speed", |_| "reads 0 RPM");
+        return Verdict::new(
+            Level::Warning,
+            "PROBLEM",
+            format!("{} {speed} at {:.0} %", group.id, group.duty * 100.0),
+            "Check the fan and its cable",
+        );
+    }
     if state.sensors.is_empty() || state.groups.is_empty() {
         let detail = "Nothing is being controlled".to_owned();
         return Verdict::new(Level::Warning, "PROBLEM", detail, "Check the configuration");
@@ -188,6 +197,11 @@ mod tests {
         let mut state = good();
         state.sensors[0].value = None;
         assert_eq!(level(&state, 0), Level::Warning, "blind");
+        let mut state = good();
+        state.groups[0].rpm = Some(0);
+        assert_eq!(level(&state, 0), Level::Warning, "a fan stands still");
+        state.groups[0].rpm = None;
+        assert_eq!(level(&state, 0), Level::Warning, "a fan nobody can see");
         let mut state = good();
         state.groups.clear();
         assert_eq!(level(&state, 0), Level::Warning, "no fans");

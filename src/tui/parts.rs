@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::client::{Level, View};
 use crate::health::{FULL_SPEED, Problem, Severity};
+use crate::ipc::GroupState;
 
 /// Something that has to work.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,10 +63,11 @@ pub(super) fn parts(view: &View, now: Instant) -> Vec<Part> {
             }
             "fans" => {
                 let groups = state.groups.iter();
-                let real = groups.filter(|group| !group.simulated).count();
+                let real = groups.clone().filter(|group| !group.simulated).count();
+                let turning = groups.filter(|g| !g.simulated && !g.is_stopped()).count();
                 match real {
                     0 => "simulated".to_owned(),
-                    _ => format!("{real}/{}", state.groups.len()),
+                    _ => format!("{turning}/{}", state.groups.len()),
                 }
             }
             "safety" if state.observing => "would act".to_owned(),
@@ -87,6 +89,7 @@ pub(super) fn parts(view: &View, now: Instant) -> Vec<Part> {
                 "sensors" if state.sensors.iter().any(|sensor| sensor.value.is_none()) => {
                     Level::Warning
                 }
+                "fans" if state.groups.iter().any(GroupState::is_stopped) => Level::Warning,
                 "fans" | "safety" if state.observing => Level::Notice,
                 "config" if !state.config_in_file => Level::Notice,
                 _ => Level::Good,

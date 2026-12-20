@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::safety::SPINNING_DUTY;
 use crate::telemetry::TelemetryFrame;
 use crate::types::{GroupId, SensorId};
 
@@ -139,6 +140,17 @@ pub struct GroupState {
 }
 
 impl GroupState {
+    /// Whether its fans should turn but do not, or nobody can tell although there
+    /// is a tachometer.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        let should_turn = self.duty > SPINNING_DUTY.as_fraction();
+        match self.rpm {
+            Some(rpm) => rpm == 0 && should_turn,
+            None => self.has_tach && !self.simulated,
+        }
+    }
+
     /// Why its duty is what it is, for people.
     #[must_use]
     pub fn reason(&self) -> String {

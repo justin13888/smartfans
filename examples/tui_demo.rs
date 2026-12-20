@@ -82,7 +82,7 @@ const CELL: (f32, f32) = (8.4, 18.0);
 /// Space around the terminal.
 const MARGIN: f32 = 14.0;
 
-/// Draw a terminal buffer. Lines and blocks become shapes, because fonts leave
+/// Draw a terminal buffer. Lines and dots become shapes, because fonts leave
 /// gaps between them.
 fn svg(buffer: &Buffer) -> String {
     let (columns, rows) = (buffer.area.width, buffer.area.height);
@@ -159,7 +159,7 @@ fn push_text(out: &mut String, cell: &Cell, text: &str, left: f32, top: f32) {
     );
 }
 
-/// The shape for a line-drawing or block character, if it is one.
+/// The shape for a line-drawing or braille character, if it is one.
 fn shape(cell: &Cell, left: f32, top: f32) -> Option<String> {
     let character = cell.symbol().chars().next()?;
     let (width, height) = CELL;
@@ -173,23 +173,39 @@ fn shape(cell: &Cell, left: f32, top: f32) -> Option<String> {
         '╮' => format!("M{left:.1} {centre:.1}Q{middle:.1} {centre:.1} {middle:.1} {bottom:.1}"),
         '╰' => format!("M{middle:.1} {top:.1}Q{middle:.1} {centre:.1} {right:.1} {centre:.1}"),
         '╯' => format!("M{left:.1} {centre:.1}Q{middle:.1} {centre:.1} {middle:.1} {top:.1}"),
-        '▁'..='█' | '░' => {
-            let (level, opacity) = match character {
-                '░' => (8, 0.2),
-                _ => (character as u32 - '▁' as u32 + 1, 1.0),
-            };
-            let tall = (height - 4.0) * level as f32 / 8.0;
-            return Some(format!(
-                "<rect x=\"{left:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{tall:.1}\" fill=\"{fill}\" opacity=\"{opacity}\"/>\n",
-                bottom - 2.0 - tall,
-                width + 0.2,
-            ));
-        }
+        '\u{2801}'..='\u{28ff}' => return Some(dots(character, left, top, fill)),
         _ => return None,
     };
     Some(format!(
         "<path d=\"{path}\" stroke=\"{fill}\" fill=\"none\"/>\n"
     ))
+}
+
+/// The dots of a braille character.
+fn dots(character: char, left: f32, top: f32, fill: &str) -> String {
+    let set = character as u32 - 0x2800;
+    let places = [
+        (0, 0),
+        (0, 1),
+        (0, 2),
+        (1, 0),
+        (1, 1),
+        (1, 2),
+        (0, 3),
+        (1, 3),
+    ];
+    let mut out = String::new();
+    for (bit, (x, y)) in places.into_iter().enumerate() {
+        if set & (1 << bit) != 0 {
+            let across = left + (f32::from(x as u8) + 0.5) * CELL.0 / 2.0;
+            let down = top + (f32::from(y as u8) + 0.5) * CELL.1 / 4.0;
+            let _ = writeln!(
+                out,
+                "<circle cx=\"{across:.1}\" cy=\"{down:.1}\" r=\"1.3\" fill=\"{fill}\"/>"
+            );
+        }
+    }
+    out
 }
 
 /// Terminal colours on a dark background.

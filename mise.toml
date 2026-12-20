@@ -59,7 +59,7 @@ run = "cargo bench"
 
 [tasks.snapshot]
 description = "Redraw the README's picture of the TUI"
-run = "cargo run --locked --example tui_demo -- --draw docs/monitor.svg"
+run = "cargo run --locked --example tui_demo -- --draw docs/monitor.svg --width 108 --height 30"
 
 [tasks.dist]
 description = "Build the static release binaries and prove they link nothing dynamically"

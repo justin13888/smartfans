@@ -131,7 +131,7 @@ fn fan_tile(
 ) {
     let mut title = vec![
         Span::raw(" "),
-        strong(group.id.0.clone()),
+        strong(group.id.0.clone()).fg(Color::Reset),
         Span::raw(" ── "),
         strong(percent(group.duty)).fg(FAN),
     ];
@@ -162,7 +162,7 @@ pub(in crate::tui) fn sensor_tile(
 ) {
     let mut title = vec![
         Span::raw(" "),
-        strong(sensor.name.clone()),
+        strong(sensor.name.clone()).fg(Color::Reset),
         Span::raw(" ── "),
         trimmed(reading(sensor)),
     ];
@@ -428,9 +428,9 @@ fn reading(sensor: &SensorState) -> Span<'static> {
 /// A fan's speed, or why there is none.
 pub(in crate::tui) fn speed(group: &GroupState) -> Option<Span<'static>> {
     match group.rpm {
-        Some(0) if group.duty > 0.0 => Some(strong("  ✖ 0 RPM").fg(Color::Red)),
+        Some(0) if group.is_stopped() => Some(strong("  ✖ 0 RPM").fg(Color::Red)),
         Some(rpm) => Some(Span::raw(format!("{rpm:>5} RPM"))),
-        None if group.has_tach && !group.simulated => Some(strong("✖ no RPM").fg(Color::Red)),
+        None if group.is_stopped() => Some(strong("✖ no RPM").fg(Color::Red)),
         None if group.simulated => Some(quiet("simulated")),
         None => None,
     }

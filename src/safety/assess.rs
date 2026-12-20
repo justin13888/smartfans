@@ -9,7 +9,7 @@ use crate::types::{DutyCycle, GroupId, PwmChannel, Rpm};
 use super::{Fault, Heartbeat, SafetyConfig};
 
 /// Duty above which a fan is expected to turn.
-const SPINNING_DUTY: DutyCycle = DutyCycle(40);
+pub(crate) const SPINNING_DUTY: DutyCycle = DutyCycle(40);
 
 /// A rise in duty, of 255, that any working fan answers with more speed.
 const NOTICEABLE_RISE: u8 = 64;
