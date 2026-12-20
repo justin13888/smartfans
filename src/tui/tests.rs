@@ -170,10 +170,29 @@ fn a_lost_connection_keeps_the_last_values_but_calls_them_old() {
         "old",
         "cpu",
         "? loop",
+        "? logging",
     ] {
         assert!(drawn.contains(needed), "{needed}:\n{drawn}");
     }
     assert!(!drawn.contains("● live") && !drawn.contains('✔'), "{drawn}");
+}
+
+#[test]
+fn the_footer_names_every_part_whatever_happens() {
+    let mut app = app();
+    let state = app.view.state.as_mut().expect("state");
+    state.observing = true;
+    state.config_in_file = false;
+    for (width, height) in SIZES.into_iter().skip(3) {
+        let drawn = text(&app, width, height);
+        let footer = drawn.lines().last().expect("a footer");
+        for name in ["loop", "sensors", "fans", "safety", "config", "logging"] {
+            assert!(
+                footer.contains(name),
+                "{name} at {width}x{height}: {footer}"
+            );
+        }
+    }
 }
 
 #[test]

@@ -445,6 +445,27 @@ impl App {
         Some((wrap(&format!(" {mark} {text}"), width, 6), style))
     }
 
+    /// Every part that has to work, on one line.
+    fn part_line(&self, detail: Detail, now: Instant) -> Line<'static> {
+        let mut spans = Vec::new();
+        for part in parts(&self.view, now) {
+            let (mark, colour) = symbol(part.level);
+            spans.push(Span::styled(format!(" {mark} "), Style::new().fg(colour)));
+            let counted = matches!(part.name, "sensors" | "fans");
+            let wordy = match detail {
+                _ if part.level.is_none() => false,
+                Detail::All => true,
+                Detail::Trouble => counted || part.level > Some(Level::Good),
+                Detail::None => false,
+            };
+            spans.push(Span::raw(match wordy {
+                true => format!("{} {}", part.name, part.text),
+                false => part.name.to_owned(),
+            }));
+        }
+        Line::from(spans)
+    }
+
     /// Every part that has to work, or what is being asked.
     fn draw_footer(&self, frame: &mut Frame, area: Rect, now: Instant) {
         if let Some(prompt) = &self.prompt {
@@ -461,20 +482,15 @@ impl App {
             frame.render_widget(Line::from(vec![strong(question), keys]), area);
             return;
         }
-        let mut spans = Vec::new();
-        for part in parts(&self.view, now) {
-            let (mark, colour) = symbol(part.level);
-            spans.push(Span::styled(format!(" {mark} "), Style::new().fg(colour)));
-            let wordy = area.width >= 100 || part.level > Some(Level::Good);
-            let text = match part.name {
-                _ if part.level.is_none() => part.name.to_owned(),
-                "sensors" | "fans" => format!("{} {}", part.name, part.text),
-                name if wordy => format!("{name} {}", part.text),
-                name => name.to_owned(),
-            };
-            spans.push(Span::raw(text));
+        // Say as much as fits, but always name every part.
+        let lines = [Detail::All, Detail::Trouble, Detail::None];
+        let mut lines = lines.map(|detail| self.part_line(detail, now)).into_iter();
+        let mut line = lines.next().unwrap_or_default();
+        while line.width() > area.width.into()
+            && let Some(shorter) = lines.next()
+        {
+            line = shorter;
         }
-        let line = Line::from(spans);
         let used = line.width() as u16;
         frame.render_widget(line, area);
         let keys = match self.tab {
@@ -494,6 +510,17 @@ impl App {
         };
         frame.render_widget(Line::from(quiet(keys)).right_aligned(), area);
     }
+}
+
+/// How much to say about each part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Detail {
+    /// Everything.
+    All,
+    /// Counts, and everything about those that need attention.
+    Trouble,
+    /// Only its name.
+    None,
 }
 
 /// The lines at the top, and how they look.

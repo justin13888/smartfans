@@ -22,7 +22,7 @@ type Fingerprint = Option<(u64, i64, i64, u64)>;
 
 /// Request a reload whenever the file's content differs from the active
 /// configuration after a change. Runs until the daemon stops listening.
-pub(super) async fn watch(path: PathBuf, feed: Feed, commands: mpsc::Sender<Command>) {
+pub(crate) async fn watch(path: PathBuf, feed: Feed, commands: mpsc::Sender<Command>) {
     // The file may have changed since start-up read it, so treat it as unseen.
     let health = feed.health().clone();
     let mut settled = None;

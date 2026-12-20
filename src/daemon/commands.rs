@@ -153,6 +153,12 @@ fn set_override(
     if !(0.0..=1.0).contains(&fraction) {
         return Err(format!("duty {fraction} is not between 0 and 1"));
     }
+    if ctx.safety_verdict.borrow().latched.is_some() {
+        return Err("every fan is at full speed until a restart".to_owned());
+    }
+    if ctx.calibration.is_some() {
+        return Err("a calibration is running; cancel it first".to_owned());
+    }
     let lifetime = timeout_secs.map_or(DEFAULT_OVERRIDE, Duration::from_secs);
     if lifetime > MAX_OVERRIDE {
         return Err("an override can last at most 24 hours".to_owned());

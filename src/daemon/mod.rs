@@ -25,6 +25,7 @@ pub use hardware::wait as wait_for_hardware;
 pub use loopctx::{ActiveOverride, LoopCtx};
 pub use resolve::{Absent, ResolvedChannels, ResolvedGroup, resolve_channels, safety_config_from};
 pub use tick::control_tick;
+pub(crate) use watch::watch as watch_config;
 
 use std::path::PathBuf;
 use std::sync::Arc;

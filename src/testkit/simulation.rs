@@ -9,7 +9,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::actuator::RealHwmonActuator;
 use crate::config;
-use crate::daemon::{ConfigSource, LoopCtx, apply_command, control_tick, safety_config_from};
+use crate::daemon::{
+    ConfigSource, LoopCtx, apply_command, control_tick, safety_config_from, watch_config,
+};
 use crate::health::{Health, Severity};
 use crate::ipc::{Command, Feed, IpcServer};
 use crate::safety;
@@ -288,8 +290,11 @@ impl SimulatedPc {
         let stalled = self.scenario == Scenario::StalledFan && self.trouble().is_some();
         for (index, rpm) in self.rpm.iter_mut().enumerate() {
             let file = format!("pwm{}", index + 1);
-            let duty = self.board.read_raw(&file).expect("a duty");
-            let duty: f32 = duty.trim().parse().expect("a number");
+            // While somebody writes it, there is nothing in it.
+            let duty = self.board.read_raw(&file).unwrap_or_default();
+            let Ok(duty) = duty.trim().parse::<f32>() else {
+                continue;
+            };
             let goal = if stalled && index == 0 {
                 0.0
             } else {
@@ -358,6 +363,10 @@ impl SimulatedPc {
     ///
     /// Panics if the control loop fails.
     pub async fn serve(mut self, socket: PathBuf, shutdown: CancellationToken) {
+        // Simulating the past took a while too.
+        while self.now + TICK < Instant::now() {
+            self.tick(self.now + TICK);
+        }
         // From here on, the monitor can go by the real time.
         while self
             .ctx
@@ -375,6 +384,8 @@ impl SimulatedPc {
             stop
         };
         let mut server = listen(&self.feed);
+        let file = self.source.path.clone();
+        tokio::spawn(watch_config(file, self.feed.clone(), commands.clone()));
         let mut connected = true;
         self.live = Some(Instant::now());
         self.feed.health().note(Severity::Notice, "Ready");
