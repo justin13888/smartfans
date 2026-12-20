@@ -15,7 +15,7 @@ use crate::types::GroupId;
 use super::orders::Order;
 use super::parts::{parts, seconds};
 use super::style::{panel, quiet, strong, symbol};
-use super::views::{fans, overview};
+use super::views::{fans, overview, tuning};
 
 /// How long the answer to a command stays on screen.
 const MESSAGE: Duration = Duration::from_secs(8);
@@ -27,11 +27,17 @@ pub enum Tab {
     Overview,
     /// One fan group, from the readings to the fans.
     Fans,
+    /// Whether the settings suit the machine.
+    Tuning,
 }
 
 impl Tab {
     /// Every view and its name, in order.
-    const ALL: [(Self, &'static str); 2] = [(Self::Overview, "Overview"), (Self::Fans, "Fans")];
+    const ALL: [(Self, &'static str); 3] = [
+        (Self::Overview, "Overview"),
+        (Self::Fans, "Fans"),
+        (Self::Tuning, "Tuning"),
+    ];
 }
 
 /// Something to do that needs the terminal or the daemon.
@@ -45,11 +51,11 @@ pub enum Effect {
 
 /// Something that is being typed.
 #[derive(Debug, Clone, PartialEq)]
-struct Prompt {
-    /// The fan group to pin.
-    group: GroupId,
-    /// The duty so far, as a percentage.
-    digits: String,
+enum Prompt {
+    /// A duty for this fan group, as far as it has been typed.
+    Duty(GroupId, String),
+    /// Whether to measure every fan group.
+    Calibrate,
 }
 
 /// Everything the TUI shows.
@@ -120,7 +126,7 @@ impl App {
             return None;
         }
         if self.prompt.is_some() {
-            return self.type_duty(key.code);
+            return self.answer_prompt(key.code);
         }
         // An answer has been read by whoever goes on.
         self.message = None;
@@ -151,33 +157,39 @@ impl App {
             (Tab::Overview, KeyCode::Enter) => self.tab = Tab::Fans,
             (Tab::Fans, KeyCode::Char('t')) => self.past = self.past.next(),
             (Tab::Fans, KeyCode::Char('p')) => {
-                let digits = String::new();
-                self.prompt = Some(Prompt { group, digits });
+                self.prompt = Some(Prompt::Duty(group, String::new()));
             }
             (Tab::Fans, KeyCode::Char('c')) => return Some(Effect::Ask(Order::Unpin(group))),
             (Tab::Fans, KeyCode::Char('i')) => return Some(Effect::Ask(Order::Identify(group))),
+            (Tab::Tuning, KeyCode::Char('m')) => self.prompt = Some(Prompt::Calibrate),
+            (Tab::Tuning, KeyCode::Char('c')) => {
+                return Some(Effect::Ask(Order::CancelCalibration));
+            }
             _ => {}
         }
         None
     }
 
-    /// Handle a key while a duty is being typed.
-    fn type_duty(&mut self, code: KeyCode) -> Option<Effect> {
-        let prompt = self.prompt.as_mut()?;
-        match code {
-            KeyCode::Char(digit @ '0'..='9') => {
-                prompt.digits.push(digit);
-                if prompt.digits.parse::<u32>().unwrap_or(u32::MAX) > 100 {
-                    prompt.digits.pop();
+    /// Handle a key while something is being asked.
+    fn answer_prompt(&mut self, code: KeyCode) -> Option<Effect> {
+        match (self.prompt.as_mut()?, code) {
+            (Prompt::Duty(_, digits), KeyCode::Char(digit @ '0'..='9')) => {
+                digits.push(digit);
+                if digits.parse::<u32>().unwrap_or(u32::MAX) > 100 {
+                    digits.pop();
                 }
             }
-            KeyCode::Backspace => drop(prompt.digits.pop()),
-            KeyCode::Esc => self.prompt = None,
-            KeyCode::Enter => {
-                let Prompt { group, digits } = self.prompt.take()?;
-                let duty: f32 = digits.parse().ok()?;
-                return Some(Effect::Ask(Order::Pin(group, duty / 100.0)));
+            (Prompt::Duty(_, digits), KeyCode::Backspace) => drop(digits.pop()),
+            (_, KeyCode::Enter) => {
+                let order = match self.prompt.take()? {
+                    Prompt::Duty(group, digits) => {
+                        Order::Pin(group, digits.parse::<f32>().ok()? / 100.0)
+                    }
+                    Prompt::Calibrate => Order::Calibrate,
+                };
+                return Some(Effect::Ask(order));
             }
+            (_, KeyCode::Esc) => self.prompt = None,
             _ => {}
         }
         None
@@ -213,6 +225,9 @@ impl App {
                 }
                 Tab::Fans => {
                     fans::draw(frame, body, &self.view, state, self.selected, self.past);
+                }
+                Tab::Tuning => {
+                    tuning::draw(frame, body, &self.view, state, self.selected);
                 }
             },
         }
@@ -287,12 +302,18 @@ impl App {
 
     /// Every part that has to work, or the answer to the last command.
     fn draw_footer(&self, frame: &mut Frame, area: Rect, now: Instant) {
-        if let Some(Prompt { group, digits }) = &self.prompt {
-            let line = Line::from(vec![
-                strong(format!(" Hold {group} for an hour at: {digits}_ % ")),
-                quiet(" Enter to do it, Esc to leave it. Heat still comes first"),
-            ]);
-            frame.render_widget(line, area);
+        if let Some(prompt) = &self.prompt {
+            let question = match prompt {
+                Prompt::Duty(group, digits) => {
+                    format!(" Hold {group} for an hour at: {digits}_ % ")
+                }
+                Prompt::Calibrate => {
+                    let minutes = self.groups() * 15;
+                    format!(" Try the fans slow and fast for {minutes} min, at a steady load? ")
+                }
+            };
+            let keys = quiet(" Enter yes, Esc no");
+            frame.render_widget(Line::from(vec![strong(question), keys]), area);
             return;
         }
         if let Some((outcome, at)) = &self.message
@@ -327,6 +348,7 @@ impl App {
         let keys = match self.tab {
             Tab::Overview => "↑↓ select  Enter open  ? keys  q quit ",
             Tab::Fans => "t time  p pin  c cancel  i identify  ? keys ",
+            Tab::Tuning => "m measure  c cancel  ? keys ",
         };
         let width = keys.chars().count() as u16;
         let keys = if used + width < area.width {
@@ -379,6 +401,8 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         ("p", "Fans: pin to a duty for an hour"),
         ("c", "Fans: cancel the pin"),
         ("i", "Fans: full speed for 10 s, to see which it is"),
+        ("m", "Tuning: measure which fans cool what"),
+        ("c", "Tuning: stop measuring"),
         ("?", "this list"),
         ("q", "quit; the daemon goes on"),
     ];

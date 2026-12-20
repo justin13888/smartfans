@@ -138,7 +138,7 @@ pub(in crate::tui) fn graph_panel(frame: &mut Frame, area: Rect, title: String, 
 }
 
 /// The duty over time.
-fn duty_graph<'a>(
+pub(in crate::tui) fn duty_graph<'a>(
     view: &'a View,
     state: &DaemonState,
     group: &GroupState,

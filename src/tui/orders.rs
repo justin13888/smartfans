@@ -19,6 +19,10 @@ pub enum Order {
     Unpin(GroupId),
     /// Run a fan group at full speed for a moment, to see which it is.
     Identify(GroupId),
+    /// Measure how much each fan group cools each sensor.
+    Calibrate,
+    /// Stop measuring.
+    CancelCalibration,
 }
 
 /// Carry out an order. Returns what to tell the user.
@@ -51,6 +55,14 @@ async fn send(socket: &Path, order: Order) -> Result<String, IpcError> {
                 .set_override(group, Some(1.0), Some(IDENTIFY_SECS))
                 .await?;
             Ok(text)
+        }
+        Order::Calibrate => {
+            let secs = daemon.calibrate(Vec::new(), None).await?;
+            Ok(format!("Measuring for {} min", secs.div_ceil(60)))
+        }
+        Order::CancelCalibration => {
+            daemon.cancel_calibration().await?;
+            Ok("The fans follow the temperatures".to_owned())
         }
     }
 }

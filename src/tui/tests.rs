@@ -17,10 +17,15 @@ use super::{App, Effect, Order, Tab};
 
 /// A view of a simulated PC after a while.
 fn app() -> App {
-    let dir = tempfile::tempdir().expect("tempdir");
     let past = Duration::from_secs(900);
+    app_after(past, |pc| pc.run_for(past))
+}
+
+/// A view of a simulated PC that is `past` old, after something happened to it.
+fn app_after(past: Duration, happened: impl FnOnce(&mut SimulatedPc)) -> App {
+    let dir = tempfile::tempdir().expect("tempdir");
     let mut pc = SimulatedPc::new(dir.path(), Scenario::Daily, past);
-    pc.run_for(past);
+    happened(&mut pc);
     let feed = pc.feed();
     let mut state = (*feed.state()).clone();
     state.at_ms = unix_millis_now();
@@ -223,4 +228,45 @@ fn a_pin_is_typed_checked_and_can_be_left() {
     press(&mut app, KeyCode::Down);
     let cancel = Effect::Ask(Order::Unpin("rear".into()));
     assert_eq!(press(&mut app, KeyCode::Char('c')), Some(cancel));
+}
+
+#[test]
+fn the_tuning_view_shows_the_conclusion_and_what_it_rests_on() {
+    let mut app = app();
+    press(&mut app, KeyCode::Char('3'));
+    let early = text(&app, 120, 45);
+    for needed in [
+        "not enough data yet",
+        "more to go",
+        "Not done yet",
+        "calibrat",
+    ] {
+        assert!(early.contains(needed), "{needed}:\n{early}");
+    }
+    press(&mut app, KeyCode::Char('m'));
+    assert!(text(&app, 80, 24).contains("for 30 min"));
+    let start = press(&mut app, KeyCode::Enter);
+    assert_eq!(start, Some(Effect::Ask(Order::Calibrate)));
+
+    let past = Duration::from_secs(2 * 3_600);
+    let mut app = app_after(past, |pc| {
+        pc.calibrate();
+        pc.run_for(Duration::from_secs(5_000));
+    });
+    press(&mut app, KeyCode::Char('3'));
+    for (width, height) in [(120, 60), (160, 50), (280, 80)] {
+        let drawn = text(&app, width, height);
+        for needed in [
+            "turns",
+            "past ceiling",
+            "°C cooler",
+            "self-tuner",
+            "vram at most",
+        ] {
+            assert!(
+                drawn.contains(needed),
+                "{needed} at {width}x{height}:\n{drawn}"
+            );
+        }
+    }
 }
